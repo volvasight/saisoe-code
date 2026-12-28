@@ -558,13 +558,22 @@ export interface SkillInfo {
   description: string;
   source: string;
   enabled: boolean;
+  bundled?: boolean;
   engines: SyncResult[];
+}
+
+export interface InstalledSkill {
+  name: string;
+  description: string;
+  source: string;
+  enabled: boolean;
 }
 
 export interface SkillListResult {
   skills: SkillInfo[];
   engines: EngineSupport[];
   spread?: SyncResult[];
+  installed?: InstalledSkill[];
 }
 
 export const api = {
@@ -872,6 +881,8 @@ export const api = {
     }),
   deleteSkill: (name: string) =>
     req<SkillListResult>(`/api/skills/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  restoreBundledSkills: () =>
+    req<SkillListResult>("/api/skills/restore-bundled", { method: "POST" }),
   updateNvidiaBackup: (body: {
     api_keys?: string;
     model?: string;

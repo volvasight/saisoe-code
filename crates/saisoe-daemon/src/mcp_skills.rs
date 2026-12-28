@@ -657,6 +657,8 @@ async fn read_rpc_response(
     }
 }
 
+include!(concat!(env!("OUT_DIR"), "/bundled_skills.rs"));
+
 // ---- Skills ----
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -668,6 +670,13 @@ pub struct SkillMeta {
     pub source: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Seeded from the skills bundled with the app (third_party/).
+    #[serde(default)]
+    pub bundled: bool,
+    /// Tombstone for a deleted bundled skill: do not seed it again until
+    /// the user restores bundled skills.
+    #[serde(default)]
+    pub deleted: bool,
 }
 
 pub fn skills_central_dir(home: &Path) -> PathBuf {
@@ -734,6 +743,7 @@ pub struct SkillStatus {
     pub description: String,
     pub source: String,
     pub enabled: bool,
+    pub bundled: bool,
     pub engines: Vec<SyncResult>,
 }
 
@@ -760,6 +770,8 @@ pub fn list_skills(home: &Path) -> Vec<SkillStatus> {
             description: String::new(),
             source: String::new(),
             enabled: true,
+            bundled: false,
+            deleted: false,
         });
         let engines = skill_engine_dirs(home)
             .into_iter()
@@ -780,6 +792,7 @@ pub fn list_skills(home: &Path) -> Vec<SkillStatus> {
             description: m.description,
             source: m.source,
             enabled: m.enabled,
+            bundled: m.bundled,
             engines,
         });
     }
@@ -850,47 +863,72 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<(), String> {
 
 const MAX_SKILL_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_SKILL_FILES: usize = 2000;
+/// A repo/zip may bundle many skills (e.g. skills/<name>/SKILL.md); the
+/// staged tree as a whole may be larger than one skill.
+const MAX_STAGED_BYTES: u64 = MAX_SKILL_BYTES * 4;
+const MAX_SKILL_SCAN_DEPTH: usize = 6;
+const MAX_SKILL_SCAN_DIRS: usize = 5000;
+const MAX_SKILLS_PER_INSTALL: usize = 64;
 
-/// Validates a staged skill directory and moves it into the central store.
-/// Rejects symlinks, oversized trees, and a missing SKILL.md. Scripts inside
-/// a skill are data only; nothing here ever executes them.
-fn install_staged_skill(
-    home: &Path,
-    staged: &Path,
-    source: &str,
-    name_override: Option<&str>,
-) -> Result<SkillMeta, String> {
-    // Find the skill root: staged itself or its single child containing SKILL.md.
-    let root = if staged.join("SKILL.md").exists() {
-        staged.to_path_buf()
-    } else {
-        let mut found = None;
-        for entry in std::fs::read_dir(staged).map_err(|e| e.to_string())?.flatten() {
-            let p = entry.path();
-            if p.is_dir() && p.join("SKILL.md").exists() {
-                if found.is_some() {
-                    return Err("archive contains more than one skill folder".into());
-                }
-                found = Some(p);
-            }
+/// Recursively finds skill roots (directories containing a SKILL.md) under
+/// `staged`. A directory that is itself a skill is not descended into, so
+/// files bundled inside a skill never register as extra skills. Symlinked
+/// directories are not followed and VCS/dependency folders are skipped.
+fn find_skill_roots(staged: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut roots = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(staged.to_path_buf(), 0)];
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        visited += 1;
+        if visited > MAX_SKILL_SCAN_DIRS {
+            return Err("source has too many folders to scan for skills".into());
         }
-        found.ok_or_else(|| "no SKILL.md found".to_string())?
-    };
-    let skill_md = std::fs::read_to_string(root.join("SKILL.md")).map_err(|e| e.to_string())?;
-    let (fm_name, fm_desc) = parse_skill_frontmatter(&skill_md);
-    let raw_name = name_override
-        .map(str::to_string)
-        .or(fm_name)
-        .or_else(|| root.file_name().and_then(|n| n.to_str()).map(str::to_string))
-        .ok_or("could not determine skill name")?;
-    let name = raw_name.trim().to_lowercase().replace(' ', "-");
-    if !valid_slug(&name) {
-        return Err(format!("invalid skill name {raw_name}"));
+        let skill_md = dir.join("SKILL.md");
+        if std::fs::symlink_metadata(&skill_md)
+            .map(|m| m.is_file())
+            .unwrap_or(false)
+        {
+            roots.push(dir);
+            continue;
+        }
+        if depth >= MAX_SKILL_SCAN_DEPTH {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = entries
+            .flatten()
+            .filter_map(|e| {
+                let path = e.path();
+                let is_dir = e
+                    .file_type()
+                    .map(|t| t.is_dir())
+                    .unwrap_or(false);
+                let name = e.file_name().to_string_lossy().to_string();
+                if is_dir && name != ".git" && name != "node_modules" {
+                    Some(path)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        children.sort();
+        // Push reversed so roots come out in sorted order.
+        for child in children.into_iter().rev() {
+            stack.push((child, depth + 1));
+        }
     }
-    // Validate tree: no symlinks, bounded size/count.
+    roots.sort();
+    Ok(roots)
+}
+
+/// Validates one skill tree: no symlinks, bounded size/count. Scripts inside
+/// a skill are data only; nothing here ever executes them.
+fn validate_skill_tree(root: &Path) -> Result<(), String> {
     let mut total: u64 = 0;
     let mut count = 0usize;
-    for entry in walkdir::WalkDir::new(&root).follow_links(false) {
+    for entry in walkdir::WalkDir::new(root).follow_links(false) {
         let entry = entry.map_err(|e| e.to_string())?;
         if entry.path_is_symlink() {
             return Err(format!(
@@ -906,23 +944,80 @@ fn install_staged_skill(
             }
         }
     }
+    Ok(())
+}
+
+/// Installs every skill found under `staged` (recursively) into the central
+/// store. One skill behaves exactly as before; a repo/zip/folder bundling
+/// several skills installs all of them as separate skills. The user's
+/// optional name only applies when exactly one skill is found. All skills
+/// are validated before any is copied, so a bad bundle installs nothing.
+fn install_staged_skills(
+    home: &Path,
+    staged: &Path,
+    source: &str,
+    name_override: Option<&str>,
+) -> Result<Vec<SkillMeta>, String> {
+    let roots = find_skill_roots(staged)?;
+    if roots.is_empty() {
+        return Err(
+            "no SKILL.md found in this source — a skill is a folder containing a              SKILL.md file (searched recursively). Point at the repo or folder              that contains the skill, e.g. a /tree/<branch>/<path> URL to the              skill folder."
+                .into(),
+        );
+    }
+    if roots.len() > MAX_SKILLS_PER_INSTALL {
+        return Err(format!(
+            "source contains {} skills; refusing to install more than {MAX_SKILLS_PER_INSTALL} at once",
+            roots.len()
+        ));
+    }
+    let single = roots.len() == 1;
+    let mut planned: Vec<(PathBuf, SkillMeta)> = Vec::new();
+    for root in &roots {
+        let skill_md = std::fs::read_to_string(root.join("SKILL.md")).map_err(|e| e.to_string())?;
+        let (fm_name, fm_desc) = parse_skill_frontmatter(&skill_md);
+        let raw_name = (if single { name_override } else { None })
+            .map(str::to_string)
+            .or(fm_name)
+            .or_else(|| root.file_name().and_then(|n| n.to_str()).map(str::to_string))
+            .ok_or("could not determine skill name")?;
+        let name = raw_name.trim().to_lowercase().replace(' ', "-");
+        if !valid_slug(&name) {
+            return Err(format!("invalid skill name {raw_name}"));
+        }
+        if planned.iter().any(|(_, m)| m.name == name) {
+            return Err(format!(
+                "source contains more than one skill named {name}; install them one at a time"
+            ));
+        }
+        validate_skill_tree(root)?;
+        planned.push((
+            root.clone(),
+            SkillMeta {
+                name,
+                description: fm_desc.unwrap_or_default(),
+                source: source.to_string(),
+                enabled: true,
+                bundled: false,
+                deleted: false,
+            },
+        ));
+    }
     let central = skills_central_dir(home);
     std::fs::create_dir_all(&central).map_err(|e| e.to_string())?;
-    let dest = central.join(&name);
-    if dest.exists() {
-        std::fs::remove_dir_all(&dest).map_err(|e| e.to_string())?;
-    }
-    copy_dir(&root, &dest)?;
-    let meta = SkillMeta {
-        name: name.clone(),
-        description: fm_desc.unwrap_or_default(),
-        source: source.to_string(),
-        enabled: true,
-    };
     let mut all = read_skill_meta_file(&central);
-    all.insert(name, meta.clone());
+    let mut installed = Vec::new();
+    for (root, meta) in planned {
+        let dest = central.join(&meta.name);
+        if dest.exists() {
+            std::fs::remove_dir_all(&dest).map_err(|e| e.to_string())?;
+        }
+        copy_dir(&root, &dest)?;
+        all.insert(meta.name.clone(), meta.clone());
+        installed.push(meta);
+    }
     write_skill_meta_file(&central, &all)?;
-    Ok(meta)
+    Ok(installed)
 }
 
 pub fn set_skill_enabled(home: &Path, name: &str, enabled: bool) -> Result<Vec<SyncResult>, String> {
@@ -939,6 +1034,8 @@ pub fn set_skill_enabled(home: &Path, name: &str, enabled: bool) -> Result<Vec<S
         description: String::new(),
         source: String::new(),
         enabled,
+        bundled: false,
+        deleted: false,
     });
     entry.enabled = enabled;
     write_skill_meta_file(&central, &all)?;
@@ -956,9 +1053,128 @@ pub fn delete_skill(home: &Path, name: &str) -> Result<Vec<SyncResult>, String> 
         std::fs::remove_dir_all(&dest).map_err(|e| e.to_string())?;
     }
     let mut all = read_skill_meta_file(&central);
-    all.remove(name);
+    match all.get_mut(name) {
+        // Deleted bundled skills stay deleted across updates/seeds until
+        // the user restores them from Settings → Skills.
+        Some(meta) if meta.bundled => {
+            meta.deleted = true;
+            meta.enabled = false;
+        }
+        _ => {
+            all.remove(name);
+        }
+    }
     write_skill_meta_file(&central, &all)?;
     Ok(results)
+}
+
+/// Seeds the skills bundled with the app (ponytail + caveman, embedded at
+/// build time from third_party/) into the central store. Runs on daemon
+/// start. Rules:
+/// - missing bundled skill → installed, enabled, spread;
+/// - bundled skill from an older bundle version → contents refreshed,
+///   the user's enabled/disabled choice is preserved;
+/// - user disabled it → stays disabled; user deleted it → tombstone,
+///   not re-seeded (see restore_bundled_skills);
+/// - a same-named skill the user installed themselves → left untouched.
+pub fn seed_bundled_skills(home: &Path) -> Vec<String> {
+    // Group embedded files by skill name (first path component).
+    let mut skills: std::collections::BTreeMap<String, (String, Vec<(&str, &[u8])>)> =
+        std::collections::BTreeMap::new();
+    for (source, rel, bytes) in BUNDLED_SKILL_FILES {
+        let Some((name, _)) = rel.split_once('/') else {
+            continue;
+        };
+        skills
+            .entry(name.to_string())
+            .or_insert_with(|| (source.to_string(), Vec::new()))
+            .1
+            .push((rel, bytes));
+    }
+    let central = skills_central_dir(home);
+    if std::fs::create_dir_all(&central).is_err() {
+        return Vec::new();
+    }
+    let mut all = read_skill_meta_file(&central);
+    let mut seeded = Vec::new();
+    for (name, (source, files)) in skills {
+        if !valid_slug(&name) {
+            continue;
+        }
+        let existing = all.get(&name).cloned();
+        if let Some(meta) = &existing {
+            if meta.deleted {
+                continue;
+            }
+            if !meta.bundled {
+                continue; // user's own skill with the same name
+            }
+            if meta.source == source && central.join(&name).join("SKILL.md").exists() {
+                continue; // already seeded at this bundle version
+            }
+        }
+        let dest = central.join(&name);
+        if dest.exists() {
+            let _ = std::fs::remove_dir_all(&dest);
+        }
+        let mut ok = true;
+        for (rel, bytes) in &files {
+            let target = central.join(rel);
+            if let Some(parent) = target.parent() {
+                if std::fs::create_dir_all(parent).is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            if std::fs::write(&target, bytes).is_err() {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let description = std::fs::read_to_string(dest.join("SKILL.md"))
+            .ok()
+            .and_then(|t| parse_skill_frontmatter(&t).1)
+            .unwrap_or_default();
+        let enabled = existing.as_ref().map(|m| m.enabled).unwrap_or(true);
+        all.insert(
+            name.clone(),
+            SkillMeta {
+                name: name.clone(),
+                description,
+                source,
+                enabled,
+                bundled: true,
+                deleted: false,
+            },
+        );
+        seeded.push(name);
+    }
+    if !seeded.is_empty() {
+        let _ = write_skill_meta_file(&central, &all);
+    }
+    seeded
+}
+
+/// Clears deleted-bundled tombstones and re-seeds, for the Settings
+/// "Restore bundled skills" button.
+pub fn restore_bundled_skills(home: &Path) -> Vec<String> {
+    let central = skills_central_dir(home);
+    let mut all = read_skill_meta_file(&central);
+    let mut changed = false;
+    for meta in all.values_mut() {
+        if meta.bundled && meta.deleted {
+            meta.deleted = false;
+            meta.enabled = true;
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = write_skill_meta_file(&central, &all);
+    }
+    seed_bundled_skills(home)
 }
 
 fn staging_dir(home: &Path) -> Result<PathBuf, String> {
@@ -974,11 +1190,11 @@ pub fn install_skill_from_folder(
     home: &Path,
     folder: &Path,
     name_override: Option<&str>,
-) -> Result<SkillMeta, String> {
+) -> Result<Vec<SkillMeta>, String> {
     if !folder.is_dir() {
         return Err(format!("{} is not a folder", folder.display()));
     }
-    install_staged_skill(home, folder, &format!("folder:{}", folder.display()), name_override)
+    install_staged_skills(home, folder, &format!("folder:{}", folder.display()), name_override)
 }
 
 /// Minimal ZIP reader (stored + deflate) with traversal/symlink refusal.
@@ -1048,8 +1264,8 @@ pub fn extract_zip(bytes: &[u8], dest: &Path) -> Result<(), String> {
             other => return Err(format!("unsupported zip compression method {other}")),
         };
         total += content.len() as u64;
-        if total > MAX_SKILL_BYTES {
-            return Err("skill zip is too large (max 32 MB)".into());
+        if total > MAX_STAGED_BYTES {
+            return Err("skill zip is too large (max 128 MB unpacked)".into());
         }
         let target = dest.join(rel);
         if let Some(parent) = target.parent() {
@@ -1064,10 +1280,10 @@ pub fn install_skill_from_zip(
     home: &Path,
     bytes: &[u8],
     name_override: Option<&str>,
-) -> Result<SkillMeta, String> {
+) -> Result<Vec<SkillMeta>, String> {
     let staging = staging_dir(home)?;
     let result = extract_zip(bytes, &staging)
-        .and_then(|_| install_staged_skill(home, &staging, "zip upload", name_override));
+        .and_then(|_| install_staged_skills(home, &staging, "zip upload", name_override));
     let _ = std::fs::remove_dir_all(&staging);
     result
 }
@@ -1115,7 +1331,7 @@ pub async fn install_skill_from_github(
     home: &Path,
     url: &str,
     name_override: Option<&str>,
-) -> Result<SkillMeta, String> {
+) -> Result<Vec<SkillMeta>, String> {
     let source = parse_github_skill_url(url)?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
@@ -1129,21 +1345,21 @@ pub async fn install_skill_from_github(
                     .get(raw)
                     .send()
                     .await
-                    .map_err(|_| "could not download SKILL.md".to_string())?
+                    .map_err(|e| format!("could not download SKILL.md: {e}"))?
                     .error_for_status()
                     .map_err(|e| format!("download failed: {}", e.status().map(|s| s.as_u16()).unwrap_or(0)))?
                     .text()
                     .await
                     .map_err(|e| e.to_string())?;
                 std::fs::write(staging.join("SKILL.md"), text).map_err(|e| e.to_string())?;
-                install_staged_skill(home, &staging, url, name_override)
+                install_staged_skills(home, &staging, url, name_override)
             }
             GithubSkillSource::Tarball { url: tar_url, subpath } => {
                 let bytes = client
                     .get(tar_url)
                     .send()
                     .await
-                    .map_err(|_| "could not download the GitHub tarball".to_string())?
+                    .map_err(|e| format!("could not download the GitHub tarball: {e}"))?
                     .error_for_status()
                     .map_err(|e| format!("download failed: {}", e.status().map(|s| s.as_u16()).unwrap_or(0)))?
                     .bytes()
@@ -1188,8 +1404,8 @@ pub async fn install_skill_from_github(
                         continue;
                     }
                     total += entry.header().size().unwrap_or(0);
-                    if total > MAX_SKILL_BYTES {
-                        return Err("skill is too large (max 32 MB)".into());
+                    if total > MAX_STAGED_BYTES {
+                        return Err("skill source is too large (max 128 MB unpacked)".into());
                     }
                     let target = staging.join(&rel);
                     if let Some(parent) = target.parent() {
@@ -1199,7 +1415,7 @@ pub async fn install_skill_from_github(
                     entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
                     std::fs::write(&target, &buf).map_err(|e| e.to_string())?;
                 }
-                install_staged_skill(home, &staging, url, name_override)
+                install_staged_skills(home, &staging, url, name_override)
             }
         }
     }
@@ -1353,9 +1569,10 @@ mod tests {
             "---\nname: demo-skill\ndescription: Does demo things\n---\nBody\n",
         )
         .unwrap();
-        let meta = install_skill_from_folder(home, &src, None).unwrap();
-        assert_eq!(meta.name, "demo-skill");
-        assert_eq!(meta.description, "Does demo things");
+        let metas = install_skill_from_folder(home, &src, None).unwrap();
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].name, "demo-skill");
+        assert_eq!(metas[0].description, "Does demo things");
         let results = spread_skill(home, "demo-skill", true);
         assert!(results.iter().all(|r| r.ok), "{results:?}");
         assert!(home.join(".claude/skills/demo-skill/SKILL.md").exists());
@@ -1396,8 +1613,132 @@ mod tests {
         let good = stored_zip("demo/SKILL.md", b"---\nname: demo\n---\n");
         let home = tmp.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
-        let meta = install_skill_from_zip(&home, &good, None).unwrap();
-        assert_eq!(meta.name, "demo");
+        let metas = install_skill_from_zip(&home, &good, None).unwrap();
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].name, "demo");
+    }
+
+
+    #[test]
+    fn skill_multi_nested_folder_installs_all() {
+        // Repo layout like dietrichgebert/ponytail: no SKILL.md at the root,
+        // several skills nested under skills/<name>/.
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        for name in ["ponytail", "ponytail-review", "ponytail-audit"] {
+            let dir = repo.join("skills").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {name} skill\n---\nBody\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(repo.join("README.md"), "hi").unwrap();
+        // Name override must be ignored for a multi-skill source.
+        let metas = install_skill_from_folder(&home, &repo, Some("ponytail")).unwrap();
+        let names: Vec<&str> = metas.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["ponytail", "ponytail-audit", "ponytail-review"]);
+        for name in names {
+            assert!(home.join(format!(".saisoe/skills/{name}/SKILL.md")).exists());
+            let results = spread_skill(&home, name, true);
+            assert!(results.iter().all(|r| r.ok), "{results:?}");
+            assert!(home.join(format!(".claude/skills/{name}/SKILL.md")).exists());
+        }
+        assert_eq!(list_skills(&home).len(), 3);
+    }
+
+    #[test]
+    fn skill_zip_github_wrapper_multi() {
+        // GitHub "Download ZIP" layout: <repo>-main/skills/<name>/SKILL.md.
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        fn stored_zip_multi(entries: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut out = Vec::new();
+            for (name, data) in entries {
+                out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+                out.extend_from_slice(&20u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(name.as_bytes());
+                out.extend_from_slice(data);
+            }
+            out
+        }
+        let zip = stored_zip_multi(&[
+            ("ponytail-main/README.md", b"hi"),
+            (
+                "ponytail-main/skills/ponytail/SKILL.md",
+                b"---\nname: ponytail\n---\n",
+            ),
+            (
+                "ponytail-main/skills/ponytail-help/SKILL.md",
+                b"---\nname: ponytail-help\n---\n",
+            ),
+        ]);
+        let metas = install_skill_from_zip(&home, &zip, Some("ponytail")).unwrap();
+        let names: Vec<&str> = metas.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["ponytail", "ponytail-help"]);
+        assert!(home.join(".saisoe/skills/ponytail-help/SKILL.md").exists());
+    }
+
+    #[test]
+    fn skill_no_skill_md_error_is_clear() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let src = tmp.path().join("empty");
+        std::fs::create_dir_all(src.join("docs")).unwrap();
+        std::fs::write(src.join("docs/readme.md"), "no skill here").unwrap();
+        let err = install_skill_from_folder(&home, &src, None).unwrap_err();
+        assert!(err.contains("no SKILL.md found"), "{err}");
+        assert!(err.contains("recursively"), "{err}");
+    }
+
+    #[test]
+    fn bundled_skills_seed_disable_delete_restore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let seeded = seed_bundled_skills(home);
+        assert_eq!(seeded.len(), 29, "{seeded:?}");
+        let listed = list_skills(home);
+        assert_eq!(listed.len(), 29);
+        assert!(listed.iter().all(|s| s.bundled && s.enabled));
+        assert!(listed.iter().any(|s| s.name == "ponytail"));
+        assert!(listed.iter().any(|s| s.name == "caveman"));
+        // Re-seed at the same bundle version is a no-op.
+        assert!(seed_bundled_skills(home).is_empty());
+        // Disable survives re-seed.
+        set_skill_enabled(home, "ponytail", false).unwrap();
+        assert!(seed_bundled_skills(home).is_empty());
+        let listed = list_skills(home);
+        assert!(!listed.iter().find(|s| s.name == "ponytail").unwrap().enabled);
+        // Delete is a tombstone: not re-seeded silently.
+        delete_skill(home, "caveman").unwrap();
+        assert!(seed_bundled_skills(home).is_empty());
+        assert_eq!(list_skills(home).len(), 28);
+        // Restore brings it back.
+        let restored = restore_bundled_skills(home);
+        assert_eq!(restored, ["caveman"]);
+        assert_eq!(list_skills(home).len(), 29);
+        // A user-installed skill with a bundled name is left untouched.
+        let src = tmp.path().join("mine");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("SKILL.md"), "---\nname: ponytail\ndescription: mine\n---\n").unwrap();
+        install_skill_from_folder(home, &src, None).unwrap();
+        assert!(seed_bundled_skills(home).is_empty());
+        let listed = list_skills(home);
+        let pony = listed.iter().find(|s| s.name == "ponytail").unwrap();
+        assert!(!pony.bundled);
+        assert_eq!(pony.description, "mine");
     }
 
     #[tokio::test]

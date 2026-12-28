@@ -184,6 +184,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/skills", get(list_skills_handler).post(install_skill_handler).layer(DefaultBodyLimit::max(48 * 1024 * 1024)))
         .route("/api/skills/:name", delete(delete_skill_handler))
         .route("/api/skills/:name/toggle", post(toggle_skill_handler))
+        .route("/api/skills/restore-bundled", post(restore_bundled_skills_handler))
         // 9router -> NVIDIA NIM fallback proxy for engines
         .route("/proxy/v1/messages", post(crate::nvidia_proxy::proxy_messages))
         .route(
@@ -3713,6 +3714,10 @@ pub async fn refresh_mcp_and_skills(state: &AppState) {
         }
     }
     let home = state.home_dir();
+    let seeded = crate::mcp_skills::seed_bundled_skills(&home);
+    if !seeded.is_empty() {
+        tracing::info!("seeded {} bundled skill(s)", seeded.len());
+    }
     for skill in crate::mcp_skills::list_skills(&home) {
         let _ = crate::mcp_skills::spread_skill(&home, &skill.name, skill.enabled);
     }
@@ -3962,6 +3967,27 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+async fn restore_bundled_skills_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    let home = state.home_dir();
+    let restored = crate::mcp_skills::restore_bundled_skills(&home);
+    for skill in crate::mcp_skills::list_skills(&home) {
+        let _ = crate::mcp_skills::spread_skill(&home, &skill.name, skill.enabled);
+    }
+    Json(json!({
+        "restored": restored,
+        "skills": crate::mcp_skills::list_skills(&home),
+        "engines": crate::mcp_skills::ENGINE_SUPPORT,
+    }))
+    .into_response()
+}
+
 async fn install_skill_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3994,10 +4020,14 @@ async fn install_skill_handler(
         other => Err(format!("unknown source_type {other}")),
     };
     match outcome {
-        Ok(meta) => {
-            let spread = crate::mcp_skills::spread_skill(&home, &meta.name, true);
+        Ok(metas) => {
+            let spread: Vec<_> = metas
+                .iter()
+                .flat_map(|m| crate::mcp_skills::spread_skill(&home, &m.name, true))
+                .collect();
             Json(json!({
-                "skill": meta,
+                "installed": metas,
+                "skill": metas.first(),
                 "spread": spread,
                 "skills": crate::mcp_skills::list_skills(&home),
                 "engines": crate::mcp_skills::ENGINE_SUPPORT,

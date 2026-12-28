@@ -544,10 +544,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       });
       setSkillData(res);
       const failed = (res.spread || []).filter((s) => !s.ok);
+      const names = (res.installed || []).map((m) => m.name);
+      const what =
+        names.length > 1
+          ? `${names.length} skills installed: ${names.join(", ")}.`
+          : names.length === 1
+            ? `Skill ${names[0]} installed.`
+            : "Skill installed.";
       setSkillMsg(
         failed.length
-          ? `Installed. Spread failed for ${failed.map((f) => f.engine).join(", ")}: ${failed[0].detail}`
-          : "Skill installed and spread to every supported engine."
+          ? `${what} Spread failed for ${[...new Set(failed.map((f) => f.engine))].join(", ")}: ${failed[0].detail}`
+          : `${what} Spread to every supported engine.`
       );
       setSkillUrl("");
       setSkillPath("");
@@ -577,6 +584,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setSkillData(await api.toggleSkill(name, enabled));
     } catch (e: unknown) {
       setSkillErr(e instanceof Error ? e.message : "Failed toggling skill");
+    }
+  };
+
+  const restoreBundledSkills = async () => {
+    setSkillErr("");
+    try {
+      setSkillData(await api.restoreBundledSkills());
+      setSkillMsg("Bundled skills restored.");
+    } catch (e: unknown) {
+      setSkillErr(e instanceof Error ? e.message : "Failed restoring bundled skills");
     }
   };
 
@@ -1898,10 +1915,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <p className="modal-desc">
                 Install a skill once — it is stored centrally and spread to
                 every supported engine's skills folder (Claude Code, Codex,
-                OpenCode, Qwen, OpenClaw, Hermes). Skill scripts are never
-                executed by SaIsoE Code; engines only read them. Engines
-                without a proven skills folder are listed below as not yet
-                supported.
+                OpenCode, Qwen, OpenClaw, Hermes). Ponytail and caveman
+                skills come bundled with the app. Bundled skills can be
+                disabled or deleted; your choice survives updates, and
+                deleted ones only come back via Restore bundled skills.
+                Skill scripts are never executed by SaIsoE Code; engines
+                only read them.
               </p>
               {skillMsg && <div className="inspector-banner">{skillMsg}</div>}
               {skillErr && <div className="error-banner">{skillErr}</div>}
@@ -1914,6 +1933,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <span className={`status-pill ${s.enabled ? "ok" : ""}`}>
                           {s.enabled ? "Enabled" : "Disabled"}
                         </span>
+                        {s.bundled && <span className="status-pill">Bundled</span>}
                       </div>
                       {s.description && <span className="provider-desc">{s.description}</span>}
                       <span className="provider-desc">
@@ -1946,6 +1966,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <span className="provider-desc">No skills yet. Install one below.</span>
                   </div>
                 )}
+              </div>
+              <div>
+                <button
+                  type="button"
+                  className="btn-sm btn-secondary"
+                  disabled={skillBusy}
+                  onClick={() => void restoreBundledSkills()}
+                >
+                  Restore bundled skills
+                </button>
               </div>
               <div className="section-split-head">
                 <span className="section-label">Install skill</span>
@@ -2005,7 +2035,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="provider-row">
                   <div className="provider-meta">
                     <span className="provider-name">Name (optional)</span>
-                    <span className="provider-desc">Defaults to the SKILL.md name</span>
+                    <span className="provider-desc">Defaults to the SKILL.md name; ignored when the source bundles several skills (all are installed)</span>
                   </div>
                   <div className="secret-input-row">
                     <input

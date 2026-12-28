@@ -35,5 +35,5 @@ pub use pkg::{
     DEFAULT_GLIBC_REPO, DEFAULT_TERMUX_REPO, PRESETS,
 };
 pub use prefix::{
-    bash_shim_status, ensure_bash_shim, fix_tree_paths, parse_target_pkg, write_saisoe_shell_launcher, rewrite_bytes_in_place, rewrite_file_bytes, DEFAULT_SAISOE_PKG, TERMUX_PKG,
+    bash_shim_status, ensure_bash_shim, ensure_shell_startup_readable, fix_tree_paths, parse_target_pkg, write_saisoe_shell_launcher, rewrite_bytes_in_place, rewrite_file_bytes, DEFAULT_SAISOE_PKG, TERMUX_PKG,
 };

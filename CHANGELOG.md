@@ -4,6 +4,31 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.7] - 2026-12-28
+
+### Added
+- **Bundled ponytail + caveman skills**: 29 skills ship with the app
+  (ponytail by DietrichGebert, MIT, `c018488`; caveman by Julius Brussee,
+  Apache-2.0/MIT, `95227c7`; see `third_party/NOTICE.md`). They are seeded
+  on daemon start and spread to supported engines like installed skills.
+  Disabling or deleting a bundled skill survives updates; deleted ones
+  only return via Settings → Skills → Restore bundled skills.
+
+### Fixed
+- **Multi-skill sources install**: skill install (GitHub repo/tree URL, zip,
+  folder) now scans recursively for `SKILL.md` files. A repo bundling
+  several skills under e.g. `skills/<name>/SKILL.md` (such as
+  dietrichgebert/ponytail, which previously failed with "no SKILL.md
+  found") installs all of them as separate skills and lists them in the
+  UI; the optional name only applies when the source contains exactly one
+  skill. GitHub "Download ZIP" archives with the `<repo>-main/` wrapper
+  folder work too. The no-skill error now explains what was searched.
+- **`bash.bashrc: Permission denied`** noise at the start of Claude Bash
+  sessions: `$PREFIX/etc` and its startup files (`bash.bashrc`, `profile`)
+  are made readable on daemon start and after package installs, and a
+  minimal `bash.bashrc` is created when missing. Existing file contents
+  are never rewritten.
+
 ## [1.4.6] - 2026-12-28
 
 ### Added

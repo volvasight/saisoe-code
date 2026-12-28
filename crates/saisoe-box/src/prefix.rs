@@ -209,6 +209,47 @@ fn write_executable_atomic(path: &Path, content: &str) -> Result<()> {
     Ok(())
 }
 
+/// Makes the shell startup files under `$PREFIX/etc` readable.
+///
+/// Termux bash reads `$PREFIX/etc/bash.bashrc` at startup; when the file
+/// (or the `etc` directory itself) lands with restrictive modes from a
+/// package extraction, every engine Bash session opens with
+/// `bash.bashrc: Permission denied` noise. Idempotent: existing files are
+/// only chmodded, never rewritten; a missing `bash.bashrc` gets a minimal
+/// one that restores `LD_LIBRARY_PATH` (a later bash package install
+/// overwrites it with its own). Called on daemon start and after package
+/// installs via `ensure_bash_shim`.
+pub fn ensure_shell_startup_readable(prefix: &Path) {
+    let etc = prefix.join("etc");
+    if std::fs::create_dir_all(&etc).is_err() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&etc, std::fs::Permissions::from_mode(0o755));
+        for name in ["bash.bashrc", "profile"] {
+            let path = etc.join(name);
+            if path.is_file() {
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
+            }
+        }
+    }
+    let bashrc = etc.join("bash.bashrc");
+    if !bashrc.exists() {
+        let content = format!(
+            "# [SaIsoE Code] Minimal bash startup; replaced when the bash package is installed.\n{LD_LIBRARY_PATH_SNIPPET}"
+        );
+        if std::fs::write(&bashrc, content).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&bashrc, std::fs::Permissions::from_mode(0o644));
+            }
+        }
+    }
+}
+
 /// Makes `$PREFIX/bin/bash` the shim script above, moving the real bash ELF
 /// to `bin/bash.real`. Idempotent and safe to run on every daemon start and
 /// after every package install:
@@ -227,6 +268,7 @@ fn write_executable_atomic(path: &Path, content: &str) -> Result<()> {
 ///
 /// Returns true when `bin/bash` is the shim afterwards.
 pub fn ensure_bash_shim(prefix: &Path) -> Result<bool> {
+    ensure_shell_startup_readable(prefix);
     let bin_dir = prefix.join("bin");
     std::fs::create_dir_all(&bin_dir)?;
     let bash = bin_dir.join("bash");
@@ -553,6 +595,50 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o755);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_startup_files_made_readable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path();
+        let etc = prefix.join("etc");
+        std::fs::create_dir_all(&etc).unwrap();
+        // Package extraction landed restrictive modes: bash prints
+        // "bash.bashrc: Permission denied" at every session start.
+        std::fs::write(etc.join("bash.bashrc"), "# user bashrc\n").unwrap();
+        std::fs::set_permissions(&etc, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(etc.join("bash.bashrc"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        ensure_shell_startup_readable(prefix);
+        assert_eq!(
+            std::fs::metadata(&etc).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(etc.join("bash.bashrc"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        // Existing content is never rewritten.
+        assert_eq!(
+            std::fs::read_to_string(etc.join("bash.bashrc")).unwrap(),
+            "# user bashrc\n"
+        );
+        // Missing bash.bashrc gets a minimal readable one; idempotent.
+        let dir2 = tempfile::tempdir().unwrap();
+        ensure_shell_startup_readable(dir2.path());
+        let created = dir2.path().join("etc/bash.bashrc");
+        assert!(created.exists());
+        assert_eq!(
+            std::fs::metadata(&created).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        ensure_shell_startup_readable(dir2.path());
     }
 
     #[test]
