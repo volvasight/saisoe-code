@@ -10,6 +10,7 @@ export type AgentKind =
   | "openclaw_cli"
   | "hermes_cli"
   | "zcode_cli"
+  | "muse_code_cli"
   | "generic_acp"
   | "direct_llm"
   | "pty_terminal"
@@ -472,6 +473,13 @@ export interface NineRouterApplyResult {
   detail: string;
 }
 
+export interface NvidiaBackupStatus {
+  configured: boolean;
+  key_count: number;
+  model: string;
+  applied?: NineRouterApplyResult[];
+}
+
 export interface NineRouterStatus {
   configured: boolean;
   base_url: string;
@@ -741,6 +749,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  getNvidiaBackup: () => req<NvidiaBackupStatus>("/api/nvidia-backup"),
+  updateNvidiaBackup: (body: {
+    api_keys?: string;
+    model?: string;
+    clear?: boolean;
+  }) =>
+    req<NvidiaBackupStatus>("/api/nvidia-backup", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   getSettings: () =>
     req<{
       max_workers: number;
@@ -820,6 +838,8 @@ export function agentLabel(kind: AgentKind): string {
       return "Hermes Agent";
     case "zcode_cli":
       return "ZCode";
+    case "muse_code_cli":
+      return "Muse Code";
     case "generic_acp":
       return "ACP Agent";
     case "direct_llm":

@@ -135,6 +135,17 @@ export const NATIVE_ENGINE_SPECS: NativeEngineSpec[] = [
     isAcp: true,
   },
   {
+    id: "muse",
+    kind: "muse_code_cli",
+    label: "Muse Code",
+    shortLabel: "Muse",
+    meta: "Meta static · large download",
+    provider: "muse",
+    defaultCommand: "muse",
+    tuiCommand: "muse",
+    isAcp: false,
+  },
+  {
     id: "zcode",
     kind: "zcode_cli",
     label: "ZCode",

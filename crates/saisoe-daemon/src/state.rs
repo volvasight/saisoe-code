@@ -32,6 +32,32 @@ pub const KNOWN_SECRET_KEYS: &[&str] = &[
     crate::nine_router::KEY_BASE_URL,
     crate::nine_router::KEY_API_KEY,
     crate::nine_router::KEY_MODEL,
+    // NVIDIA NIM backup keys/model. Daemon-only: never handed to an engine
+    // or terminal environment (see TERMINAL_SECRET_KEYS).
+    crate::nvidia_proxy::KEY_NVIDIA_API_KEYS,
+    crate::nvidia_proxy::KEY_NVIDIA_MODEL,
+];
+
+/// Saved settings the user's own terminal may see: everything except the
+/// NVIDIA backup keys, which only the daemon proxy may use.
+pub const TERMINAL_SECRET_KEYS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_BASE_URL",
+    "GEMINI_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "OLLAMA_HOST",
+    "OLLAMA_BASE_URL",
+    "OLLAMA_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "MOONSHOT_API_KEY",
+    "DASHSCOPE_API_KEY",
+    "MINIMAX_API_KEY",
+    "ZHIPU_API_KEY",
+    "KILOCODE_API_KEY",
+    crate::nine_router::KEY_BASE_URL,
+    crate::nine_router::KEY_API_KEY,
+    crate::nine_router::KEY_MODEL,
 ];
 
 /// Keys for engines that can use a model from any provider, including the
@@ -85,6 +111,7 @@ pub fn engine_secret_keys(kind: &AgentKind) -> &'static [&'static str] {
         AgentKind::MiniMaxCli => &["MINIMAX_API_KEY"],
         AgentKind::DeepSeekCli => &["DEEPSEEK_API_KEY"],
         AgentKind::ZCodeCli => &["ZHIPU_API_KEY"],
+        AgentKind::MuseCodeCli => &["NINEROUTER_API_KEY"],
         // The daemon calls the provider itself; the agent's shell commands need no key.
         AgentKind::DirectLlm => &[],
         AgentKind::OpenCodeAcp
@@ -94,7 +121,7 @@ pub fn engine_secret_keys(kind: &AgentKind) -> &'static [&'static str] {
         | AgentKind::HermesCli => MULTI_PROVIDER_KEYS,
         AgentKind::GenericAcp => MULTI_PROVIDER_KEYS_NO_NINE_ROUTER,
         // The user's own shell may launch any engine by hand.
-        AgentKind::PtyTerminal => KNOWN_SECRET_KEYS,
+        AgentKind::PtyTerminal => TERMINAL_SECRET_KEYS,
     }
 }
 
@@ -114,6 +141,7 @@ pub fn terminal_agent_kind(command: &str) -> Option<AgentKind> {
         "mcode" => Some(AgentKind::MiniMaxCli),
         "dsh" => Some(AgentKind::DeepSeekCli),
         "zcode" => Some(AgentKind::ZCodeCli),
+        "muse" => Some(AgentKind::MuseCodeCli),
         _ => None,
     }
 }
@@ -122,7 +150,7 @@ pub fn terminal_agent_kind(command: &str) -> Option<AgentKind> {
 pub fn terminal_secret_keys(command: &str) -> &'static [&'static str] {
     match terminal_agent_kind(command) {
         Some(kind) => engine_secret_keys(&kind),
-        None => KNOWN_SECRET_KEYS,
+        None => TERMINAL_SECRET_KEYS,
     }
 }
 
@@ -283,6 +311,8 @@ pub struct AppState {
     pub ota_last_check: Arc<RwLock<Option<crate::ota::OtaCheckResult>>>,
     pub ota_last_error: Arc<RwLock<Option<String>>>,
     pub ota_downloaded_apk: Arc<RwLock<Option<crate::ota::DownloadedApkInfo>>>,
+    /// Round-robin/cooldown state for the NVIDIA NIM backup keys.
+    pub nvidia_pool: Arc<crate::nvidia_proxy::KeyPool>,
 }
 
 impl AppState {
@@ -333,6 +363,7 @@ impl AppState {
             ota_last_check: Arc::new(RwLock::new(None)),
             ota_last_error: Arc::new(RwLock::new(None)),
             ota_downloaded_apk: Arc::new(RwLock::new(None)),
+            nvidia_pool: Arc::new(crate::nvidia_proxy::KeyPool::default()),
         }
     }
 
@@ -363,6 +394,29 @@ impl AppState {
         crate::nine_router::preset_from_secrets(&self.secrets_snapshot().await)
     }
 
+    /// The 9router preset as engines should use it: when the NVIDIA NIM
+    /// backup is configured (keys + model) and the preset is active, engines
+    /// are pointed at the daemon fallback proxy instead of 9router directly.
+    pub async fn effective_nine_router_preset(
+        &self,
+    ) -> Result<Option<crate::nine_router::NineRouterPreset>, String> {
+        let secrets = self.secrets_snapshot().await;
+        let mut preset = crate::nine_router::preset_from_secrets(&secrets)?;
+        if let Some(p) = preset.as_mut() {
+            if p.is_active() {
+                let proxy = format!("{}/proxy", self.daemon_url.trim_end_matches('/'));
+                // Muse Code always uses the proxy (catalog + backup).
+                p.muse_proxy_root = Some(proxy.clone());
+                if crate::nvidia_proxy::nvidia_from_secrets(&secrets)
+                    .is_some_and(|n| n.is_active())
+                {
+                    p.proxy_root = Some(proxy);
+                }
+            }
+        }
+        Ok(preset)
+    }
+
     /// Saved settings for a turn: all of them when the daemon calls the provider itself,
     /// otherwise only what the engine's process may see.
     pub async fn secrets_for_turn(&self, kind: &AgentKind) -> HashMap<String, String> {
@@ -370,6 +424,13 @@ impl AppState {
         if *kind != AgentKind::DirectLlm {
             let keys = engine_secret_keys(kind);
             secrets.retain(|k, _| keys.contains(&k.as_str()));
+        } else if let Some(keys) = secrets.get_mut(crate::nvidia_proxy::KEY_NVIDIA_API_KEYS) {
+            // Direct API only needs to know the NVIDIA backup is configured
+            // so it can route through the daemon proxy; the keys themselves
+            // never leave the proxy.
+            if !keys.trim().is_empty() {
+                *keys = "configured".to_string();
+            }
         }
         secrets
     }
@@ -380,7 +441,8 @@ impl AppState {
         for key in KNOWN_SECRET_KEYS {
             let val = guard.get(*key).map(String::as_str).unwrap_or("");
             let configured = !val.is_empty();
-            let hint = if !configured {
+            let hint = if !configured || *key == crate::nvidia_proxy::KEY_NVIDIA_API_KEYS {
+                // Never hint any part of the NVIDIA key list.
                 String::new()
             } else if val.len() <= 8 {
                 "****".to_string()
@@ -481,7 +543,7 @@ impl AppState {
             }
         }
         if let Some(kind) = kind {
-            if let Ok(Some(preset)) = crate::nine_router::preset_from_secrets(&secrets) {
+            if let Ok(Some(preset)) = self.effective_nine_router_preset().await {
                 for (k, v) in crate::nine_router::derived_env(kind, &preset) {
                     match env.iter_mut().find(|(ek, _)| *ek == k) {
                         Some(slot) => slot.1 = v,

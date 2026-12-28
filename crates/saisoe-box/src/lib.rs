@@ -2,6 +2,7 @@ pub mod agy_native;
 pub mod claude_native;
 pub mod codex_native;
 pub mod engines;
+pub mod muse_native;
 pub mod pkg;
 pub mod prefix;
 
@@ -16,11 +17,16 @@ pub use claude_native::{
 };
 pub use codex_native::{
     detect_codex_target, inspect_native_codex_status, install_official_codex_native,
-    write_codex_native_wrapper, NativeCodexInstallResult, NativeCodexStatus, CODEX_RELEASES_BASE,
+    refresh_codex_native_wrapper, write_codex_native_wrapper, NativeCodexInstallResult, NativeCodexStatus, CODEX_RELEASES_BASE,
+};
+pub use muse_native::{
+    inspect_native_muse_status, install_official_muse_native, refresh_muse_native_wrapper,
+    write_muse_native_wrapper, NativeMuseInstallResult, NativeMuseStatus, MUSE_CHANNEL_URL,
 };
 pub use engines::{
     detect_kilo_asset, inspect_all_native_engines, install_kilo_native,
-    install_native_engine_by_id, is_known_engine_id, write_hermes_wrapper, write_kilo_wrapper,
+    install_native_engine_by_id, is_known_engine_id, refresh_kilo_wrapper, write_hermes_wrapper,
+    write_kilo_wrapper,
     write_npm_engine_wrapper, write_zcode_wrapper, NativeEngineInstallResult, NativeEngineStatus,
     KILO_RELEASES_BASE,
 };

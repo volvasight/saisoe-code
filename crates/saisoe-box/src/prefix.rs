@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 /// Standard Termux Android package ID (exactly 10 bytes). Termux packages hardcode
@@ -11,6 +11,36 @@ pub const TERMUX_PKG: &str = "com.termux";
 /// symlinks are rewritten with the full package ID (length may change), while
 /// binary files keep their embedded strings (see `rewrite_file_bytes`).
 pub const DEFAULT_SAISOE_PKG: &str = "id.volvasight.saisoecode";
+
+
+/// Shell snippet that puts the prefix libraries back on `LD_LIBRARY_PATH`.
+///
+/// The glibc engine wrappers must `unset LD_LIBRARY_PATH` before exec, or the
+/// glibc loader picks up bionic libraries. But the shell those engines spawn
+/// for their Bash tool is a bionic prefix binary (`$PREFIX/bin/bash`) that
+/// needs `libandroid-support.so` from `$PREFIX/lib`; without this it dies
+/// with `CANNOT LINK EXECUTABLE ... library "libandroid-support.so" not
+/// found`. Sourcing this snippet in the spawned shell (Claude's
+/// `CLAUDE_ENV_FILE`, bash's `BASH_ENV`, sh's `ENV`) restores it without
+/// leaking the path into the glibc engine process itself. Idempotent: the
+/// prefix lib dir is only prepended when it is not already present.
+pub const LD_LIBRARY_PATH_SNIPPET: &str = "if [ -n \"${PREFIX:-}\" ] && [ -d \"$PREFIX/lib\" ]; then\n  case \":${LD_LIBRARY_PATH:-}:\" in\n    *\":$PREFIX/lib:\"*) ;;\n    *) export LD_LIBRARY_PATH=\"$PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\" ;;\n  esac\nfi\n";
+
+/// Content of `etc/shell-env.sh`, sourced by shells the glibc engines spawn.
+pub const SHELL_ENV_SCRIPT: &str = concat!(
+    "# [SaIsoE Code] Sourced via BASH_ENV/ENV by shells spawned from glibc engines.\n",
+    "if [ -n \"${PREFIX:-}\" ] && [ -d \"$PREFIX/lib\" ]; then\n  case \":${LD_LIBRARY_PATH:-}:\" in\n    *\":$PREFIX/lib:\"*) ;;\n    *) export LD_LIBRARY_PATH=\"$PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\" ;;\n  esac\nfi\n"
+);
+
+/// Writes `etc/shell-env.sh` under the prefix, creating `etc/` if needed.
+pub fn write_shell_env_script(prefix: &Path) -> Result<PathBuf> {
+    let path = prefix.join("etc/shell-env.sh");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, SHELL_ENV_SCRIPT)?;
+    Ok(path)
+}
 
 /// Maximum file size eligible for in-memory prefix rewriting (256 MiB).
 const MAX_REWRITE_BYTES: u64 = 256 * 1024 * 1024;

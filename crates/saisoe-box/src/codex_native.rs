@@ -86,6 +86,19 @@ pub fn inspect_native_codex_status(prefix: &Path) -> NativeCodexStatus {
     }
 }
 
+
+/// Rewrites the launcher of an existing installation so app updates reach it
+/// without reinstalling Codex. Launchers not written by SaIsoE Code are left alone.
+pub fn refresh_codex_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<bool> {
+    let is_ours = std::fs::read_to_string(prefix.join("bin/codex"))
+        .is_ok_and(|script| script.contains("[SaIsoE Code]"));
+    if !is_ours {
+        return Ok(false);
+    }
+    write_codex_native_wrapper(prefix, target_pkg)?;
+    Ok(true)
+}
+
 pub fn write_codex_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<PathBuf> {
     let pkg_str = target_pkg;
     let shebang = if prefix.to_string_lossy().starts_with("/data/") {
@@ -121,9 +134,15 @@ pub fn write_codex_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<Pat
          if [ -x \"$PREFIX_DIR/bin/bash\" ]; then\n\
            export SHELL=\"${{SHELL:-$PREFIX_DIR/bin/bash}}\"\n\
          fi\n\
+         if [ -f \"$PREFIX_DIR/etc/shell-env.sh\" ]; then\n\
+           export BASH_ENV=\"${{BASH_ENV:-$PREFIX_DIR/etc/shell-env.sh}}\"\n\
+           export ENV=\"${{ENV:-$PREFIX_DIR/etc/shell-env.sh}}\"\n\
+         fi\n\
          mkdir -p \"$TMPDIR\" \"$CODEX_HOME\" 2>/dev/null || true\n\
          exec \"$CODEX_ELF\" \"$@\"\n"
     );
+
+    crate::prefix::write_shell_env_script(prefix)?;
 
     let bin_wrapper = prefix.join("bin/codex");
     if let Some(parent) = bin_wrapper.parent() {
@@ -480,6 +499,15 @@ mod tests {
         assert!(text.contains("CODEX_HOME="));
         assert!(text.contains("unset LD_LIBRARY_PATH"));
         assert!(text.contains("exec \"$CODEX_ELF\" \"$@\""));
+        assert!(text.contains("BASH_ENV"));
+        assert!(text.contains("etc/shell-env.sh"));
+        let shell_env = std::fs::read_to_string(prefix.join("etc/shell-env.sh")).unwrap();
+        assert!(shell_env.contains("LD_LIBRARY_PATH"));
+        assert!(shell_env.contains("$PREFIX/lib"));
+        // Refresh rewrites our launcher (and the shell env file) on app update.
+        std::fs::remove_file(prefix.join("etc/shell-env.sh")).unwrap();
+        assert!(refresh_codex_native_wrapper(prefix, DEFAULT_SAISOE_PKG).unwrap());
+        assert!(prefix.join("etc/shell-env.sh").exists());
 
         let st1 = inspect_native_codex_status(prefix);
         assert!(st1.installed);

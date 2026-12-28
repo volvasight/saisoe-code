@@ -163,6 +163,7 @@ pub fn is_known_engine_id(id: &str) -> bool {
             | "openclaw"
             | "hermes"
             | "zcode"
+            | "muse"
     )
 }
 
@@ -248,6 +249,20 @@ fn shell_shebang(prefix: &Path, target_pkg: &str) -> String {
     }
 }
 
+
+/// Rewrites the Kilo launcher of an existing installation so app updates
+/// reach it without reinstalling. Launchers not written by SaIsoE Code are
+/// left alone.
+pub fn refresh_kilo_wrapper(prefix: &Path, target_pkg: &str) -> Result<bool> {
+    let is_ours = std::fs::read_to_string(prefix.join("bin/kilo"))
+        .is_ok_and(|script| script.contains("[SaIsoE Code]"));
+    if !is_ours {
+        return Ok(false);
+    }
+    write_kilo_wrapper(prefix, target_pkg)?;
+    Ok(true)
+}
+
 pub fn write_kilo_wrapper(prefix: &Path, target_pkg: &str) -> Result<PathBuf> {
     let shebang = shell_shebang(prefix, target_pkg);
     let make_script = |rel: &str| {
@@ -277,10 +292,15 @@ pub fn write_kilo_wrapper(prefix: &Path, target_pkg: &str) -> Result<PathBuf> {
              if [ -x \"$PREFIX_DIR/bin/bash\" ]; then\n\
                export SHELL=\"${{SHELL:-$PREFIX_DIR/bin/bash}}\"\n\
              fi\n\
+             if [ -f \"$PREFIX_DIR/etc/shell-env.sh\" ]; then\n\
+               export BASH_ENV=\"${{BASH_ENV:-$PREFIX_DIR/etc/shell-env.sh}}\"\n\
+               export ENV=\"${{ENV:-$PREFIX_DIR/etc/shell-env.sh}}\"\n\
+             fi\n\
              mkdir -p \"$TMPDIR\" 2>/dev/null || true\n\
              exec \"$KILO_ELF\" \"$@\"\n"
         )
     };
+    crate::prefix::write_shell_env_script(prefix)?;
     let bin_wrapper = prefix.join("bin/kilo");
     write_exec_file(&bin_wrapper, &make_script(".."))?;
     let local_wrapper = prefix.join("home/.local/bin/kilo");
@@ -391,7 +411,7 @@ pub fn write_zcode_wrapper(prefix: &Path, target_pkg: &str) -> Result<PathBuf> {
 }
 
 pub fn inspect_all_native_engines(prefix: &Path) -> Vec<NativeEngineStatus> {
-    let mut out = Vec::with_capacity(12);
+    let mut out = Vec::with_capacity(13);
 
     // 1. Claude Code
     let cn = inspect_native_claude_status(prefix);
@@ -608,6 +628,28 @@ pub fn inspect_all_native_engines(prefix: &Path) -> Vec<NativeEngineStatus> {
         tui_command: "zcode".into(),
         auth_hint: "Open Terminal and run 'zcode login', or set ZHIPU_API_KEY.".into(),
         upstream_url: "https://github.com/zai-org/ZCode".into(),
+    });
+
+    // 13. Muse Code (Meta static binary, large download)
+    let muse = crate::muse_native::inspect_native_muse_status(prefix);
+    out.push(NativeEngineStatus {
+        id: "muse".into(),
+        agent_kind: "muse_code_cli".into(),
+        name: "Muse Code".into(),
+        short_name: "Muse".into(),
+        tagline: "Meta's Muse Code CLI. Large download (hundreds of MB); routed via 9router/NVIDIA backup when the preset is on.".into(),
+        protocol: "stream-json".into(),
+        runtime: "static".into(),
+        installed: muse.installed,
+        prereqs_ready: true,
+        prereq_label: "static binary, no prereqs".into(),
+        version: muse.version,
+        sha256: muse.sha256,
+        wrapper_path: muse.wrapper_path,
+        default_command: "muse".into(),
+        tui_command: "muse".into(),
+        auth_hint: "With the 9router preset on, no Meta login is needed. Otherwise run 'muse login' in Terminal.".into(),
+        upstream_url: "https://dev.meta.ai/docs/muse-code".into(),
     });
 
     out
@@ -1380,6 +1422,27 @@ where
             })
             .await
         }
+        "muse" => {
+            let l2 = Arc::clone(&log);
+            let res = crate::muse_native::install_official_muse_native(
+                prefix,
+                target_pkg,
+                None,
+                move |s| {
+                    if let Ok(mut cb) = l2.lock() {
+                        cb(s);
+                    }
+                },
+            )
+            .await?;
+            Ok(NativeEngineInstallResult {
+                id: "muse".into(),
+                version: res.version,
+                sha256: Some(res.sha256),
+                wrapper_path: res.wrapper_path,
+                detail: "Installed official Muse Code ARM64 binary (verified against Meta's manifest).".into(),
+            })
+        }
         "hermes" => install_hermes_native(prefix, target_pkg, &log).await,
         "zcode" => install_zcode_native(prefix, target_pkg, &log).await,
         other => {
@@ -1400,16 +1463,16 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[test]
-    fn inspect_all_native_engines_returns_12_engines() {
+    fn inspect_all_native_engines_returns_13_engines() {
         let tmp = tempfile::tempdir().unwrap();
         let list = inspect_all_native_engines(tmp.path());
-        assert_eq!(list.len(), 12);
+        assert_eq!(list.len(), 13);
         let ids: Vec<&str> = list.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(
             ids,
             vec![
                 "claude", "opencode", "agy", "codex", "kilo", "qwen", "kimi", "minimax",
-                "deepseek", "openclaw", "hermes", "zcode"
+                "deepseek", "openclaw", "hermes", "zcode", "muse"
             ]
         );
         for e in &list {

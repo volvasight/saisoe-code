@@ -1,6 +1,7 @@
 use anyhow::Result;
 use saisoe_box::{
-    bootstrap_prefix, parse_target_pkg, refresh_claude_native_wrapper, DEFAULT_SAISOE_PKG,
+    bootstrap_prefix, parse_target_pkg, refresh_claude_native_wrapper,
+    refresh_codex_native_wrapper, refresh_kilo_wrapper, refresh_muse_native_wrapper, DEFAULT_SAISOE_PKG,
 };
 use saisoe_core::{DbHandle, SessionStatus};
 use saisoe_daemon::claude_terminal;
@@ -97,6 +98,15 @@ async fn main() -> Result<()> {
     let _ = bootstrap_prefix(&prefix_dir, &target_pkg);
     if let Err(e) = refresh_claude_native_wrapper(&prefix_dir, &target_pkg) {
         tracing::warn!("could not refresh the Claude Code launcher: {e:#}");
+    }
+    if let Err(e) = refresh_codex_native_wrapper(&prefix_dir, &target_pkg) {
+        tracing::warn!("could not refresh the Codex launcher: {e:#}");
+    }
+    if let Err(e) = refresh_kilo_wrapper(&prefix_dir, &target_pkg) {
+        tracing::warn!("could not refresh the Kilo launcher: {e:#}");
+    }
+    if let Err(e) = refresh_muse_native_wrapper(&prefix_dir, &target_pkg) {
+        tracing::warn!("could not refresh the Muse Code launcher: {e:#}");
     }
 
     let db = DbHandle::open(&data_dir.join("saisoe.db"))?;

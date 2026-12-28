@@ -24,6 +24,7 @@ import {
   NativeCodexStatus,
   NativeEngineStatus,
   NineRouterStatus,
+  NvidiaBackupStatus,
   OtaCheckResult,
   OtaProgressEvent,
   OtaStatus,
@@ -125,6 +126,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [nineBusy, setNineBusy] = useState(false);
   const [nineMsg, setNineMsg] = useState("");
   const [nineErr, setNineErr] = useState("");
+
+  const [nvidiaStatus, setNvidiaStatus] = useState<NvidiaBackupStatus | null>(null);
+  const [nvidiaKeys, setNvidiaKeys] = useState("");
+  const [nvidiaModel, setNvidiaModel] = useState("");
+  const [nvidiaBusy, setNvidiaBusy] = useState(false);
+  const [nvidiaMsg, setNvidiaMsg] = useState("");
+  const [nvidiaErr, setNvidiaErr] = useState("");
 
   const [presets, setPresets] = useState<PkgPreset[]>([]);
   const [installed, setInstalled] = useState<InstalledPkg[]>([]);
@@ -270,7 +278,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const loadAll = async () => {
     try {
-      const [i, sec, cat, br, set, cn, ag, cx, engs, nine] = await Promise.all([
+      const [i, sec, cat, br, set, cn, ag, cx, engs, nine, nvidia] = await Promise.all([
         api.getInfo(),
         api.getSecrets(),
         api.pkgCatalog(),
@@ -281,7 +289,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         api.getNativeCodexStatus(),
         api.getEnginesStatus(),
         api.getNineRouter(),
+        api.getNvidiaBackup(),
       ]);
+      setNvidiaStatus(nvidia);
+      setNvidiaModel(nvidia.model || "");
       setNineStatus(nine);
       setNineBaseUrl(nine.base_url || "");
       setNineModel(nine.model || "");
@@ -459,6 +470,56 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setNineErr(e instanceof Error ? e.message : "Failed clearing 9router preset");
     } finally {
       setNineBusy(false);
+    }
+  };
+
+  const saveNvidiaBackup = async () => {
+    setNvidiaBusy(true);
+    setNvidiaErr("");
+    setNvidiaMsg("");
+    try {
+      const status = await api.updateNvidiaBackup({
+        api_keys: nvidiaKeys.trim() || undefined,
+        model: nvidiaModel.trim(),
+      });
+      // Persist in the Android vault so the backup survives restarts.
+      if (nvidiaKeys.trim()) saveHostSecret("NVIDIA_API_KEYS", nvidiaKeys.trim());
+      if (status.model) {
+        saveHostSecret("NVIDIA_MODEL", status.model);
+      } else {
+        deleteHostSecret("NVIDIA_MODEL");
+      }
+      setNvidiaStatus(status);
+      setNvidiaModel(status.model || "");
+      setNvidiaKeys("");
+      setNvidiaMsg(
+        status.configured
+          ? `NVIDIA backup active with ${status.key_count} key${status.key_count === 1 ? "" : "s"} rotating automatically when 9router fails.`
+          : "Saved. Add at least one key and a model to activate the backup."
+      );
+    } catch (e: unknown) {
+      setNvidiaErr(e instanceof Error ? e.message : "Failed saving NVIDIA backup");
+    } finally {
+      setNvidiaBusy(false);
+    }
+  };
+
+  const clearNvidiaBackup = async () => {
+    setNvidiaBusy(true);
+    setNvidiaErr("");
+    setNvidiaMsg("");
+    try {
+      const status = await api.updateNvidiaBackup({ clear: true });
+      deleteHostSecret("NVIDIA_API_KEYS");
+      deleteHostSecret("NVIDIA_MODEL");
+      setNvidiaStatus(status);
+      setNvidiaModel("");
+      setNvidiaKeys("");
+      setNvidiaMsg("NVIDIA backup removed. Engines talk to 9router directly again.");
+    } catch (e: unknown) {
+      setNvidiaErr(e instanceof Error ? e.message : "Failed clearing NVIDIA backup");
+    } finally {
+      setNvidiaBusy(false);
     }
   };
 
@@ -1056,6 +1117,83 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
 
               <div className="section-split-head">
+                <span className="section-label">NVIDIA NIM (backup 9router)</span>
+                <span className={`status-pill ${nvidiaStatus?.configured ? "ok" : ""}`}>
+                  {nvidiaStatus?.configured
+                    ? `Active · ${nvidiaStatus.key_count} key${nvidiaStatus.key_count === 1 ? "" : "s"}`
+                    : nvidiaStatus && nvidiaStatus.key_count > 0
+                    ? `${nvidiaStatus.key_count} keys saved, model missing`
+                    : "Not set"}
+                </span>
+              </div>
+              <p className="modal-desc">
+                Optional backup: when 9router answers 429/5xx or cannot be reached,
+                Claude Code, Codex, OpenCode, Kilo, Qwen, OpenClaw, Hermes, Muse Code
+                and Direct API fall back to NVIDIA NIM through the local daemon proxy.
+                Paste as many <code>nvapi-</code> keys as you like, one per line — they
+                rotate automatically and a rate-limited key cools down for a minute.
+                Keys stay in AndroidKeyStore and only the daemon proxy uses them; they
+                are never written to engine configs. AGY is not proxied and keeps
+                talking to 9router directly.
+              </p>
+              {nvidiaMsg && <div className="inspector-banner">{nvidiaMsg}</div>}
+              {nvidiaErr && <div className="error-banner">{nvidiaErr}</div>}
+              <div className="settings-group">
+                <div className="provider-row">
+                  <div className="provider-meta">
+                    <span className="provider-name">NVIDIA API keys</span>
+                    <span className="provider-desc">
+                      {nvidiaStatus && nvidiaStatus.key_count > 0
+                        ? `${nvidiaStatus.key_count} saved — leave empty to keep them, paste to replace`
+                        : "One nvapi- key per line"}
+                    </span>
+                  </div>
+                  <div className="secret-input-row">
+                    <textarea
+                      rows={3}
+                      placeholder={"nvapi-...\nnvapi-..."}
+                      value={nvidiaKeys}
+                      onChange={(e) => setNvidiaKeys(e.target.value)}
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                  </div>
+                </div>
+                <div className="provider-row">
+                  <div className="provider-meta">
+                    <span className="provider-name">NVIDIA model</span>
+                    <span className="provider-desc">Hosted NIM model with tool calling</span>
+                  </div>
+                  <div className="secret-input-row">
+                    <input
+                      type="text"
+                      placeholder="nvidia/llama-3.3-nemotron-super-49b-v1.5"
+                      value={nvidiaModel}
+                      onChange={(e) => setNvidiaModel(e.target.value)}
+                    />
+                    <button
+                      className="btn-sm btn-primary"
+                      onClick={() => void saveNvidiaBackup()}
+                      disabled={nvidiaBusy}
+                    >
+                      Save preset
+                    </button>
+                    {nvidiaStatus && (nvidiaStatus.key_count > 0 || nvidiaStatus.model) && (
+                      <button
+                        className="icon-btn"
+                        onClick={() => void clearNvidiaBackup()}
+                        disabled={nvidiaBusy}
+                        title="Remove NVIDIA backup"
+                        aria-label="Remove NVIDIA backup"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="section-split-head">
                 <span className="section-label">API Providers</span>
               </div>
               <p className="modal-desc">
@@ -1291,9 +1429,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div>
                     <div className="engine-card-title">Updates</div>
                     <div className="engine-card-sub">
-                      App v{otaStatus?.app_version || info?.version || "1.4.0"} (build{" "}
+                      App v{otaStatus?.app_version || info?.version || "1.4.1"} (build{" "}
                       {otaStatus?.version_code ?? info?.version_code ?? 20}) · Web UI v
-                      {otaStatus?.web_version || info?.web_version || info?.version || "1.4.0"}
+                      {otaStatus?.web_version || info?.web_version || info?.version || "1.4.1"}
                       {otaStatus?.web_is_ota ? " (OTA)" : ""}
                     </div>
                   </div>
@@ -1541,17 +1679,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 Set Android battery usage for SaIsoE Code to <strong>Unrestricted</strong> to keep the background daemon active when switching apps.
               </div>
 
-              <div className="engine-card">
-                <div className="secret-head">
-                  <span>About</span>
-                </div>
-                <p className="modal-desc">
-                  SaIsoE Code is a fork based on Prabu Code (basis Prabu Code v1.3.1),
-                  rebranded with a 9router preset. Licensed under MIT OR Apache-2.0;
-                  original copyright and license texts are kept in the repository.
-                  Updates come from volvasight/saisoe-code.
-                </p>
-              </div>
             </div>
           )}
         </div>

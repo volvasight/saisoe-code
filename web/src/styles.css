@@ -2745,6 +2745,7 @@ code {
 .field textarea,
 .secret-input-row input[type="password"],
 .secret-input-row input[type="text"],
+.secret-input-row textarea,
 .pkg-search input {
   background: var(--bg-canvas);
   border: 1px solid var(--border);
@@ -3072,6 +3073,7 @@ code {
 }
 
 .secret-input-row input,
+.secret-input-row textarea,
 .pkg-search input {
   flex: 1;
   min-width: 0;

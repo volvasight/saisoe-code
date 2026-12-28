@@ -26,12 +26,27 @@ pub struct NineRouterPreset {
     pub api_key: String,
     /// Default model/combo name; may be empty until the user fills it in.
     pub model: String,
+    /// Daemon fallback-proxy root (`<daemon_url>/proxy`) when the NVIDIA NIM
+    /// backup is configured. Engines that speak Anthropic/OpenAI formats are
+    /// pointed here instead of straight at 9router; AGY (Gemini format) is
+    /// not proxied and always uses `root` directly.
+    pub proxy_root: Option<String>,
+    /// Daemon proxy root for Muse Code, set whenever the preset is active
+    /// (even without the NVIDIA backup): Muse always goes through the proxy
+    /// so its proprietary model catalog is served and the backup can apply.
+    pub muse_proxy_root: Option<String>,
 }
 
 impl NineRouterPreset {
-    /// OpenAI-compatible base URL (`root + /v1`).
+    /// Root engines should talk to: the daemon fallback proxy when the
+    /// NVIDIA backup is on, otherwise 9router itself.
+    pub fn effective_root(&self) -> &str {
+        self.proxy_root.as_deref().unwrap_or(&self.root)
+    }
+
+    /// OpenAI-compatible base URL (`effective_root + /v1`).
     pub fn openai_base_url(&self) -> String {
-        format!("{}/v1", self.root)
+        format!("{}/v1", self.effective_root())
     }
 
     /// The preset only drives engine environments once address and key are
@@ -64,6 +79,8 @@ pub fn preset_from_secrets(
             .get(KEY_MODEL)
             .map(|s| s.trim().to_string())
             .unwrap_or_default(),
+        proxy_root: None,
+        muse_proxy_root: None,
     }))
 }
 
@@ -76,13 +93,24 @@ pub fn derived_env(kind: &AgentKind, preset: &NineRouterPreset) -> Vec<(String, 
     match kind {
         AgentKind::ClaudeBridge => {
             let mut env = vec![
-                ("ANTHROPIC_BASE_URL".into(), preset.root.clone()),
+                ("ANTHROPIC_BASE_URL".into(), preset.effective_root().to_string()),
                 ("ANTHROPIC_AUTH_TOKEN".into(), preset.api_key.clone()),
                 // Cleared so Claude Code cannot fall back to a paid Anthropic key.
                 ("ANTHROPIC_API_KEY".into(), String::new()),
             ];
             if !preset.model.is_empty() {
                 env.push(("ANTHROPIC_MODEL".into(), preset.model.clone()));
+                // Claude Code also asks for its tier aliases (e.g.
+                // claude-sonnet-5) and a small/fast model; a 9router combo
+                // does not know those names, so pin every tier to the combo.
+                for alias in [
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                    "ANTHROPIC_SMALL_FAST_MODEL",
+                ] {
+                    env.push((alias.into(), preset.model.clone()));
+                }
             }
             env
         }
@@ -98,6 +126,22 @@ pub fn derived_env(kind: &AgentKind, preset: &NineRouterPreset) -> Vec<(String, 
         | AgentKind::QwenCli
         | AgentKind::OpenClawCli
         | AgentKind::HermesCli => vec![(KEY_API_KEY.into(), preset.api_key.clone())],
+        AgentKind::MuseCodeCli => {
+            let mut env = vec![
+                ("META_API_KEY".into(), preset.api_key.clone()),
+                ("MUSE_NO_AUTO_UPDATE".into(), "1".into()),
+            ];
+            if let Some(proxy) = &preset.muse_proxy_root {
+                env.push((
+                    "SAISOE_MUSE_BASE_URL".into(),
+                    format!("{}/v1", proxy.trim_end_matches('/')),
+                ));
+            }
+            if !preset.model.is_empty() {
+                env.push(("MUSE_MODEL".into(), preset.model.clone()));
+            }
+            env
+        }
         AgentKind::AgyCli => vec![
             ("GOOGLE_GEMINI_BASE_URL".into(), preset.root.clone()),
             ("GEMINI_API_KEY".into(), preset.api_key.clone()),
@@ -749,6 +793,8 @@ mod tests {
             root: "http://127.0.0.1:20128".into(),
             api_key: "test-key-not-real".into(),
             model: "my-combo".into(),
+            proxy_root: None,
+            muse_proxy_root: None,
         }
     }
 
@@ -764,6 +810,44 @@ mod tests {
         assert!(claude.contains(&("ANTHROPIC_AUTH_TOKEN".into(), "test-key-not-real".into())));
         assert!(claude.contains(&("ANTHROPIC_API_KEY".into(), String::new())));
         assert!(claude.contains(&("ANTHROPIC_MODEL".into(), "my-combo".into())));
+        for alias in [
+            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            "ANTHROPIC_SMALL_FAST_MODEL",
+        ] {
+            assert!(
+                claude.contains(&(alias.into(), "my-combo".into())),
+                "missing {alias}"
+            );
+        }
+        // With the NVIDIA backup proxy on, Claude/Codex configs go through
+        // the daemon proxy while AGY stays on 9router directly.
+        let mut proxied = p.clone();
+        proxied.proxy_root = Some("http://127.0.0.1:45207/proxy".into());
+        let claude = derived_env(&AgentKind::ClaudeBridge, &proxied);
+        assert!(claude.contains(&(
+            "ANTHROPIC_BASE_URL".into(),
+            "http://127.0.0.1:45207/proxy".into()
+        )));
+        assert_eq!(
+            proxied.openai_base_url(),
+            "http://127.0.0.1:45207/proxy/v1"
+        );
+        let mut muse_preset = p.clone();
+        muse_preset.muse_proxy_root = Some("http://127.0.0.1:45207/proxy".into());
+        let muse = derived_env(&AgentKind::MuseCodeCli, &muse_preset);
+        assert!(muse.contains(&("META_API_KEY".into(), "test-key-not-real".into())));
+        assert!(muse.contains(&("MUSE_MODEL".into(), "my-combo".into())));
+        assert!(muse.contains(&(
+            "SAISOE_MUSE_BASE_URL".into(),
+            "http://127.0.0.1:45207/proxy/v1".into()
+        )));
+        let agy = derived_env(&AgentKind::AgyCli, &proxied);
+        assert!(agy.contains(&(
+            "GOOGLE_GEMINI_BASE_URL".into(),
+            "http://127.0.0.1:20128".into()
+        )));
 
         let agy = derived_env(&AgentKind::AgyCli, &p);
         assert!(agy.contains(&(

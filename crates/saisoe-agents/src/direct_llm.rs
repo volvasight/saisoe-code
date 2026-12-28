@@ -593,7 +593,22 @@ async fn call_openai_compat(
             })?;
         let root = saisoe_core::nine_router::canonicalize_nine_router_root(raw)
             .map_err(|e| anyhow!("9router address is invalid: {e}"))?;
-        format!("{root}/v1")
+        // With the NVIDIA backup configured, go through the daemon proxy so
+        // a 429/5xx from 9router falls back to NVIDIA NIM. The daemon only
+        // passes a "configured" marker here, never the keys themselves.
+        let nvidia_backup = req
+            .secrets
+            .get("NVIDIA_API_KEYS")
+            .is_some_and(|v| !v.trim().is_empty())
+            && req
+                .secrets
+                .get("NVIDIA_MODEL")
+                .is_some_and(|v| !v.trim().is_empty());
+        if nvidia_backup && !req.daemon_url.trim().is_empty() {
+            format!("{}/proxy/v1", req.daemon_url.trim_end_matches('/'))
+        } else {
+            format!("{root}/v1")
+        }
     } else if provider == "ollama" {
         // OLLAMA_BASE_URL is the current setting; OLLAMA_HOST is the legacy
         // name the UI used to write. Both may be a bare host or a full /v1 URL.

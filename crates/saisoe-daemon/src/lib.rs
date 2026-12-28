@@ -3,6 +3,7 @@ pub mod auth;
 pub mod claude_terminal;
 pub mod github;
 pub mod nine_router;
+pub mod nvidia_proxy;
 pub mod handoff;
 pub mod orchestrator;
 pub mod ota;
@@ -476,19 +477,25 @@ mod tests {
             assert_eq!(turn_keys, want, "{kind:?}");
         }
         // Multi-provider engines get every provider key plus the 9router key,
-        // but not the preset address/model (their configs already carry those).
-        assert_eq!(state.secrets_for_turn(&AgentKind::OpenCodeAcp).await.len(), all - 2);
+        // but not the preset address/model (their configs already carry those)
+        // and never the NVIDIA backup keys/model (daemon proxy only).
+        let multi = state.secrets_for_turn(&AgentKind::OpenCodeAcp).await;
+        assert_eq!(multi.len(), all - 4);
+        assert!(!multi.contains_key("NVIDIA_API_KEYS"));
         let generic = state.secrets_for_turn(&AgentKind::GenericAcp).await;
         assert!(!generic.contains_key("NINEROUTER_API_KEY"));
-        assert_eq!(generic.len(), all - 3);
+        assert!(!generic.contains_key("NVIDIA_API_KEYS"));
+        assert_eq!(generic.len(), all - 5);
 
         // The daemon needs the key to call the provider, but the agent's commands do not.
         assert_eq!(state.secrets_for_turn(&AgentKind::DirectLlm).await.len(), all);
         let direct = state::engine_secret_keys(&AgentKind::DirectLlm);
         assert!(keys_in(state.child_env(None, direct, Some(&AgentKind::DirectLlm)).await).is_empty());
 
-        assert_eq!(state::terminal_secret_keys("").len(), all);
-        assert_eq!(state::terminal_secret_keys("bash -l").len(), all);
+        // The user's terminal sees everything except the NVIDIA backup keys.
+        assert_eq!(state::terminal_secret_keys("").len(), all - 2);
+        assert_eq!(state::terminal_secret_keys("bash -l").len(), all - 2);
+        assert!(!state::terminal_secret_keys("").contains(&"NVIDIA_API_KEYS"));
         assert_eq!(
             state::terminal_secret_keys("claude"),
             ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"]
@@ -512,7 +519,23 @@ mod tests {
                 Some(&AgentKind::ClaudeBridge),
             )
             .await;
-        assert!(env.contains(&("ANTHROPIC_BASE_URL".into(), "http://127.0.0.1:20128".into())));
+        // NVIDIA keys+model are present in this fixture, so Claude is routed
+        // through the daemon proxy instead of straight at 9router.
+        assert!(env.contains(&("ANTHROPIC_BASE_URL".into(), "http://127.0.0.1:1/proxy".into())));
+        let muse_env = state
+            .child_env(
+                None,
+                state::engine_secret_keys(&AgentKind::MuseCodeCli),
+                Some(&AgentKind::MuseCodeCli),
+            )
+            .await;
+        assert!(muse_env.contains(&("META_API_KEY".into(), "nine-key".into())));
+        assert!(muse_env.contains(&("MUSE_MODEL".into(), "my-combo".into())));
+        assert!(muse_env.contains(&(
+            "SAISOE_MUSE_BASE_URL".into(),
+            "http://127.0.0.1:1/proxy/v1".into()
+        )));
+        assert!(!muse_env.iter().any(|(k, _)| k == "NVIDIA_API_KEYS"));
         assert!(env.contains(&("ANTHROPIC_AUTH_TOKEN".into(), "nine-key".into())));
         assert!(env.contains(&("ANTHROPIC_API_KEY".into(), String::new())));
         assert!(env.contains(&("ANTHROPIC_MODEL".into(), "my-combo".into())));
@@ -1941,7 +1964,7 @@ else:
     }
 
     #[tokio::test]
-    async fn engines_status_lists_12_engines_and_runs_zcode_and_kilo_sessions() {
+    async fn engines_status_lists_13_engines_and_runs_zcode_and_kilo_sessions() {
         let tmp = tempfile::tempdir().unwrap();
         let proj_dir = tmp.path().join("proj");
         let web_dir = tmp.path().join("web");
@@ -2023,7 +2046,7 @@ for line in sys.stdin:
             .json()
             .await
             .unwrap();
-        assert_eq!(engines.as_array().unwrap().len(), 12);
+        assert_eq!(engines.as_array().unwrap().len(), 13);
 
         let info: serde_json::Value = http
             .get(format!("{daemon_url}/api/info"))
@@ -2034,7 +2057,7 @@ for line in sys.stdin:
             .json()
             .await
             .unwrap();
-        assert_eq!(info["engines"].as_array().unwrap().len(), 12);
+        assert_eq!(info["engines"].as_array().unwrap().len(), 13);
 
         let bad_install = http
             .post(format!("{daemon_url}/api/engines/unknown-xyz/install"))

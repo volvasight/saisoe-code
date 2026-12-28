@@ -4,6 +4,51 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.1] - 2026-12-28
+
+### Fixed
+- **Bash Tool Library Path**: Claude/Codex Bash tools failed with
+  `libandroid-support.so not found` because the engine wrappers unset
+  `LD_LIBRARY_PATH`. `etc/claude-env.sh` and the new `etc/shell-env.sh`
+  (wired via `BASH_ENV`/`ENV` in the Claude, Codex, Kilo and Muse
+  wrappers) now restore `$PREFIX/lib` for spawned shells. Wrappers refresh
+  on app update, so existing installs pick this up without reinstalling.
+  Not yet re-tested on a phone.
+- **Claude Tier Models**: the 9router preset now also sets
+  `ANTHROPIC_DEFAULT_OPUS_MODEL`, `ANTHROPIC_DEFAULT_SONNET_MODEL`,
+  `ANTHROPIC_DEFAULT_HAIKU_MODEL` and `ANTHROPIC_SMALL_FAST_MODEL` to the
+  combo, so Claude Code no longer asks 9router for `claude-sonnet-5`-style
+  names the combo does not know.
+
+### Added
+- **NVIDIA NIM Backup (multi-key auto-rotate)**: Settings → Engines →
+  *NVIDIA NIM (backup 9router)* accepts many `nvapi-` keys (one per line)
+  plus a model. When set, Claude Code, Codex, OpenCode, Kilo, Qwen,
+  OpenClaw, Hermes, Muse Code and Direct API talk to a daemon proxy that
+  tries 9router first and, on 429/5xx or connection failure, falls back to
+  hosted NVIDIA NIM (Chat Completions) with round-robin key rotation and a
+  60-second cooldown for rate-limited keys. Anthropic Messages and OpenAI
+  Responses are translated both ways, including streaming and tool calls.
+  Keys stay in AndroidKeyStore and are only used by the daemon proxy —
+  never written to engine configs or engine/terminal environments. AGY is
+  not proxied and keeps talking to 9router directly. **Not yet tested on a
+  phone or against real NVIDIA endpoints.**
+- **Muse Code Engine**: Meta's `muse` CLI as the 13th native engine.
+  The installer downloads the official `aarch64_linux` artifact from
+  Meta's stable channel manifest and verifies size + SHA-256 (large
+  download, hundreds of MB; auto-update disabled). With the 9router preset
+  on it runs through the daemon proxy (`--provider meta --base-url
+  <proxy>/v1`, `META_API_KEY` = 9router key, `MUSE_MODEL` = combo), the
+  proxy serves the proprietary `/muse-code/models` catalog, and the
+  NVIDIA backup applies. Session invocations pass the official
+  `--disable-sandbox` flag because bubblewrap namespaces are unavailable
+  to Android apps. **Binary execution, sandbox behaviour and catalog
+  acceptance are not yet tested on a phone.**
+
+### Removed
+- The About box in Settings → System (fork credit stays in README and
+  this changelog).
+
 ## [1.4.0] - 2026-12-28
 
 SaIsoE Code begins here: a fork based on Prabu Code v1.3.1 (entries below are

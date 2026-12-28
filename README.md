@@ -21,7 +21,7 @@ Orchestrate **12 native Android ARM64 coding agent CLIs** — **Claude Code**, *
 ## Highlights
 
 - **100% Native Android ARM64 Runtime** — Runs Rust binaries directly on Android Bionic (compiled with 16 KB page alignment for Android 15/16), static ARM64 musl binaries, native Bionic Node.js 24 LTS & Python 3.14 + `uv`, plus a native `glibc` loader for unmodified Linux ARM64 CLIs. No PRoot overhead.
-- **12 Unified Native Engines** — Install, filter, update, and launch all 12 CLI engines alongside BYOK **Direct API** providers and **Remote SSH Hosts** from a single `Engines` tab.
+- **13 Unified Native Engines** — Install, filter, update, and launch all 13 CLI engines alongside BYOK **Direct API** providers and **Remote SSH Hosts** from a single `Engines` tab.
 - **Connected Multi-Agent Sessions** — Hand off context, decisions, and git diffs between any of the 12 agents, spawn parallel child workers in isolated Git worktrees, inspect a shared Markdown Context Board (`.saisoe/context/{PLAN,DECISIONS,BOARD}.md`), and coordinate agents via the built-in `saisoe-ctl` MCP server (9 tools).
 - **Mobile-First Agent UI & Power Composer** — Calm monochrome design with `Dark`, `Light`, and `System` themes, edge-swipe navigation drawer, single-row header, grouped/humanized tool activity timeline, `@file` mentions, `/` slash commands, image attachments, native voice dictation, lightweight syntax highlighting, Android native Back-button integration, global `Ctrl/Cmd+K` Command Palette, and a 1-tap toggle (or side-by-side Split View on tablets) to an interactive `@xterm/xterm` terminal with soft modifier keys (`Esc`, `Tab`, `S-Tab`, `Ctrl`, `Alt`, arrows, `^C`, `^D`).
 - **Git, PR, Issues & Live Preview** — Full worktree Git inspector (stage/unstage, discard, branch switch/create, pull/push/merge, offline Conventional Commit draft, inline PR creation, batch diff review, GitHub Issues tab with **Work on Issue**), plus an embedded loopback Live Preview proxy with auto-discovered dev servers and **Design Mode** visual element picking.
@@ -103,6 +103,27 @@ it, are merged with your existing config (other providers/settings are
 preserved; an unparseable file is left untouched and reported), and are
 written with `0600` permissions. Clearing the preset removes only its own
 entries.
+
+### NVIDIA NIM backup
+
+Settings → Engines → **NVIDIA NIM (backup 9router)** takes many `nvapi-`
+keys (one per line) and a hosted NIM model. When set, the preset engines
+(Claude Code, Codex, OpenCode, Kilo, Qwen, OpenClaw, Hermes, Muse Code,
+Direct API) go through a daemon proxy that tries 9router first and falls
+back to NVIDIA NIM on 429/5xx or connection failure, rotating keys
+round-robin with a 60-second cooldown for rate-limited keys. Anthropic
+Messages and OpenAI Responses are translated to Chat Completions and back,
+including streaming and tool calls. NVIDIA keys never reach engine configs
+or environments. AGY is not proxied. Not yet tested on a phone.
+
+### Muse Code
+
+Meta's `muse` CLI is available as a native engine. Installing it downloads
+the official ARM64 artifact (hundreds of MB) from Meta's stable channel
+with SHA-256 verification; auto-update is disabled. With the 9router preset
+on, it runs through the daemon proxy and the NVIDIA backup applies;
+`--disable-sandbox` is passed because bubblewrap cannot run inside an
+Android app. Not yet tested on a phone.
 
 > **Package-ID note:** Termux packages hardcode `/data/data/com.termux/...`.
 > The upstream 10-byte package ID allowed zero-shift in-place ELF string

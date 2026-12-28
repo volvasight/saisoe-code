@@ -19,6 +19,7 @@ pub enum AgentKind {
     OpenClawCli,
     HermesCli,
     ZCodeCli,
+    MuseCodeCli,
 }
 
 impl AgentKind {
@@ -39,6 +40,7 @@ impl AgentKind {
             AgentKind::OpenClawCli => "openclaw_cli",
             AgentKind::HermesCli => "hermes_cli",
             AgentKind::ZCodeCli => "zcode_cli",
+            AgentKind::MuseCodeCli => "muse_code_cli",
         }
     }
 
@@ -59,6 +61,7 @@ impl AgentKind {
             "openclaw_cli" | "openclaw" => AgentKind::OpenClawCli,
             "hermes_cli" | "hermes" | "hermes_agent" => AgentKind::HermesCli,
             "zcode_cli" | "zcode" => AgentKind::ZCodeCli,
+            "muse_code_cli" | "muse" | "muse_code" => AgentKind::MuseCodeCli,
             _ => AgentKind::DirectLlm,
         }
     }
@@ -80,6 +83,7 @@ impl AgentKind {
             AgentKind::OpenClawCli => "OpenClaw",
             AgentKind::HermesCli => "Hermes Agent",
             AgentKind::ZCodeCli => "ZCode",
+            AgentKind::MuseCodeCli => "Muse Code",
         }
     }
 
@@ -113,6 +117,7 @@ impl AgentKind {
             AgentKind::OpenClawCli => Some("openclaw_sid"),
             AgentKind::HermesCli => Some("hermes_sid"),
             AgentKind::ZCodeCli => Some("zcode_sid"),
+            AgentKind::MuseCodeCli => Some("muse_sid"),
             AgentKind::DirectLlm | AgentKind::PtyTerminal => None,
         }
     }
@@ -134,6 +139,7 @@ impl AgentKind {
             AgentKind::OpenClawCli => "openclaw",
             AgentKind::HermesCli => "hermes",
             AgentKind::ZCodeCli => "zcode",
+            AgentKind::MuseCodeCli => "muse",
         }
     }
 
@@ -152,6 +158,7 @@ impl AgentKind {
             AgentKind::OpenClawCli => Some("openclaw acp"),
             AgentKind::HermesCli => Some("hermes acp"),
             AgentKind::ZCodeCli => Some("zcode"),
+            AgentKind::MuseCodeCli => Some("muse"),
         }
     }
 }

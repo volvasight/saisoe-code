@@ -173,6 +173,19 @@ pub fn build_router(state: AppState) -> Router {
         // Secrets & Settings
         .route("/api/secrets", get(get_secrets_status).post(update_secrets))
         .route("/api/nine-router", get(get_nine_router).post(update_nine_router))
+        .route("/api/nvidia-backup", get(get_nvidia_backup).post(update_nvidia_backup))
+        // 9router -> NVIDIA NIM fallback proxy for engines
+        .route("/proxy/v1/messages", post(crate::nvidia_proxy::proxy_messages))
+        .route(
+            "/proxy/v1/chat/completions",
+            post(crate::nvidia_proxy::proxy_chat_completions),
+        )
+        .route("/proxy/v1/responses", post(crate::nvidia_proxy::proxy_responses))
+        .route("/proxy/v1/models", get(crate::nvidia_proxy::proxy_models))
+        .route(
+            "/proxy/muse-code/models",
+            get(crate::nvidia_proxy::proxy_models),
+        )
         .route("/api/settings", get(get_settings).post(update_settings))
         // Hybrid OTA updates
         .route("/api/ota/status", get(get_ota_status))
@@ -2572,6 +2585,8 @@ async fn update_secrets(
             crate::nine_router::KEY_BASE_URL
                 | crate::nine_router::KEY_API_KEY
                 | crate::nine_router::KEY_MODEL
+                | crate::nvidia_proxy::KEY_NVIDIA_API_KEYS
+                | crate::nvidia_proxy::KEY_NVIDIA_MODEL
         )
     });
     let mut guard = state.secrets.write().await;
@@ -2594,7 +2609,7 @@ async fn update_secrets(
 /// Applies the saved 9router preset to engine config files. Failures are
 /// reported per engine; the key never appears in the results.
 pub async fn apply_nine_router_configs(state: &AppState) -> Vec<crate::nine_router::ApplyResult> {
-    let preset = state.nine_router_preset().await.ok().flatten();
+    let preset = state.effective_nine_router_preset().await.ok().flatten();
     crate::nine_router::apply_preset_configs(&state.home_dir(), preset.as_ref())
 }
 
@@ -2702,6 +2717,80 @@ async fn update_nine_router(
     }
     let applied = apply_nine_router_configs(&state).await;
     let mut status = nine_router_status(&state).await;
+    status["applied"] = json!(applied);
+    Json(status).into_response()
+}
+
+fn nvidia_backup_status(secrets: &std::collections::HashMap<String, String>) -> Value {
+    let preset = crate::nvidia_proxy::nvidia_from_secrets(secrets);
+    match preset {
+        Some(p) => json!({
+            "configured": p.is_active(),
+            "key_count": p.keys.len(),
+            "model": p.model,
+        }),
+        None => json!({ "configured": false, "key_count": 0, "model": "" }),
+    }
+}
+
+async fn get_nvidia_backup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    Json(nvidia_backup_status(&state.secrets_snapshot().await)).into_response()
+}
+
+#[derive(Deserialize)]
+struct UpdateNvidiaBackupBody {
+    /// Newline-joined keys. `None` or empty keeps the saved keys; use
+    /// `clear` to remove keys and model.
+    #[serde(default)]
+    api_keys: Option<String>,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    clear: bool,
+}
+
+async fn update_nvidia_backup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<UpdateNvidiaBackupBody>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    {
+        let mut guard = state.secrets.write().await;
+        if body.clear {
+            guard.remove(crate::nvidia_proxy::KEY_NVIDIA_API_KEYS);
+            guard.remove(crate::nvidia_proxy::KEY_NVIDIA_MODEL);
+        } else {
+            if let Some(keys) = body.api_keys.as_deref() {
+                let parsed = crate::nvidia_proxy::parse_keys(keys);
+                if !parsed.is_empty() {
+                    guard.insert(
+                        crate::nvidia_proxy::KEY_NVIDIA_API_KEYS.into(),
+                        parsed.join("\n"),
+                    );
+                }
+            }
+            let model = body.model.trim().to_string();
+            if model.is_empty() {
+                guard.remove(crate::nvidia_proxy::KEY_NVIDIA_MODEL);
+            } else {
+                guard.insert(crate::nvidia_proxy::KEY_NVIDIA_MODEL.into(), model);
+            }
+        }
+    }
+    // Engine configs move between 9router direct and the daemon proxy.
+    let applied = apply_nine_router_configs(&state).await;
+    let mut status = nvidia_backup_status(&state.secrets_snapshot().await);
     status["applied"] = json!(applied);
     Json(status).into_response()
 }

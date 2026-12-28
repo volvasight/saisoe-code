@@ -287,6 +287,37 @@ pub fn build_native_zcode_launch(
     build_native_cli_tui_launch(prefix_dir, "zcode", "ZCode", &[], Some("--resume"), resume_session_id)
 }
 
+pub fn build_native_muse_launch(
+    prefix_dir: &Path,
+    resume_session_id: Option<&str>,
+) -> (String, Vec<String>) {
+    let prefix_str = prefix_dir.to_string_lossy();
+    let exec_expr = match resume_session_id.and_then(sanitize_session_id) {
+        Some(sid) => resume_or_fresh(
+            &format!("\"$TARGET_BIN\" resume \"{sid}\""),
+            "\"$TARGET_BIN\"",
+        ),
+        None => "exec \"$TARGET_BIN\"".to_string(),
+    };
+    let script = format!(
+        "PREFIX_DIR=\"${{PREFIX:-{prefix_str}}}\"; \
+         HOME_DIR=\"${{HOME:-$PREFIX_DIR/home}}\"; \
+         export PATH=\"$PREFIX_DIR/bin:$HOME_DIR/.local/bin:$PATH\"; \
+         if [ -x \"$PREFIX_DIR/bin/muse\" ]; then \
+           TARGET_BIN=\"$PREFIX_DIR/bin/muse\"; \
+           {exec_expr}; \
+         elif command -v muse >/dev/null 2>&1; then \
+           TARGET_BIN=\"$(command -v muse)\"; \
+           {exec_expr}; \
+         else \
+           echo '[SaIsoE Code] Muse Code is not installed.'; \
+           echo 'Open Settings -> Engines -> Muse Code to install (large download).'; \
+           if [ -x \"$PREFIX_DIR/bin/bash\" ]; then exec \"$PREFIX_DIR/bin/bash\" -l; else exec sh; fi; \
+         fi"
+    );
+    ("sh".to_string(), vec!["-c".to_string(), script])
+}
+
 /// Builds a ToS-safe terminal launch command for native glibc Claude Code,
 /// an optional remote SSH host, or a custom local command.
 pub fn build_bridge_launch_with_cwd(

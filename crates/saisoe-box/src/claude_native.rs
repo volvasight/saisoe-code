@@ -105,7 +105,15 @@ pub fn inspect_native_claude_status(prefix: &Path) -> NativeClaudeStatus {
 /// executable. Started through the glibc loader, `/proc/self/exe` is the loader, so
 /// those functions fail. Removing them restores the commands installed in the prefix
 /// without modifying the official binary.
-const CLAUDE_ENV_SCRIPT: &str = "unset -f grep find rg 2>/dev/null || :\n";
+///
+/// The wrapper unsets `LD_LIBRARY_PATH` for the glibc engine, so the bionic
+/// `$PREFIX/bin/bash` Claude spawns cannot find `libandroid-support.so`.
+/// Restoring `$PREFIX/lib` here fixes the Bash tool without leaking the path
+/// into the engine process.
+const CLAUDE_ENV_SCRIPT: &str = concat!(
+    "unset -f grep find rg 2>/dev/null || :\n",
+    "if [ -n \"${PREFIX:-}\" ] && [ -d \"$PREFIX/lib\" ]; then\n  case \":${LD_LIBRARY_PATH:-}:\" in\n    *\":$PREFIX/lib:\"*) ;;\n    *) export LD_LIBRARY_PATH=\"$PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\" ;;\n  esac\nfi\n"
+);
 
 /// Rewrites the launcher of an existing installation so app updates reach it without
 /// reinstalling Claude Code. Launchers not written by SaIsoE Code are left alone.
@@ -159,6 +167,10 @@ pub fn write_claude_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<Pa
          if [ -f \"$PREFIX_DIR/etc/claude-env.sh\" ]; then\n\
            export CLAUDE_ENV_FILE=\"${{CLAUDE_ENV_FILE:-$PREFIX_DIR/etc/claude-env.sh}}\"\n\
          fi\n\
+         if [ -f \"$PREFIX_DIR/etc/shell-env.sh\" ]; then\n\
+           export BASH_ENV=\"${{BASH_ENV:-$PREFIX_DIR/etc/shell-env.sh}}\"\n\
+           export ENV=\"${{ENV:-$PREFIX_DIR/etc/shell-env.sh}}\"\n\
+         fi\n\
          if [ -x \"$PREFIX_DIR/bin/rg\" ]; then\n\
            export USE_BUILTIN_RIPGREP=\"${{USE_BUILTIN_RIPGREP:-0}}\"\n\
          fi\n\
@@ -179,6 +191,7 @@ pub fn write_claude_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<Pa
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(&env_script, CLAUDE_ENV_SCRIPT)?;
+    crate::prefix::write_shell_env_script(prefix)?;
 
     let bin_wrapper = prefix.join("bin/claude");
     if let Some(parent) = bin_wrapper.parent() {
@@ -683,6 +696,23 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "beta");
+
+        // The env script also restores $PREFIX/lib on LD_LIBRARY_PATH so the
+        // bionic prefix bash can find libandroid-support.so, idempotently.
+        std::fs::create_dir_all(prefix.join("lib")).unwrap();
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(". \"$0\"; . \"$0\"; echo \"$LD_LIBRARY_PATH\"")
+            .arg(&env_script)
+            .env("PREFIX", prefix)
+            .env_remove("LD_LIBRARY_PATH")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            prefix.join("lib").to_string_lossy()
+        );
+        assert!(prefix.join("etc/shell-env.sh").exists());
     }
 
     #[tokio::test]

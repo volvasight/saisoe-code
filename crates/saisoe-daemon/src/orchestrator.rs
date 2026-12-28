@@ -5,7 +5,7 @@ use crate::handoff::{
 };
 use crate::state::{
     engine_secret_keys, terminal_agent_kind, terminal_secret_keys, AppState, WsBroadcast,
-    KNOWN_SECRET_KEYS,
+    TERMINAL_SECRET_KEYS,
 };
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
@@ -15,12 +15,14 @@ use saisoe_agents::bridge::{
     build_bridge_launch_with_cwd, build_native_agy_launch, build_native_codex_launch,
     build_native_deepseek_launch, build_native_glibc_claude_launch, build_native_hermes_launch,
     build_native_kilo_launch, build_native_kimi_launch, build_native_minimax_launch,
+    build_native_muse_launch,
     build_native_openclaw_launch, build_native_opencode_launch, build_native_qwen_launch,
     build_native_zcode_launch, write_bridge_handoff_file,
 };
 use saisoe_agents::claude_cli::{self, ClaudeCliOptions};
 use saisoe_agents::codex_cli::{self, CodexCliOptions};
 use saisoe_agents::direct_llm::run_direct_llm_turn;
+use saisoe_agents::muse_cli::{self, MuseCliOptions};
 use saisoe_agents::zcode_cli::{self, ZCodeCliOptions};
 use saisoe_agents::{
     build_handoff_context_packet, AcpSessionInfo, AgentStreamEvent, AgentTurnRequest, HistoryTurn,
@@ -590,6 +592,35 @@ pub async fn start_turn(
                     Err(e) => Err(e),
                 }
             }
+            AgentKind::MuseCodeCli => {
+                let stored_sid = state_done
+                    .db
+                    .get_setting(format!("muse_sid:{sid_done}"))
+                    .await
+                    .ok()
+                    .flatten()
+                    .filter(|s| {
+                        let t = s.trim();
+                        !t.is_empty() && t != "default"
+                    });
+                let opts = MuseCliOptions {
+                    resume_session_id: stored_sid,
+                };
+                match muse_cli::run_muse_cli_turn(&req, opts, ev_tx.clone(), cancel_rx.clone())
+                    .await
+                {
+                    Ok(outcome) => {
+                        if let Some(ext) = outcome.external_session_id {
+                            let _ = state_done
+                                .db
+                                .set_setting(format!("muse_sid:{sid_done}"), ext)
+                                .await;
+                        }
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             AgentKind::CodexCli => {
                 let stored_sid = state_done
                     .db
@@ -1010,7 +1041,8 @@ pub async fn attach_session_tui(state: &AppState, session_id: &str) -> Result<(S
         | AgentKind::DeepSeekCli
         | AgentKind::OpenClawCli
         | AgentKind::HermesCli
-        | AgentKind::ZCodeCli => {
+        | AgentKind::ZCodeCli
+        | AgentKind::MuseCodeCli => {
             if session.agent_kind.is_acp() {
                 state.acp.close_session(&session.id).await;
             }
@@ -1037,6 +1069,7 @@ pub async fn attach_session_tui(state: &AppState, session_id: &str) -> Result<(S
                 AgentKind::OpenClawCli => build_native_openclaw_launch(&state.prefix_dir, sid_ref),
                 AgentKind::HermesCli => build_native_hermes_launch(&state.prefix_dir, sid_ref),
                 AgentKind::ZCodeCli => build_native_zcode_launch(&state.prefix_dir, sid_ref),
+                AgentKind::MuseCodeCli => build_native_muse_launch(&state.prefix_dir, sid_ref),
                 _ => unreachable!(),
             }
         }
@@ -1087,7 +1120,8 @@ pub async fn attach_session_tui(state: &AppState, session_id: &str) -> Result<(S
     let secret_keys = if is_agent_tui {
         engine_secret_keys(&session.agent_kind)
     } else {
-        KNOWN_SECRET_KEYS
+        // NVIDIA backup keys never enter a terminal environment.
+        TERMINAL_SECRET_KEYS
     };
     let mut env = state
         .child_env(
