@@ -512,6 +512,13 @@ impl AppState {
             };
             env.push(("LD_LIBRARY_PATH".into(), ld_val));
         }
+        let shell_launcher = self.prefix_dir.join("bin/saisoe-shell");
+        if shell_launcher.exists() {
+            env.push((
+                "SHELL".into(),
+                shell_launcher.to_string_lossy().to_string(),
+            ));
+        }
 
         let cert_file = self.prefix_dir.join("etc/tls/cert.pem");
         if cert_file.exists() {

@@ -1307,7 +1307,11 @@ pub async fn set_acp_option(
 }
 
 pub fn default_shell(prefix_dir: &Path) -> String {
-    for cand in [prefix_dir.join("bin/bash"), prefix_dir.join("bin/sh")] {
+    for cand in [
+        prefix_dir.join("bin/saisoe-shell"),
+        prefix_dir.join("bin/bash"),
+        prefix_dir.join("bin/sh"),
+    ] {
         if cand.exists() {
             return cand.to_string_lossy().to_string();
         }

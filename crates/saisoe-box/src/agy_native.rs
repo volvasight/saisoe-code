@@ -124,7 +124,7 @@ pub fn write_agy_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<PathB
            export BROWSER=\"${{BROWSER:-$PREFIX_DIR/bin/xdg-open}}\"\n\
          fi\n\
          if [ -x \"$PREFIX_DIR/bin/bash\" ]; then\n\
-           export SHELL=\"${{SHELL:-$PREFIX_DIR/bin/bash}}\"\n\
+           export SHELL=\"$PREFIX_DIR/bin/saisoe-shell\"\n\
          fi\n\
          mkdir -p \"$TMPDIR\" 2>/dev/null || true\n\
          exec \"$AGY_ELF\" \"$@\"\n"
@@ -150,6 +150,7 @@ pub fn write_agy_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<PathB
          exit 1\n"
     );
     write_exec_file(&local_wrapper, &local_script)?;
+    crate::prefix::write_shell_env_script(prefix)?;
 
     Ok(bin_wrapper)
 }

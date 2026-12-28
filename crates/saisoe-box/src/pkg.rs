@@ -25,7 +25,27 @@ pub const PRESETS: &[(&str, &str)] = &[
     ("uv", "Fast Rust Python package installer for Hermes Agent"),
     ("bun", "Fast JavaScript/TypeScript runtime"),
     ("openssh", "SSH client for optional remote host sessions"),
+    ("clang", "C/C++ compiler (clang + cc) for building native code on-device"),
 ];
+
+/// Termux's clang package may not ship a `cc` driver name. After clang is
+/// installed, link `cc -> clang` in `$PREFIX/bin` when `cc` is absent so
+/// build scripts that call `cc` work. Never overwrites an existing `cc`.
+/// Returns true when the symlink was created.
+pub fn ensure_cc_symlink(prefix: &Path) -> Result<bool> {
+    let bin = prefix.join("bin");
+    let clang = bin.join("clang");
+    let cc = bin.join("cc");
+    if !clang.exists() || cc.symlink_metadata().is_ok() {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(&bin)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("clang", &cc)?;
+    #[cfg(not(unix))]
+    std::fs::copy(&clang, &cc)?;
+    Ok(true)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PackageRecord {
@@ -625,6 +645,9 @@ impl PkgManager {
 
         let plan = resolve_dependencies(&index, &effective_names, &installed_set)?;
         if plan.is_empty() {
+            if names.iter().any(|n| n == "clang") {
+                let _ = ensure_cc_symlink(&self.prefix);
+            }
             on_log("All requested packages are already installed.".to_string());
             return Ok(Vec::new());
         }
@@ -704,6 +727,13 @@ impl PkgManager {
             newly_installed.push(entry);
         }
 
+        if installed_list.iter().any(|i| i.package == "clang") {
+            match ensure_cc_symlink(&self.prefix) {
+                Ok(true) => on_log("Linked cc -> clang in $PREFIX/bin.".to_string()),
+                Ok(false) => {}
+                Err(e) => on_log(format!("Could not link cc -> clang: {e}")),
+            }
+        }
         let _ = ensure_dns_files(&self.prefix);
         let _ = ensure_open_url_wrapper(&self.prefix, &self.target_pkg);
         self.save_installed(&installed_list)?;
@@ -800,5 +830,22 @@ Description: Cycle test
         assert_eq!(count, 1);
         let out = std::fs::read_to_string(tmp.path().join("bin/demo")).unwrap();
         assert!(out.contains("/data/data/id.volvasight.saisoecode/files/usr/bin/sh"));
+    }
+
+    #[test]
+    fn clang_preset_and_cc_symlink() {
+        assert!(PRESETS.iter().any(|(n, _)| *n == "clang"));
+        let dir = tempfile::tempdir().unwrap();
+        // No clang yet: nothing created.
+        assert!(!ensure_cc_symlink(dir.path()).unwrap());
+        std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+        std::fs::write(dir.path().join("bin/clang"), "#!/bin/sh\n").unwrap();
+        assert!(ensure_cc_symlink(dir.path()).unwrap());
+        let cc = dir.path().join("bin/cc");
+        assert!(cc.exists());
+        #[cfg(unix)]
+        assert_eq!(std::fs::read_link(&cc).unwrap(), PathBuf::from("clang"));
+        // Second call keeps the existing cc untouched.
+        assert!(!ensure_cc_symlink(dir.path()).unwrap());
     }
 }

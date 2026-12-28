@@ -290,7 +290,7 @@ pub fn write_kilo_wrapper(prefix: &Path, target_pkg: &str) -> Result<PathBuf> {
                export BROWSER=\"${{BROWSER:-$PREFIX_DIR/bin/xdg-open}}\"\n\
              fi\n\
              if [ -x \"$PREFIX_DIR/bin/bash\" ]; then\n\
-               export SHELL=\"${{SHELL:-$PREFIX_DIR/bin/bash}}\"\n\
+               export SHELL=\"$PREFIX_DIR/bin/saisoe-shell\"\n\
              fi\n\
              if [ -f \"$PREFIX_DIR/etc/shell-env.sh\" ]; then\n\
                export BASH_ENV=\"${{BASH_ENV:-$PREFIX_DIR/etc/shell-env.sh}}\"\n\
@@ -350,10 +350,18 @@ pub fn write_npm_engine_wrapper(
              elif [ -x \"$PREFIX_DIR/bin/xdg-open\" ]; then\n\
                export BROWSER=\"${{BROWSER:-$PREFIX_DIR/bin/xdg-open}}\"\n\
              fi\n\
+             if [ -x \"$PREFIX_DIR/bin/saisoe-shell\" ]; then\n\
+               export SHELL=\"$PREFIX_DIR/bin/saisoe-shell\"\n\
+             fi\n\
+             if [ -f \"$PREFIX_DIR/etc/shell-env.sh\" ]; then\n\
+               export BASH_ENV=\"${{BASH_ENV:-$PREFIX_DIR/etc/shell-env.sh}}\"\n\
+               export ENV=\"${{ENV:-$PREFIX_DIR/etc/shell-env.sh}}\"\n\
+             fi\n\
              mkdir -p \"$TMPDIR\" 2>/dev/null || true\n\
              exec \"$NODE_BIN\" \"$ENTRY_JS\" \"$@\"\n"
         )
     };
+    crate::prefix::write_shell_env_script(prefix)?;
     let bin_wrapper = prefix.join("bin").join(bin_name);
     write_exec_file(&bin_wrapper, &make_script(".."))?;
     let local_wrapper = prefix.join("home/.local/bin").join(bin_name);
@@ -389,10 +397,18 @@ pub fn write_hermes_wrapper(prefix: &Path, target_pkg: &str) -> Result<PathBuf> 
              elif [ -x \"$PREFIX_DIR/bin/xdg-open\" ]; then\n\
                export BROWSER=\"${{BROWSER:-$PREFIX_DIR/bin/xdg-open}}\"\n\
              fi\n\
+             if [ -x \"$PREFIX_DIR/bin/saisoe-shell\" ]; then\n\
+               export SHELL=\"$PREFIX_DIR/bin/saisoe-shell\"\n\
+             fi\n\
+             if [ -f \"$PREFIX_DIR/etc/shell-env.sh\" ]; then\n\
+               export BASH_ENV=\"${{BASH_ENV:-$PREFIX_DIR/etc/shell-env.sh}}\"\n\
+               export ENV=\"${{ENV:-$PREFIX_DIR/etc/shell-env.sh}}\"\n\
+             fi\n\
              mkdir -p \"$TMPDIR\" \"$HERMES_HOME\" 2>/dev/null || true\n\
              exec \"$HERMES_BIN\" \"$@\"\n"
         )
     };
+    crate::prefix::write_shell_env_script(prefix)?;
     let bin_wrapper = prefix.join("bin/hermes");
     write_exec_file(&bin_wrapper, &make_script(".."))?;
     let local_wrapper = prefix.join("home/.local/bin/hermes");
@@ -408,6 +424,44 @@ pub fn write_zcode_wrapper(prefix: &Path, target_pkg: &str) -> Result<PathBuf> {
         "zcode",
         "src/apps/zcode-cli/packages/cli/dist/zcode.cjs",
     )
+}
+
+fn wrapper_is_ours(prefix: &Path, bin_name: &str) -> bool {
+    std::fs::read_to_string(prefix.join("bin").join(bin_name))
+        .is_ok_and(|script| script.contains("[SaIsoE Code]"))
+}
+
+/// Rewrites every SaIsoE-written engine wrapper (Kilo, npm engines, Hermes,
+/// ZCode, AGY) so app updates reach existing installs without reinstalling
+/// engines. Wrappers not written by SaIsoE Code are left alone. Returns how
+/// many wrappers were refreshed.
+pub fn refresh_all_engine_wrappers(prefix: &Path, target_pkg: &str) -> usize {
+    let mut refreshed = 0;
+    if refresh_kilo_wrapper(prefix, target_pkg).unwrap_or(false) {
+        refreshed += 1;
+    }
+    for spec in NPM_ENGINES {
+        if !wrapper_is_ours(prefix, spec.bin_name) {
+            continue;
+        }
+        if let Some(entry) = read_meta(prefix, spec.id).and_then(|m| m.entry) {
+            if write_npm_engine_wrapper(prefix, target_pkg, spec.id, spec.bin_name, &entry).is_ok() {
+                refreshed += 1;
+            }
+        }
+    }
+    if wrapper_is_ours(prefix, "hermes") && write_hermes_wrapper(prefix, target_pkg).is_ok() {
+        refreshed += 1;
+    }
+    if wrapper_is_ours(prefix, "zcode") && write_zcode_wrapper(prefix, target_pkg).is_ok() {
+        refreshed += 1;
+    }
+    if wrapper_is_ours(prefix, "agy")
+        && crate::agy_native::write_agy_native_wrapper(prefix, target_pkg).is_ok()
+    {
+        refreshed += 1;
+    }
+    refreshed
 }
 
 pub fn inspect_all_native_engines(prefix: &Path) -> Vec<NativeEngineStatus> {
@@ -1458,6 +1512,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prefix::DEFAULT_SAISOE_PKG;
     use flate2::write::GzEncoder;
     use flate2::Compression;
     use tokio::net::TcpListener;
@@ -1588,5 +1643,35 @@ mod tests {
         let kilo = statuses.iter().find(|e| e.id == "kilo").unwrap();
         assert!(kilo.installed);
         assert_eq!(kilo.version.as_deref(), Some("7.11.3"));
+    }
+
+    #[test]
+    fn npm_and_hermes_wrappers_route_shell_through_launcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path();
+        let w = write_npm_engine_wrapper(prefix, DEFAULT_SAISOE_PKG, "qwen", "qwen", "dist/cli.js").unwrap();
+        let text = std::fs::read_to_string(&w).unwrap();
+        assert!(text.contains("export SHELL=\"$PREFIX_DIR/bin/saisoe-shell\""));
+        assert!(text.contains("BASH_ENV"));
+        assert!(prefix.join("bin/saisoe-shell").exists());
+        let h = write_hermes_wrapper(prefix, DEFAULT_SAISOE_PKG).unwrap();
+        let text = std::fs::read_to_string(&h).unwrap();
+        assert!(text.contains("export SHELL=\"$PREFIX_DIR/bin/saisoe-shell\""));
+    }
+
+    #[test]
+    fn refresh_all_rewrites_our_wrappers_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path();
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        // Foreign wrapper: untouched.
+        std::fs::write(prefix.join("bin/hermes"), "#!/bin/sh\necho foreign\n").unwrap();
+        // Ours but stale (no SHELL line): refreshed.
+        write_zcode_wrapper(prefix, DEFAULT_SAISOE_PKG).unwrap();
+        std::fs::write(prefix.join("bin/zcode"), "# [SaIsoE Code] stale\n").unwrap();
+        let n = refresh_all_engine_wrappers(prefix, DEFAULT_SAISOE_PKG);
+        assert_eq!(n, 1);
+        assert!(std::fs::read_to_string(prefix.join("bin/hermes")).unwrap().contains("foreign"));
+        assert!(std::fs::read_to_string(prefix.join("bin/zcode")).unwrap().contains("saisoe-shell"));
     }
 }

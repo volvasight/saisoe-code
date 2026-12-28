@@ -4,6 +4,42 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.2] - 2026-12-28
+
+### Added
+- **Models Settings Tab**: Settings tabs are now Engines, Models, Packages,
+  System. The 9router preset and NVIDIA NIM backup moved from Engines to the
+  new Models tab, unchanged otherwise.
+- **Scan Models**: both sections have a *Scan models* button that lists the
+  models the entered key can actually use (`GET /v1/models` via the daemon;
+  NVIDIA rotates through the pasted keys on 401/403/429). Results appear in a
+  searchable picker — tap a model to fill the field, or keep typing manually.
+  Saving a preset with a key also scans once automatically. Keys are never
+  logged or shown back. Not yet tested on a phone against a real 9router /
+  NVIDIA account.
+
+- **Clang Package**: Packages tab now offers `clang` (Termux package with
+  its dependencies, installed version/size shown when known); after install
+  `cc` is linked to `clang` in `$PREFIX/bin` when missing, so build scripts
+  calling `cc`/`gcc`-style names work. Not yet tested on a phone.
+
+### Fixed
+- **Bash Tool Still Broken (real fix)**: v1.4.1's `BASH_ENV`/`claude-env.sh`
+  restore never ran, because engines spawn `$SHELL=$PREFIX/bin/bash`
+  directly with `LD_LIBRARY_PATH` unset and bash died at load time
+  (`libandroid-support.so not found`) before sourcing anything. A new
+  `$PREFIX/bin/saisoe-shell` launcher (system `sh` shebang) now restores
+  `$PREFIX/lib` and execs the real bash; all glibc engine wrappers
+  (Claude, Codex, Kilo, Muse, AGY) point `SHELL` at it, the daemon rewrites
+  the launcher on every start, and daemon-spawned terminals prefer it too.
+  Existing installs heal on update — no engine/bootstrap reinstall. The
+  same audit covered all 13 engines: npm engines (Qwen, Kimi, MiniMax,
+  DeepSeek, OpenClaw, ZCode) and Hermes now also export
+  `SHELL=$PREFIX/bin/saisoe-shell` (they already carried
+  `LD_LIBRARY_PATH`), and every SaIsoE-written engine wrapper (Kilo, npm
+  engines, Hermes, ZCode, AGY — previously only Claude/Codex/Kilo/Muse)
+  refreshes on daemon start. Not yet re-tested on a phone.
+
 ## [1.4.1] - 2026-12-28
 
 ### Fixed

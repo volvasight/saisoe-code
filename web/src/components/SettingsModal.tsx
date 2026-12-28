@@ -4,6 +4,7 @@ import {
   ChevronRight,
   Cpu,
   Download,
+  Layers,
   Package,
   RefreshCw,
   SlidersHorizontal,
@@ -25,6 +26,7 @@ import {
   NativeEngineStatus,
   NineRouterStatus,
   NvidiaBackupStatus,
+  ScannedModel,
   OtaCheckResult,
   OtaProgressEvent,
   OtaStatus,
@@ -36,7 +38,7 @@ import {
 } from "../api/client";
 import { FLAGSHIP_ENGINE_IDS } from "../api/engines";
 
-export type SettingsTab = "engines" | "packages" | "system";
+export type SettingsTab = "engines" | "models" | "packages" | "system";
 
 interface SettingsModalProps {
   initialTab?: SettingsTab;
@@ -79,6 +81,60 @@ const EXTRA_SECRET_FIELDS = [
   { key: "DEEPSEEK_API_KEY", label: "DeepSeek", desc: "DeepSeek API key (dsh)" },
   { key: "ZHIPU_API_KEY", label: "Zhipu AI (ZCode)", desc: "GLM / ZCode API key" },
 ];
+
+interface ModelScanState {
+  busy: boolean;
+  models: ScannedModel[] | null;
+  filter: string;
+  err: string;
+}
+
+const emptyScan = (): ModelScanState => ({ busy: false, models: null, filter: "", err: "" });
+
+const ModelPicker: React.FC<{
+  scan: ModelScanState;
+  selected: string;
+  onFilter: (v: string) => void;
+  onPick: (id: string) => void;
+}> = ({ scan, selected, onFilter, onPick }) => {
+  if (scan.err) return <div className="error-banner">{scan.err}</div>;
+  if (!scan.models) return null;
+  const q = scan.filter.trim().toLowerCase();
+  const visible = q
+    ? scan.models.filter(
+        (m) => m.id.toLowerCase().includes(q) || (m.owned_by || "").toLowerCase().includes(q)
+      )
+    : scan.models;
+  return (
+    <div className="model-picker">
+      <div className="model-picker-head">
+        <span>
+          {scan.models.length} model{scan.models.length === 1 ? "" : "s"} found — tap to use
+        </span>
+        <input
+          type="text"
+          placeholder="Filter models…"
+          value={scan.filter}
+          onChange={(e) => onFilter(e.target.value)}
+        />
+      </div>
+      <div className="model-picker-list">
+        {visible.length === 0 && <div className="model-picker-empty">No model matches the filter.</div>}
+        {visible.map((m) => (
+          <button
+            key={m.id}
+            type="button"
+            className={`model-picker-item ${m.id === selected ? "active" : ""}`}
+            onClick={() => onPick(m.id)}
+          >
+            <span className="mono">{m.id}</span>
+            {m.owned_by && <span className="model-picker-owner">{m.owned_by}</span>}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+};
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   initialTab = "engines",
@@ -126,6 +182,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [nineBusy, setNineBusy] = useState(false);
   const [nineMsg, setNineMsg] = useState("");
   const [nineErr, setNineErr] = useState("");
+  const [nineScan, setNineScan] = useState<ModelScanState>(emptyScan);
 
   const [nvidiaStatus, setNvidiaStatus] = useState<NvidiaBackupStatus | null>(null);
   const [nvidiaKeys, setNvidiaKeys] = useState("");
@@ -133,6 +190,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [nvidiaBusy, setNvidiaBusy] = useState(false);
   const [nvidiaMsg, setNvidiaMsg] = useState("");
   const [nvidiaErr, setNvidiaErr] = useState("");
+  const [nvidiaScan, setNvidiaScan] = useState<ModelScanState>(emptyScan);
 
   const [presets, setPresets] = useState<PkgPreset[]>([]);
   const [installed, setInstalled] = useState<InstalledPkg[]>([]);
@@ -423,6 +481,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
+  const scanNineModels = async () => {
+    setNineScan((v) => ({ ...v, busy: true, err: "" }));
+    try {
+      const res = await api.scanNineRouterModels({
+        base_url: nineBaseUrl.trim() || undefined,
+        api_key: nineApiKey.trim() || undefined,
+      });
+      setNineScan({ busy: false, models: res.models, filter: "", err: "" });
+    } catch (e: unknown) {
+      setNineScan((v) => ({
+        ...v,
+        busy: false,
+        err: e instanceof Error ? e.message : "9router model scan failed",
+      }));
+    }
+  };
+
+  const scanNvidiaModels = async () => {
+    setNvidiaScan((v) => ({ ...v, busy: true, err: "" }));
+    try {
+      const res = await api.scanNvidiaModels({
+        api_keys: nvidiaKeys.trim() || undefined,
+      });
+      setNvidiaScan({ busy: false, models: res.models, filter: "", err: "" });
+    } catch (e: unknown) {
+      setNvidiaScan((v) => ({
+        ...v,
+        busy: false,
+        err: e instanceof Error ? e.message : "NVIDIA model scan failed",
+      }));
+    }
+  };
+
   const saveNineRouter = async () => {
     setNineBusy(true);
     setNineErr("");
@@ -443,6 +534,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         deleteHostSecret("NINEROUTER_MODEL");
       }
       applyNineStatus(status);
+      if (status.key_configured) void scanNineModels();
       setNineMsg(
         status.configured
           ? "9router preset active for Claude Code, Codex, OpenCode, Kilo, Qwen, OpenClaw, Hermes and AGY."
@@ -492,6 +584,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setNvidiaStatus(status);
       setNvidiaModel(status.model || "");
       setNvidiaKeys("");
+      if (status.key_count > 0) void scanNvidiaModels();
       setNvidiaMsg(
         status.configured
           ? `NVIDIA backup active with ${status.key_count} key${status.key_count === 1 ? "" : "s"} rotating automatically when 9router fails.`
@@ -647,6 +740,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             onClick={() => setTab("engines")}
           >
             <SlidersHorizontal size={14} /> Engines
+          </button>
+          <button
+            className={tab === "models" ? "active" : ""}
+            onClick={() => setTab("models")}
+          >
+            <Layers size={14} /> Models
           </button>
           <button
             className={tab === "packages" ? "active" : ""}
@@ -1025,175 +1124,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               )}
 
               <div className="section-split-head">
-                <span className="section-label">9router</span>
-                <span className={`status-pill ${nineStatus?.configured ? "ok" : ""}`}>
-                  {nineStatus?.configured
-                    ? `Active${nineStatus.key_hint ? ` (${nineStatus.key_hint})` : ""}`
-                    : nineStatus?.base_url
-                    ? "Address saved, key missing"
-                    : "Not set"}
-                </span>
-              </div>
-              <p className="modal-desc">
-                Fill in once: Claude Code, Codex, OpenCode, Kilo, Qwen, OpenClaw, Hermes,
-                AGY and Direct API are pointed at your 9router. The address may be a
-                localhost or Tailscale host (with or without <code>/v1</code>); the model
-                must be a 9router combo/model with tool calling. The key is stored in
-                AndroidKeyStore and only handed to those engines — engine config files
-                reference it by environment variable, never in plain text. AGY via
-                9router is not yet proven end-to-end.
-              </p>
-              {nineMsg && <div className="inspector-banner">{nineMsg}</div>}
-              {(nineErr || nineStatus?.error) && (
-                <div className="error-banner">{nineErr || nineStatus?.error}</div>
-              )}
-              <div className="settings-group">
-                <div className="provider-row">
-                  <div className="provider-meta">
-                    <span className="provider-name">9router address</span>
-                    <span className="provider-desc">
-                      e.g. http://100.x.x.x:20128 (Tailscale) — /v1 suffix optional
-                    </span>
-                  </div>
-                  <div className="secret-input-row">
-                    <input
-                      type="text"
-                      placeholder="http://host:20128"
-                      value={nineBaseUrl}
-                      onChange={(e) => setNineBaseUrl(e.target.value)}
-                    />
-                  </div>
-                </div>
-                <div className="provider-row">
-                  <div className="provider-meta">
-                    <span className="provider-name">9router API key</span>
-                    <span className="provider-desc">
-                      {nineStatus?.key_configured
-                        ? "Saved — leave empty to keep it"
-                        : "Your own 9router key"}
-                    </span>
-                  </div>
-                  <div className="secret-input-row">
-                    <input
-                      type="password"
-                      placeholder={nineStatus?.key_configured ? "••••••••" : "Paste 9router key…"}
-                      value={nineApiKey}
-                      onChange={(e) => setNineApiKey(e.target.value)}
-                    />
-                  </div>
-                </div>
-                <div className="provider-row">
-                  <div className="provider-meta">
-                    <span className="provider-name">Default model / combo</span>
-                    <span className="provider-desc">9router combo or model name</span>
-                  </div>
-                  <div className="secret-input-row">
-                    <input
-                      type="text"
-                      placeholder="combo name"
-                      value={nineModel}
-                      onChange={(e) => setNineModel(e.target.value)}
-                    />
-                    <button
-                      className="btn-sm btn-primary"
-                      onClick={() => void saveNineRouter()}
-                      disabled={nineBusy || !nineBaseUrl.trim()}
-                    >
-                      Save preset
-                    </button>
-                    {(nineStatus?.base_url || nineStatus?.key_configured) && (
-                      <button
-                        className="icon-btn"
-                        onClick={() => void clearNineRouter()}
-                        disabled={nineBusy}
-                        title="Remove 9router preset"
-                        aria-label="Remove 9router preset"
-                      >
-                        <Trash2 size={14} />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              <div className="section-split-head">
-                <span className="section-label">NVIDIA NIM (backup 9router)</span>
-                <span className={`status-pill ${nvidiaStatus?.configured ? "ok" : ""}`}>
-                  {nvidiaStatus?.configured
-                    ? `Active · ${nvidiaStatus.key_count} key${nvidiaStatus.key_count === 1 ? "" : "s"}`
-                    : nvidiaStatus && nvidiaStatus.key_count > 0
-                    ? `${nvidiaStatus.key_count} keys saved, model missing`
-                    : "Not set"}
-                </span>
-              </div>
-              <p className="modal-desc">
-                Optional backup: when 9router answers 429/5xx or cannot be reached,
-                Claude Code, Codex, OpenCode, Kilo, Qwen, OpenClaw, Hermes, Muse Code
-                and Direct API fall back to NVIDIA NIM through the local daemon proxy.
-                Paste as many <code>nvapi-</code> keys as you like, one per line — they
-                rotate automatically and a rate-limited key cools down for a minute.
-                Keys stay in AndroidKeyStore and only the daemon proxy uses them; they
-                are never written to engine configs. AGY is not proxied and keeps
-                talking to 9router directly.
-              </p>
-              {nvidiaMsg && <div className="inspector-banner">{nvidiaMsg}</div>}
-              {nvidiaErr && <div className="error-banner">{nvidiaErr}</div>}
-              <div className="settings-group">
-                <div className="provider-row">
-                  <div className="provider-meta">
-                    <span className="provider-name">NVIDIA API keys</span>
-                    <span className="provider-desc">
-                      {nvidiaStatus && nvidiaStatus.key_count > 0
-                        ? `${nvidiaStatus.key_count} saved — leave empty to keep them, paste to replace`
-                        : "One nvapi- key per line"}
-                    </span>
-                  </div>
-                  <div className="secret-input-row">
-                    <textarea
-                      rows={3}
-                      placeholder={"nvapi-...\nnvapi-..."}
-                      value={nvidiaKeys}
-                      onChange={(e) => setNvidiaKeys(e.target.value)}
-                      autoComplete="off"
-                      spellCheck={false}
-                    />
-                  </div>
-                </div>
-                <div className="provider-row">
-                  <div className="provider-meta">
-                    <span className="provider-name">NVIDIA model</span>
-                    <span className="provider-desc">Hosted NIM model with tool calling</span>
-                  </div>
-                  <div className="secret-input-row">
-                    <input
-                      type="text"
-                      placeholder="nvidia/llama-3.3-nemotron-super-49b-v1.5"
-                      value={nvidiaModel}
-                      onChange={(e) => setNvidiaModel(e.target.value)}
-                    />
-                    <button
-                      className="btn-sm btn-primary"
-                      onClick={() => void saveNvidiaBackup()}
-                      disabled={nvidiaBusy}
-                    >
-                      Save preset
-                    </button>
-                    {nvidiaStatus && (nvidiaStatus.key_count > 0 || nvidiaStatus.model) && (
-                      <button
-                        className="icon-btn"
-                        onClick={() => void clearNvidiaBackup()}
-                        disabled={nvidiaBusy}
-                        title="Remove NVIDIA backup"
-                        aria-label="Remove NVIDIA backup"
-                      >
-                        <Trash2 size={14} />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              <div className="section-split-head">
                 <span className="section-label">API Providers</span>
               </div>
               <p className="modal-desc">
@@ -1335,6 +1265,207 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           ); })()}
 
+          {tab === "models" && (
+            <div className="settings-stack">
+              <div className="section-split-head">
+                <span className="section-label">9router</span>
+                <span className={`status-pill ${nineStatus?.configured ? "ok" : ""}`}>
+                  {nineStatus?.configured
+                    ? `Active${nineStatus.key_hint ? ` (${nineStatus.key_hint})` : ""}`
+                    : nineStatus?.base_url
+                    ? "Address saved, key missing"
+                    : "Not set"}
+                </span>
+              </div>
+              <p className="modal-desc">
+                Fill in once: Claude Code, Codex, OpenCode, Kilo, Qwen, OpenClaw, Hermes,
+                AGY and Direct API are pointed at your 9router. The address may be a
+                localhost or Tailscale host (with or without <code>/v1</code>); the model
+                must be a 9router combo/model with tool calling. The key is stored in
+                AndroidKeyStore and only handed to those engines — engine config files
+                reference it by environment variable, never in plain text. AGY via
+                9router is not yet proven end-to-end.
+              </p>
+              {nineMsg && <div className="inspector-banner">{nineMsg}</div>}
+              {(nineErr || nineStatus?.error) && (
+                <div className="error-banner">{nineErr || nineStatus?.error}</div>
+              )}
+              <div className="settings-group">
+                <div className="provider-row">
+                  <div className="provider-meta">
+                    <span className="provider-name">9router address</span>
+                    <span className="provider-desc">
+                      e.g. http://100.x.x.x:20128 (Tailscale) — /v1 suffix optional
+                    </span>
+                  </div>
+                  <div className="secret-input-row">
+                    <input
+                      type="text"
+                      placeholder="http://host:20128"
+                      value={nineBaseUrl}
+                      onChange={(e) => setNineBaseUrl(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div className="provider-row">
+                  <div className="provider-meta">
+                    <span className="provider-name">9router API key</span>
+                    <span className="provider-desc">
+                      {nineStatus?.key_configured
+                        ? "Saved — leave empty to keep it"
+                        : "Your own 9router key"}
+                    </span>
+                  </div>
+                  <div className="secret-input-row">
+                    <input
+                      type="password"
+                      placeholder={nineStatus?.key_configured ? "••••••••" : "Paste 9router key…"}
+                      value={nineApiKey}
+                      onChange={(e) => setNineApiKey(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div className="provider-row">
+                  <div className="provider-meta">
+                    <span className="provider-name">Default model / combo</span>
+                    <span className="provider-desc">9router combo or model name</span>
+                  </div>
+                  <div className="secret-input-row">
+                    <input
+                      type="text"
+                      placeholder="combo name"
+                      value={nineModel}
+                      onChange={(e) => setNineModel(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn-sm btn-secondary"
+                      onClick={() => void scanNineModels()}
+                      disabled={nineScan.busy || (!nineBaseUrl.trim() && !nineStatus?.base_url)}
+                    >
+                      <RefreshCw size={12} /> {nineScan.busy ? "Scanning…" : "Scan models"}
+                    </button>
+                    <button
+                      className="btn-sm btn-primary"
+                      onClick={() => void saveNineRouter()}
+                      disabled={nineBusy || !nineBaseUrl.trim()}
+                    >
+                      Save preset
+                    </button>
+                    {(nineStatus?.base_url || nineStatus?.key_configured) && (
+                      <button
+                        className="icon-btn"
+                        onClick={() => void clearNineRouter()}
+                        disabled={nineBusy}
+                        title="Remove 9router preset"
+                        aria-label="Remove 9router preset"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <ModelPicker
+                  scan={nineScan}
+                  selected={nineModel}
+                  onFilter={(v) => setNineScan((st) => ({ ...st, filter: v }))}
+                  onPick={(id) => setNineModel(id)}
+                />
+              </div>
+              <div className="section-split-head">
+                <span className="section-label">NVIDIA NIM (backup 9router)</span>
+                <span className={`status-pill ${nvidiaStatus?.configured ? "ok" : ""}`}>
+                  {nvidiaStatus?.configured
+                    ? `Active · ${nvidiaStatus.key_count} key${nvidiaStatus.key_count === 1 ? "" : "s"}`
+                    : nvidiaStatus && nvidiaStatus.key_count > 0
+                    ? `${nvidiaStatus.key_count} keys saved, model missing`
+                    : "Not set"}
+                </span>
+              </div>
+              <p className="modal-desc">
+                Optional backup: when 9router answers 429/5xx or cannot be reached,
+                Claude Code, Codex, OpenCode, Kilo, Qwen, OpenClaw, Hermes, Muse Code
+                and Direct API fall back to NVIDIA NIM through the local daemon proxy.
+                Paste as many <code>nvapi-</code> keys as you like, one per line — they
+                rotate automatically and a rate-limited key cools down for a minute.
+                Keys stay in AndroidKeyStore and only the daemon proxy uses them; they
+                are never written to engine configs. AGY is not proxied and keeps
+                talking to 9router directly.
+              </p>
+              {nvidiaMsg && <div className="inspector-banner">{nvidiaMsg}</div>}
+              {nvidiaErr && <div className="error-banner">{nvidiaErr}</div>}
+              <div className="settings-group">
+                <div className="provider-row">
+                  <div className="provider-meta">
+                    <span className="provider-name">NVIDIA API keys</span>
+                    <span className="provider-desc">
+                      {nvidiaStatus && nvidiaStatus.key_count > 0
+                        ? `${nvidiaStatus.key_count} saved — leave empty to keep them, paste to replace`
+                        : "One nvapi- key per line"}
+                    </span>
+                  </div>
+                  <div className="secret-input-row">
+                    <textarea
+                      rows={3}
+                      placeholder={"nvapi-...\nnvapi-..."}
+                      value={nvidiaKeys}
+                      onChange={(e) => setNvidiaKeys(e.target.value)}
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                  </div>
+                </div>
+                <div className="provider-row">
+                  <div className="provider-meta">
+                    <span className="provider-name">NVIDIA model</span>
+                    <span className="provider-desc">Hosted NIM model with tool calling</span>
+                  </div>
+                  <div className="secret-input-row">
+                    <input
+                      type="text"
+                      placeholder="nvidia/llama-3.3-nemotron-super-49b-v1.5"
+                      value={nvidiaModel}
+                      onChange={(e) => setNvidiaModel(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn-sm btn-secondary"
+                      onClick={() => void scanNvidiaModels()}
+                      disabled={nvidiaScan.busy}
+                    >
+                      <RefreshCw size={12} /> {nvidiaScan.busy ? "Scanning…" : "Scan models"}
+                    </button>
+                    <button
+                      className="btn-sm btn-primary"
+                      onClick={() => void saveNvidiaBackup()}
+                      disabled={nvidiaBusy}
+                    >
+                      Save preset
+                    </button>
+                    {nvidiaStatus && (nvidiaStatus.key_count > 0 || nvidiaStatus.model) && (
+                      <button
+                        className="icon-btn"
+                        onClick={() => void clearNvidiaBackup()}
+                        disabled={nvidiaBusy}
+                        title="Remove NVIDIA backup"
+                        aria-label="Remove NVIDIA backup"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <ModelPicker
+                  scan={nvidiaScan}
+                  selected={nvidiaModel}
+                  onFilter={(v) => setNvidiaScan((st) => ({ ...st, filter: v }))}
+                  onPick={(id) => setNvidiaModel(id)}
+                />
+              </div>
+
+            </div>
+          )}
+
           {tab === "packages" && (
             <div className="settings-stack">
               <p className="modal-desc">
@@ -1360,11 +1491,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
               <div className="preset-grid">
                 {presets.filter((p) => p.name !== "opencode").map((p) => {
-                  const isInst = installed.some((i) => i.package === p.name);
+                  const instRec = installed.find((i) => i.package === p.name);
+                  const isInst = !!instRec;
                   return (
                     <div key={p.name} className="preset-card">
                       <div>
-                        <div className="mono preset-name">{p.name}</div>
+                        <div className="mono preset-name">
+                          {p.name}
+                          {instRec ? ` · v${instRec.version}` : p.version ? ` · v${p.version}` : ""}
+                          {!isInst && p.size ? ` · ~${Math.max(1, Math.round(p.size / 1048576))} MB` : ""}
+                        </div>
                         <div className="preset-desc">{p.description}</div>
                       </div>
                       <button
@@ -1429,9 +1565,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div>
                     <div className="engine-card-title">Updates</div>
                     <div className="engine-card-sub">
-                      App v{otaStatus?.app_version || info?.version || "1.4.1"} (build{" "}
+                      App v{otaStatus?.app_version || info?.version || "1.4.2"} (build{" "}
                       {otaStatus?.version_code ?? info?.version_code ?? 20}) · Web UI v
-                      {otaStatus?.web_version || info?.web_version || info?.version || "1.4.1"}
+                      {otaStatus?.web_version || info?.web_version || info?.version || "1.4.2"}
                       {otaStatus?.web_is_ota ? " (OTA)" : ""}
                     </div>
                   </div>

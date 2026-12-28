@@ -39,6 +39,51 @@ pub fn write_shell_env_script(prefix: &Path) -> Result<PathBuf> {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(&path, SHELL_ENV_SCRIPT)?;
+    write_saisoe_shell_launcher(prefix)?;
+    Ok(path)
+}
+
+/// Content of `bin/saisoe-shell`, the shell glibc engines spawn for their
+/// Bash tool. The engine process itself runs with `LD_LIBRARY_PATH` unset
+/// (bionic libraries would break the glibc loader), so a direct spawn of
+/// `$PREFIX/bin/bash` dies at load time with `CANNOT LINK EXECUTABLE ...
+/// library "libandroid-support.so" not found` — before any `BASH_ENV` /
+/// `CLAUDE_ENV_FILE` snippet gets a chance to run. This launcher is started
+/// by the system shell (always loadable), restores the prefix libraries,
+/// then execs the real bash with the caller's arguments untouched.
+pub const SAISOE_SHELL_SCRIPT: &str = concat!(
+    "#!/system/bin/sh\n",
+    "# [SaIsoE Code] Shell launcher for engine Bash tools: restores the\n",
+    "# prefix libraries the glibc engine wrappers had to unset, then execs\n",
+    "# the real bash. Do not edit; refreshed on every daemon start.\n",
+    "PREFIX_DIR=\"${PREFIX:-$(cd \"$(dirname \"$0\")/..\" && pwd)}\"\n",
+    "export PREFIX=\"$PREFIX_DIR\"\n",
+    "if [ -d \"$PREFIX_DIR/lib\" ]; then\n",
+    "  case \":${LD_LIBRARY_PATH:-}:\" in\n",
+    "    *\":$PREFIX_DIR/lib:\"*) ;;\n",
+    "    *) export LD_LIBRARY_PATH=\"$PREFIX_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\" ;;\n",
+    "  esac\n",
+    "fi\n",
+    "if [ -x \"$PREFIX_DIR/bin/bash\" ]; then\n",
+    "  exec \"$PREFIX_DIR/bin/bash\" \"$@\"\n",
+    "fi\n",
+    "exec /system/bin/sh \"$@\"\n",
+);
+
+/// Writes `bin/saisoe-shell` under the prefix (mode 0755), creating `bin/`
+/// if needed. Called on daemon start and whenever an engine wrapper is
+/// (re)written, so existing installs heal without reinstalling anything.
+pub fn write_saisoe_shell_launcher(prefix: &Path) -> Result<PathBuf> {
+    let path = prefix.join("bin/saisoe-shell");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, SAISOE_SHELL_SCRIPT)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    }
     Ok(path)
 }
 
@@ -288,5 +333,28 @@ mod tests {
                 "/data/data/id.volvasight.saisoecode.dev/files/usr/bin/bash"
             );
         }
+    }
+
+    #[test]
+    fn saisoe_shell_launcher_restores_prefix_libs_before_bash() {
+        assert!(SAISOE_SHELL_SCRIPT.starts_with("#!/system/bin/sh\n"));
+        assert!(SAISOE_SHELL_SCRIPT.contains("export LD_LIBRARY_PATH="));
+        assert!(SAISOE_SHELL_SCRIPT.contains("$PREFIX_DIR/lib"));
+        assert!(SAISOE_SHELL_SCRIPT.contains("exec \"$PREFIX_DIR/bin/bash\" \"$@\""));
+        assert!(SAISOE_SHELL_SCRIPT.contains("exec /system/bin/sh \"$@\""));
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_saisoe_shell_launcher(dir.path()).unwrap();
+        assert_eq!(path, dir.path().join("bin/saisoe-shell"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), SAISOE_SHELL_SCRIPT);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+        // Refresh path: writing the shell env also (re)writes the launcher.
+        std::fs::remove_file(&path).unwrap();
+        write_shell_env_script(dir.path()).unwrap();
+        assert!(path.exists());
     }
 }

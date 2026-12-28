@@ -80,7 +80,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full design deep dive
 
 ## 9router Preset
 
-**Settings → Engines → 9router**: fill in the 9router address (localhost or
+**Settings → Models → 9router**: fill in the 9router address (localhost or
 Tailscale host, with or without `/v1` — endpoint suffixes such as
 `/v1/messages` are canonicalised away, a reverse-proxy prefix is kept), your
 own 9router API key, and the default model/combo (it must support tool
@@ -106,7 +106,7 @@ entries.
 
 ### NVIDIA NIM backup
 
-Settings → Engines → **NVIDIA NIM (backup 9router)** takes many `nvapi-`
+Settings → Models → **NVIDIA NIM (backup 9router)** takes many `nvapi-`
 keys (one per line) and a hosted NIM model. When set, the preset engines
 (Claude Code, Codex, OpenCode, Kilo, Qwen, OpenClaw, Hermes, Muse Code,
 Direct API) go through a daemon proxy that tries 9router first and falls

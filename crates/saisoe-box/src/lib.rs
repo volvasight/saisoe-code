@@ -25,7 +25,7 @@ pub use muse_native::{
 };
 pub use engines::{
     detect_kilo_asset, inspect_all_native_engines, install_kilo_native,
-    install_native_engine_by_id, is_known_engine_id, refresh_kilo_wrapper, write_hermes_wrapper,
+    install_native_engine_by_id, is_known_engine_id, refresh_all_engine_wrappers, refresh_kilo_wrapper, write_hermes_wrapper,
     write_kilo_wrapper,
     write_npm_engine_wrapper, write_zcode_wrapper, NativeEngineInstallResult, NativeEngineStatus,
     KILO_RELEASES_BASE,
@@ -35,5 +35,5 @@ pub use pkg::{
     DEFAULT_GLIBC_REPO, DEFAULT_TERMUX_REPO, PRESETS,
 };
 pub use prefix::{
-    fix_tree_paths, parse_target_pkg, rewrite_bytes_in_place, rewrite_file_bytes, DEFAULT_SAISOE_PKG, TERMUX_PKG,
+    fix_tree_paths, parse_target_pkg, write_saisoe_shell_launcher, rewrite_bytes_in_place, rewrite_file_bytes, DEFAULT_SAISOE_PKG, TERMUX_PKG,
 };

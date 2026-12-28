@@ -120,7 +120,7 @@ pub fn write_muse_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<Path
            export SSL_CERT_FILE=\"${{SSL_CERT_FILE:-$PREFIX_DIR/etc/tls/cert.pem}}\"\n\
          fi\n\
          if [ -x \"$PREFIX_DIR/bin/bash\" ]; then\n\
-           export SHELL=\"${{SHELL:-$PREFIX_DIR/bin/bash}}\"\n\
+           export SHELL=\"$PREFIX_DIR/bin/saisoe-shell\"\n\
          fi\n\
          if [ -f \"$PREFIX_DIR/etc/shell-env.sh\" ]; then\n\
            export BASH_ENV=\"${{BASH_ENV:-$PREFIX_DIR/etc/shell-env.sh}}\"\n\
@@ -468,6 +468,7 @@ mod tests {
         let text = std::fs::read_to_string(&wrapper).unwrap();
         assert!(text.contains("unset LD_LIBRARY_PATH"));
         assert!(text.contains("BASH_ENV"));
+        assert!(prefix.join("bin/saisoe-shell").exists());
         assert!(text.contains("MUSE_NO_AUTO_UPDATE"));
         assert!(prefix.join("etc/shell-env.sh").exists());
 

@@ -161,7 +161,7 @@ pub fn write_claude_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<Pa
            export BROWSER=\"${{BROWSER:-$PREFIX_DIR/bin/xdg-open}}\"\n\
          fi\n\
          if [ -x \"$PREFIX_DIR/bin/bash\" ]; then\n\
-           export SHELL=\"${{SHELL:-$PREFIX_DIR/bin/bash}}\"\n\
+           export SHELL=\"$PREFIX_DIR/bin/saisoe-shell\"\n\
          fi\n\
          export DISABLE_AUTOUPDATER=\"${{DISABLE_AUTOUPDATER:-1}}\"\n\
          if [ -f \"$PREFIX_DIR/etc/claude-env.sh\" ]; then\n\
@@ -713,6 +713,7 @@ mod tests {
             prefix.join("lib").to_string_lossy()
         );
         assert!(prefix.join("etc/shell-env.sh").exists());
+        assert!(prefix.join("bin/saisoe-shell").exists());
     }
 
     #[tokio::test]

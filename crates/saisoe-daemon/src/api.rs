@@ -173,7 +173,9 @@ pub fn build_router(state: AppState) -> Router {
         // Secrets & Settings
         .route("/api/secrets", get(get_secrets_status).post(update_secrets))
         .route("/api/nine-router", get(get_nine_router).post(update_nine_router))
+        .route("/api/nine-router/scan-models", post(scan_nine_router_models))
         .route("/api/nvidia-backup", get(get_nvidia_backup).post(update_nvidia_backup))
+        .route("/api/nvidia-backup/scan-models", post(scan_nvidia_models))
         // 9router -> NVIDIA NIM fallback proxy for engines
         .route("/proxy/v1/messages", post(crate::nvidia_proxy::proxy_messages))
         .route(
@@ -2795,6 +2797,103 @@ async fn update_nvidia_backup(
     Json(status).into_response()
 }
 
+#[derive(Deserialize)]
+struct ScanNineRouterBody {
+    /// Address currently typed in the form; empty falls back to the saved one.
+    #[serde(default)]
+    base_url: String,
+    /// Key currently typed in the form; empty falls back to the saved one.
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+async fn scan_nine_router_models(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<ScanNineRouterBody>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    let secrets = state.secrets_snapshot().await;
+    let raw_root = if body.base_url.trim().is_empty() {
+        secrets
+            .get(crate::nine_router::KEY_BASE_URL)
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        body.base_url.trim().to_string()
+    };
+    if raw_root.trim().is_empty() {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "Fill in the 9router address first, then scan.",
+        );
+    }
+    let root = match saisoe_core::nine_router::canonicalize_nine_router_root(&raw_root) {
+        Ok(root) => root,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    let key = body
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_string)
+        .or_else(|| secrets.get(crate::nine_router::KEY_API_KEY).cloned())
+        .unwrap_or_default();
+    if key.trim().is_empty() {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "Paste the 9router key first, then scan.",
+        );
+    }
+    match crate::model_scan::scan_nine_router(&root, key.trim()).await {
+        Ok(models) => Json(json!({ "models": models, "count": models.len() })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ScanNvidiaBody {
+    /// Keys currently typed in the form; empty falls back to the saved ones.
+    #[serde(default)]
+    api_keys: Option<String>,
+}
+
+async fn scan_nvidia_models(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<ScanNvidiaBody>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    let mut keys = body
+        .api_keys
+        .as_deref()
+        .map(crate::nvidia_proxy::parse_keys)
+        .unwrap_or_default();
+    if keys.is_empty() {
+        let secrets = state.secrets_snapshot().await;
+        if let Some(preset) = crate::nvidia_proxy::nvidia_from_secrets(&secrets) {
+            keys = preset.keys;
+        }
+    }
+    if keys.is_empty() {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "Paste at least one NVIDIA key first, then scan.",
+        );
+    }
+    match crate::model_scan::scan_nvidia(&keys).await {
+        Ok(models) => Json(json!({ "models": models, "count": models.len() })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
 async fn get_settings(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3184,9 +3283,18 @@ async fn pkg_catalog(
         state.target_pkg.clone(),
         std::env::var("SAISOE_TERMUX_REPO").ok(),
     );
+    let index = mgr.load_index_map().unwrap_or_default();
     let presets: Vec<Value> = PRESETS
         .iter()
-        .map(|(n, d)| json!({ "name": n, "description": d }))
+        .map(|(n, d)| {
+            let rec = index.get(*n);
+            json!({
+                "name": n,
+                "description": d,
+                "version": rec.map(|r| r.version.clone()),
+                "size": rec.map(|r| r.size),
+            })
+        })
         .collect();
     Json(json!({
         "presets": presets,

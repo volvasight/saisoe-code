@@ -324,6 +324,8 @@ export interface OtaProgressEvent {
 export interface PkgPreset {
   name: string;
   description: string;
+  version?: string | null;
+  size?: number | null;
 }
 
 export interface InstalledPkg {
@@ -478,6 +480,16 @@ export interface NvidiaBackupStatus {
   key_count: number;
   model: string;
   applied?: NineRouterApplyResult[];
+}
+
+export interface ScannedModel {
+  id: string;
+  owned_by?: string;
+}
+
+export interface ModelScanResult {
+  models: ScannedModel[];
+  count: number;
 }
 
 export interface NineRouterStatus {
@@ -749,7 +761,17 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  scanNineRouterModels: (body: { base_url?: string; api_key?: string }) =>
+    req<ModelScanResult>("/api/nine-router/scan-models", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   getNvidiaBackup: () => req<NvidiaBackupStatus>("/api/nvidia-backup"),
+  scanNvidiaModels: (body: { api_keys?: string }) =>
+    req<ModelScanResult>("/api/nvidia-backup/scan-models", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   updateNvidiaBackup: (body: {
     api_keys?: string;
     model?: string;

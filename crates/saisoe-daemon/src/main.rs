@@ -1,7 +1,8 @@
 use anyhow::Result;
 use saisoe_box::{
     bootstrap_prefix, parse_target_pkg, refresh_claude_native_wrapper,
-    refresh_codex_native_wrapper, refresh_kilo_wrapper, refresh_muse_native_wrapper, DEFAULT_SAISOE_PKG,
+    refresh_all_engine_wrappers, refresh_codex_native_wrapper, refresh_muse_native_wrapper,
+    write_saisoe_shell_launcher, DEFAULT_SAISOE_PKG,
 };
 use saisoe_core::{DbHandle, SessionStatus};
 use saisoe_daemon::claude_terminal;
@@ -96,14 +97,21 @@ async fn main() -> Result<()> {
         .or_else(|| std::env::var("PREFIX").ok().map(PathBuf::from))
         .unwrap_or_else(|| data_dir.join("usr"));
     let _ = bootstrap_prefix(&prefix_dir, &target_pkg);
+    // Heal existing installs: engine Bash tools spawn $SHELL directly, and
+    // the glibc wrappers unset LD_LIBRARY_PATH, so $PREFIX/bin/bash cannot
+    // load. The launcher (system sh) restores it before exec'ing bash.
+    if let Err(e) = write_saisoe_shell_launcher(&prefix_dir) {
+        tracing::warn!("could not write the saisoe-shell launcher: {e:#}");
+    }
     if let Err(e) = refresh_claude_native_wrapper(&prefix_dir, &target_pkg) {
         tracing::warn!("could not refresh the Claude Code launcher: {e:#}");
     }
     if let Err(e) = refresh_codex_native_wrapper(&prefix_dir, &target_pkg) {
         tracing::warn!("could not refresh the Codex launcher: {e:#}");
     }
-    if let Err(e) = refresh_kilo_wrapper(&prefix_dir, &target_pkg) {
-        tracing::warn!("could not refresh the Kilo launcher: {e:#}");
+    let refreshed = refresh_all_engine_wrappers(&prefix_dir, &target_pkg);
+    if refreshed > 0 {
+        tracing::info!("refreshed {refreshed} engine launcher(s)");
     }
     if let Err(e) = refresh_muse_native_wrapper(&prefix_dir, &target_pkg) {
         tracing::warn!("could not refresh the Muse Code launcher: {e:#}");
