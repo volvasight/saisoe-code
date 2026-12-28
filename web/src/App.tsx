@@ -29,6 +29,7 @@ import {
   FileEntry,
   getHostToken,
   GithubIssue,
+  openHostBrowser,
   OtaCheckResult,
   OtaProgressEvent,
   OtaStatus,
@@ -1041,6 +1042,17 @@ export const App: React.FC = () => {
     }
   }, [splitMode, isCompact]);
 
+  // The header globe is the agent browser (same BrowserActivity the
+  // Settings → Browser tab opens), not Live Preview. Live Preview stays
+  // reachable via /preview, the command palette, and the split tab.
+  // Outside the Android host (web preview) fall back to Settings → Browser,
+  // which shows the agent page status and URL entry.
+  const handleOpenAgentBrowser = () => {
+    if (!openHostBrowser()) {
+      openSettings("browser");
+    }
+  };
+
   const handleToggleSplit = useCallback(() => {
     if (!splitMode) {
       if (centerMode === "preview") {
@@ -1649,16 +1661,10 @@ export const App: React.FC = () => {
 
             <button
               type="button"
-              className={`icon-btn header-icon-btn ${previewVisible ? "active" : ""}`}
-              onClick={() => {
-                if (previewVisible && !isSplit) {
-                  handleOpenChat();
-                } else {
-                  handleOpenPreview();
-                }
-              }}
-              title={previewVisible && !isSplit ? "Back to chat" : "Live preview"}
-              aria-label={previewVisible && !isSplit ? "Back to chat" : "Open live preview"}
+              className="icon-btn header-icon-btn"
+              onClick={handleOpenAgentBrowser}
+              title="Agent browser"
+              aria-label="Open agent browser"
             >
               <Globe size={18} />
             </button>

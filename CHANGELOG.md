@@ -4,6 +4,19 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.11] - 2026-12-28
+
+### Fixed
+- **Header globe now opens the agent browser**: the globe icon in the
+  top header was still wired to the old Live Preview pane, so tapping
+  it never opened the agent browser window that engines drive through
+  the `browser_*` tools. It now opens the same BrowserActivity as
+  Settings → Browser → Open browser (agent page, URL bar, status line
+  for manual takeover); outside the Android host it falls back to the
+  Settings → Browser tab. Live Preview is unchanged and stays
+  reachable via `/preview`, the command palette, and the split-view
+  Preview tab.
+
 ## [1.4.10] - 2026-12-28
 
 ### Fixed
