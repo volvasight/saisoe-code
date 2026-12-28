@@ -107,7 +107,30 @@ pub const SAISOE_SHELL_SCRIPT: &str = concat!(
     "    *) export LD_LIBRARY_PATH=\"$PREFIX_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\" ;;\n",
     "  esac\n",
     "fi\n",
+    "# Point bash at our etc/bash.bashrc: the Termux bash binary has\n",
+    "# SYS_BASHRC compiled in as the Termux path, which is another app's\n",
+    "# data dir here and prints 'bash.bashrc: Permission denied' at every\n",
+    "# interactive start. --rcfile alone does not suppress SYS_BASHRC\n",
+    "# (bash reads it first; only --norc suppresses both, including the\n",
+    "# rcfile), so ensure_bash_shim also patches that embedded path in\n",
+    "# bash.real to a same-length nonexistent name (silent ENOENT).\n",
+    "# Respect a caller-supplied --rcfile/--init-file/--norc/--noprofile;\n",
+    "# stop scanning at -c, --, or the first script operand.\n",
+    "_rc=1\n",
+    "for _a in \"$@\"; do\n",
+    "  case \"$_a\" in\n",
+    "    --) break;;\n",
+    "    --rcfile|--rcfile=*|--init-file|--init-file=*|--norc|--noprofile) _rc=0; break;;\n",
+    "    --*) ;;\n",
+    "    -*c) break;;\n",
+    "    -*) ;;\n",
+    "    *) break;;\n",
+    "  esac\n",
+    "done\n",
     "if [ -x \"$PREFIX_DIR/bin/bash.real\" ]; then\n",
+    "  if [ \"$_rc\" = 1 ] && [ -r \"$PREFIX_DIR/etc/bash.bashrc\" ]; then\n",
+    "    exec \"$PREFIX_DIR/bin/bash.real\" --rcfile \"$PREFIX_DIR/etc/bash.bashrc\" \"$@\"\n",
+    "  fi\n",
     "  exec \"$PREFIX_DIR/bin/bash.real\" \"$@\"\n",
     "fi\n",
     "if [ -x \"$PREFIX_DIR/bin/bash\" ]; then\n",
@@ -179,7 +202,30 @@ pub const BASH_SHIM_SCRIPT: &str = concat!(
     "    *) export LD_LIBRARY_PATH=\"$PREFIX_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\" ;;\n",
     "  esac\n",
     "fi\n",
+    "# Point bash at our etc/bash.bashrc: the Termux bash binary has\n",
+    "# SYS_BASHRC compiled in as the Termux path, which is another app's\n",
+    "# data dir here and prints 'bash.bashrc: Permission denied' at every\n",
+    "# interactive start. --rcfile alone does not suppress SYS_BASHRC\n",
+    "# (bash reads it first; only --norc suppresses both, including the\n",
+    "# rcfile), so ensure_bash_shim also patches that embedded path in\n",
+    "# bash.real to a same-length nonexistent name (silent ENOENT).\n",
+    "# Respect a caller-supplied --rcfile/--init-file/--norc/--noprofile;\n",
+    "# stop scanning at -c, --, or the first script operand.\n",
+    "_rc=1\n",
+    "for _a in \"$@\"; do\n",
+    "  case \"$_a\" in\n",
+    "    --) break;;\n",
+    "    --rcfile|--rcfile=*|--init-file|--init-file=*|--norc|--noprofile) _rc=0; break;;\n",
+    "    --*) ;;\n",
+    "    -*c) break;;\n",
+    "    -*) ;;\n",
+    "    *) break;;\n",
+    "  esac\n",
+    "done\n",
     "if [ -x \"$PREFIX_DIR/bin/bash.real\" ]; then\n",
+    "  if [ \"$_rc\" = 1 ] && [ -r \"$PREFIX_DIR/etc/bash.bashrc\" ]; then\n",
+    "    exec \"$PREFIX_DIR/bin/bash.real\" --rcfile \"$PREFIX_DIR/etc/bash.bashrc\" \"$@\"\n",
+    "  fi\n",
     "  exec \"$PREFIX_DIR/bin/bash.real\" \"$@\"\n",
     "fi\n",
     "exec /system/bin/sh \"$@\"\n",
@@ -209,16 +255,18 @@ fn write_executable_atomic(path: &Path, content: &str) -> Result<()> {
     Ok(())
 }
 
-/// Makes the shell startup files under `$PREFIX/etc` readable.
+/// Marker for the LD_LIBRARY_PATH block we append to `etc/bash.bashrc`.
+const BASHRC_LD_MARKER: &str = "# [SaIsoE Code] restore prefix libraries";
+
+/// Makes the shell startup files under `$PREFIX/etc` readable and ensures
+/// `etc/bash.bashrc` restores `LD_LIBRARY_PATH`.
 ///
-/// Termux bash reads `$PREFIX/etc/bash.bashrc` at startup; when the file
-/// (or the `etc` directory itself) lands with restrictive modes from a
-/// package extraction, every engine Bash session opens with
-/// `bash.bashrc: Permission denied` noise. Idempotent: existing files are
-/// only chmodded, never rewritten; a missing `bash.bashrc` gets a minimal
-/// one that restores `LD_LIBRARY_PATH` (a later bash package install
-/// overwrites it with its own). Called on daemon start and after package
-/// installs via `ensure_bash_shim`.
+/// The shim/launcher pass `--rcfile $PREFIX/etc/bash.bashrc` to the real
+/// bash, so this file is the interactive startup file that actually runs.
+/// Idempotent: existing content is kept (only chmodded, plus the marked
+/// LD block appended once when absent — the stock Termux bash.bashrc has
+/// no such block); a missing `bash.bashrc` gets a minimal one. Called on
+/// daemon start and after package installs via `ensure_bash_shim`.
 pub fn ensure_shell_startup_readable(prefix: &Path) {
     let etc = prefix.join("etc");
     if std::fs::create_dir_all(&etc).is_err() {
@@ -238,16 +286,91 @@ pub fn ensure_shell_startup_readable(prefix: &Path) {
     let bashrc = etc.join("bash.bashrc");
     if !bashrc.exists() {
         let content = format!(
-            "# [SaIsoE Code] Minimal bash startup; replaced when the bash package is installed.\n{LD_LIBRARY_PATH_SNIPPET}"
+            "# [SaIsoE Code] Minimal bash startup; replaced when the bash package is installed.\n{BASHRC_LD_MARKER}\n{LD_LIBRARY_PATH_SNIPPET}"
         );
-        if std::fs::write(&bashrc, content).is_ok() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&bashrc, std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::write(&bashrc, content);
+    } else if let Ok(existing) = std::fs::read_to_string(&bashrc) {
+        if !existing.contains(BASHRC_LD_MARKER) {
+            let mut content = existing;
+            if !content.ends_with('\n') {
+                content.push('\n');
+            }
+            content.push_str(&format!("\n{BASHRC_LD_MARKER}\n{LD_LIBRARY_PATH_SNIPPET}"));
+            let _ = std::fs::write(&bashrc, content);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if bashrc.is_file() {
+            let _ = std::fs::set_permissions(&bashrc, std::fs::Permissions::from_mode(0o644));
+        }
+    }
+}
+
+/// Embedded startup paths in the Termux bash binary. `SYS_BASHRC` and
+/// `SYS_PROFILE` are compiled in as the Termux prefix, which is another
+/// app's private data directory on a SaIsoE install: bash prints
+/// `bash.bashrc: Permission denied` at every interactive start (seen on a
+/// real phone through v1.4.9; chmodding our own etc/bash.bashrc cannot
+/// help because bash never opens our file). `--rcfile` does not suppress
+/// `SYS_BASHRC` — bash reads it first, and only `--norc` suppresses it,
+/// which also suppresses the rcfile — so the embedded strings are
+/// patched in place to same-length nonexistent names: bash then gets a
+/// silent ENOENT for the system file and reads our `--rcfile` instead.
+/// Same length, NUL-terminated exact matches only, idempotent; a bash
+/// package update extracts a fresh ELF over the shim and the next
+/// `ensure_bash_shim` re-patches it.
+const BASH_SYS_STARTUP_PATCHES: &[(&[u8], &[u8])] = &[
+    (
+        b"/data/data/com.termux/files/usr/etc/bash.bashrc\0",
+        b"/data/data/com.termux/files/usr/etc/bash.bashrX\0",
+    ),
+    (
+        b"/data/data/com.termux/files/usr/etc/profile\0",
+        b"/data/data/com.termux/files/usr/etc/profilX\0",
+    ),
+];
+
+/// Patches the embedded Termux `SYS_BASHRC`/`SYS_PROFILE` paths in the
+/// real bash ELF at `real`. Returns true when bytes changed.
+pub fn patch_bash_sys_startup_paths(real: &Path) -> bool {
+    if !is_elf_file(real) {
+        return false;
+    }
+    let Ok(mut bytes) = std::fs::read(real) else {
+        return false;
+    };
+    let mut changed = false;
+    for (from, to) in BASH_SYS_STARTUP_PATCHES {
+        debug_assert_eq!(from.len(), to.len());
+        let mut i = 0;
+        while i + from.len() <= bytes.len() {
+            if &bytes[i..i + from.len()] == *from {
+                bytes[i..i + to.len()].copy_from_slice(to);
+                changed = true;
+                i += to.len();
+            } else {
+                i += 1;
             }
         }
     }
+    if changed {
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(real).map(|m| m.permissions().mode()).ok()
+        };
+        if std::fs::write(real, &bytes).is_err() {
+            return false;
+        }
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(real, std::fs::Permissions::from_mode(mode));
+        }
+    }
+    changed
 }
 
 /// Makes `$PREFIX/bin/bash` the shim script above, moving the real bash ELF
@@ -273,6 +396,8 @@ pub fn ensure_bash_shim(prefix: &Path) -> Result<bool> {
     std::fs::create_dir_all(&bin_dir)?;
     let bash = bin_dir.join("bash");
     let real = bin_dir.join("bash.real");
+    // Heal an already-moved bash.real from an older install.
+    patch_bash_sys_startup_paths(&real);
 
     match std::fs::symlink_metadata(&bash) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -305,6 +430,8 @@ pub fn ensure_bash_shim(prefix: &Path) -> Result<bool> {
         }
         _ => {}
     }
+    // A fresh ELF may just have been moved aside above.
+    patch_bash_sys_startup_paths(&real);
     write_executable_atomic(&bash, BASH_SHIM_SCRIPT)?;
     Ok(true)
 }
@@ -624,11 +751,13 @@ mod tests {
                 & 0o777,
             0o644
         );
-        // Existing content is never rewritten.
-        assert_eq!(
-            std::fs::read_to_string(etc.join("bash.bashrc")).unwrap(),
-            "# user bashrc\n"
-        );
+        // Existing content is kept; the LD block is appended once.
+        let content = std::fs::read_to_string(etc.join("bash.bashrc")).unwrap();
+        assert!(content.starts_with("# user bashrc\n"), "{content}");
+        assert!(content.contains(BASHRC_LD_MARKER), "{content}");
+        assert!(content.contains("LD_LIBRARY_PATH"), "{content}");
+        ensure_shell_startup_readable(prefix);
+        assert_eq!(std::fs::read_to_string(etc.join("bash.bashrc")).unwrap(), content);
         // Missing bash.bashrc gets a minimal readable one; idempotent.
         let dir2 = tempfile::tempdir().unwrap();
         ensure_shell_startup_readable(dir2.path());
@@ -715,7 +844,13 @@ mod tests {
                 stdout.contains(&format!("LD={}/lib", prefix.display())),
                 "{label}: {stdout}"
             );
-            assert!(stdout.contains("ARGS=-lc echo ok"), "{label}: {stdout}");
+            assert!(
+                stdout.contains(&format!(
+                    "ARGS=--rcfile {}/etc/bash.bashrc -lc echo ok",
+                    prefix.display()
+                )),
+                "{label}: {stdout}"
+            );
         }
         // Relative $0, the way a shell in the prefix spawns bin/bash.
         let out = std::process::Command::new("/bin/sh")
@@ -731,6 +866,80 @@ mod tests {
             stdout.contains(&format!("LD={}/lib", prefix.display())),
             "relative: {stdout}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shim_rcfile_argument_rules() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path();
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        std::fs::create_dir_all(prefix.join("lib")).unwrap();
+        let real = prefix.join("bin/bash.real");
+        std::fs::write(&real, "#!/bin/sh\necho \"ARGS=$*\"\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_bash_shim(prefix).unwrap();
+        let shim = prefix.join("bin/bash");
+        let rc = format!("--rcfile {}/etc/bash.bashrc", prefix.display());
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("/bin/sh")
+                .arg(&shim)
+                .args(args)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        // Engine spawns and interactive: our rcfile is injected first.
+        assert_eq!(run(&["-lc", "echo ok"]), format!("ARGS={rc} -lc echo ok"));
+        assert_eq!(run(&["-c", "echo ok"]), format!("ARGS={rc} -c echo ok"));
+        assert_eq!(run(&["-i"]), format!("ARGS={rc} -i"));
+        assert_eq!(run(&[]), format!("ARGS={rc}"));
+        assert_eq!(run(&["-l"]), format!("ARGS={rc} -l"));
+        // Caller choices are never overridden.
+        assert_eq!(run(&["--rcfile", "/tmp/mine", "-i"]), "ARGS=--rcfile /tmp/mine -i");
+        assert_eq!(run(&["--rcfile=/tmp/mine", "-i"]), "ARGS=--rcfile=/tmp/mine -i");
+        assert_eq!(run(&["--init-file", "/tmp/mine"]), "ARGS=--init-file /tmp/mine");
+        assert_eq!(run(&["--norc", "-i"]), "ARGS=--norc -i");
+        assert_eq!(run(&["--noprofile", "-l"]), "ARGS=--noprofile -l");
+        // A --rcfile inside the -c command string or after a script
+        // operand is not a bash option: ours is still injected.
+        assert_eq!(
+            run(&["-lc", "echo --rcfile"]),
+            format!("ARGS={rc} -lc echo --rcfile")
+        );
+        assert_eq!(
+            run(&["script.sh", "--rcfile"]),
+            format!("ARGS={rc} script.sh --rcfile")
+        );
+    }
+
+    #[test]
+    fn patch_bash_sys_startup_paths_same_length_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("bash.real");
+        let mut bytes = b"\x7fELF".to_vec();
+        bytes.extend_from_slice(b"pad\0/data/data/com.termux/files/usr/etc/bash.bashrc\0mid\0");
+        bytes.extend_from_slice(b"/data/data/com.termux/files/usr/etc/profile\0");
+        bytes.extend_from_slice(b"/data/data/com.termux/files/usr/lib\0");
+        std::fs::write(&real, &bytes).unwrap();
+        assert!(patch_bash_sys_startup_paths(&real));
+        let patched = std::fs::read(&real).unwrap();
+        assert_eq!(patched.len(), bytes.len());
+        let text = String::from_utf8_lossy(&patched);
+        assert!(text.contains("etc/bash.bashrX"), "{text}");
+        assert!(text.contains("etc/profilX"), "{text}");
+        assert!(!text.contains("etc/bash.bashrc"), "{text}");
+        // Other embedded Termux paths are untouched.
+        assert!(text.contains("/data/data/com.termux/files/usr/lib"), "{text}");
+        // Idempotent, and non-ELF files are left alone.
+        assert!(!patch_bash_sys_startup_paths(&real));
+        assert_eq!(std::fs::read(&real).unwrap(), patched);
+        let script = dir.path().join("bash");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        assert!(!patch_bash_sys_startup_paths(&script));
     }
 
     fn fake_bash_elf(tag: u8) -> Vec<u8> {

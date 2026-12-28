@@ -4,6 +4,32 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.10] - 2026-12-28
+
+### Fixed
+- **`bash.bashrc: Permission denied` at every Bash command**: the Termux
+  bash binary has `SYS_BASHRC` compiled in as the Termux path, another
+  app's private data directory here, so bash printed the error at every
+  interactive start (chmodding our own `etc/bash.bashrc` never helped —
+  bash never opened it). The `bin/bash` shim and the `bin/saisoe/bash`
+  launcher now exec the real bash with
+  `--rcfile $PREFIX/etc/bash.bashrc` unless the caller supplied its own
+  `--rcfile`/`--init-file`/`--norc`/`--noprofile`, and the embedded
+  Termux `SYS_BASHRC`/`SYS_PROFILE` strings in `bash.real` are patched
+  in place to same-length nonexistent names (`--rcfile` alone does not
+  suppress `SYS_BASHRC`; only `--norc` does, and it suppresses the
+  rcfile too). `etc/bash.bashrc` is guaranteed present, readable, and
+  carrying the `LD_LIBRARY_PATH` restore block. Emulator-verified with a
+  fake `bash.real` recording its arguments; not yet phone-proven.
+
+### Added
+- **Packages presets** for common tools that were missing: `npm`,
+  `jq`, `make`, `sqlite` (sqlite3 CLI), `wget`, and `ffmpeg`, with
+  version and download size from the package index. Nothing installs
+  automatically. The dependency resolver now honours alternative
+  dependencies (`nodejs | nodejs-lts`), so installing `npm` no longer
+  pulls `nodejs` over an installed `nodejs-lts`.
+
 ## [1.4.9] - 2026-12-28
 
 ### Added

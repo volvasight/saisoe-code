@@ -26,6 +26,12 @@ pub const PRESETS: &[(&str, &str)] = &[
     ("bun", "Fast JavaScript/TypeScript runtime"),
     ("openssh", "SSH client for optional remote host sessions"),
     ("clang", "C/C++ compiler (clang + cc) for building native code on-device"),
+    ("npm", "Node package manager (uses installed nodejs-lts/nodejs)"),
+    ("jq", "Command-line JSON processor"),
+    ("make", "GNU Make build tool"),
+    ("sqlite", "SQLite database CLI (sqlite3)"),
+    ("wget", "File downloader (HTTP/HTTPS/FTP)"),
+    ("ffmpeg", "Audio/video converter and processor (large)"),
 ];
 
 /// Termux's clang package may not ship a `cc` driver name. After clang is
@@ -144,16 +150,29 @@ pub fn parse_packages_index(text: &str) -> Vec<PackageRecord> {
 fn parse_dep_list(raw: &str) -> Vec<String> {
     raw.split(',')
         .filter_map(|item| {
-            // Take the first alternative in `foo | bar`
-            let first = item.split('|').next()?.trim();
-            // Strip version constraints like `libc++ (>= 26)`
-            let name = first.split_whitespace().next()?.trim();
-            // Strip `:any` multiarch suffix if present
-            let name = name.split(':').next()?.trim();
-            if name.is_empty() {
+            // Keep alternatives (`foo | bar`) joined with `|` so the
+            // resolver can honour an already-installed alternative
+            // instead of always pulling the first one (npm depends on
+            // `nodejs | nodejs-lts`; pulling nodejs over an installed
+            // nodejs-lts would replace the runtime engines rely on).
+            let names: Vec<String> = item
+                .split('|')
+                .filter_map(|alt| {
+                    // Strip version constraints like `libc++ (>= 26)`
+                    let name = alt.trim().split_whitespace().next()?.trim();
+                    // Strip `:any` multiarch suffix if present
+                    let name = name.split(':').next()?.trim();
+                    if name.is_empty() {
+                        None
+                    } else {
+                        Some(name.to_string())
+                    }
+                })
+                .collect();
+            if names.is_empty() {
                 None
             } else {
-                Some(name.to_string())
+                Some(names.join("|"))
             }
         })
         .collect()
@@ -179,6 +198,19 @@ pub fn resolve_dependencies(
         order: &mut Vec<PackageRecord>,
         is_root: bool,
     ) -> Result<()> {
+        // Alternative dependency `a|b`: satisfied by any installed or
+        // already-resolved alternative; otherwise resolve the first
+        // alternative present in the index.
+        if name.contains('|') {
+            let alts: Vec<&str> = name.split('|').collect();
+            if alts.iter().any(|a| installed.contains(*a) || visited.contains(*a)) {
+                return Ok(());
+            }
+            if let Some(first) = alts.iter().find(|a| index.contains_key(**a)) {
+                return dfs(first, index, installed, visiting, visited, order, is_root);
+            }
+            return Ok(());
+        }
         if visited.contains(name) || installed.contains(name) {
             return Ok(());
         }
@@ -796,7 +828,7 @@ Description: Cycle test
         assert_eq!(recs.len(), 4);
         let map: HashMap<_, _> = recs.into_iter().map(|r| (r.package.clone(), r)).collect();
         let rg = map.get("ripgrep").unwrap();
-        assert_eq!(rg.depends, vec!["libc++", "pcre2"]);
+        assert_eq!(rg.depends, vec!["libc++", "pcre2|regex"]);
         assert!(rg.description.contains("written in Rust."));
 
         let order = resolve_dependencies(&map, &["ripgrep".into()], &HashSet::new()).unwrap();
@@ -839,6 +871,31 @@ Description: Cycle test
         assert_eq!(count, 1);
         let out = std::fs::read_to_string(tmp.path().join("bin/demo")).unwrap();
         assert!(out.contains("/data/data/id.volvasight.saisoecode/files/usr/bin/sh"));
+    }
+
+    #[test]
+    fn common_tool_presets_present() {
+        for name in ["npm", "jq", "make", "sqlite", "wget", "ffmpeg"] {
+            assert!(PRESETS.iter().any(|(n, _)| *n == name), "missing preset {name}");
+        }
+    }
+
+    #[test]
+    fn alternative_dependency_honours_installed_alternative() {
+        // npm depends on `nodejs | nodejs-lts`: with nodejs-lts already
+        // installed the resolver must not pull nodejs over it.
+        let index_text = "Package: npm\nVersion: 1\nDepends: nodejs | nodejs-lts\nFilename: pool/npm.deb\nSize: 1\nSHA256: aa\nDescription: npm\n\nPackage: nodejs\nVersion: 26\nFilename: pool/nodejs.deb\nSize: 1\nSHA256: bb\nDescription: node\n\nPackage: nodejs-lts\nVersion: 24\nFilename: pool/nodejs-lts.deb\nSize: 1\nSHA256: cc\nDescription: node lts\n";
+        let recs = parse_packages_index(index_text);
+        let map: HashMap<_, _> = recs.into_iter().map(|r| (r.package.clone(), r)).collect();
+        assert_eq!(map["npm"].depends, vec!["nodejs|nodejs-lts"]);
+        let installed: HashSet<String> = ["nodejs-lts".to_string()].into_iter().collect();
+        let order = resolve_dependencies(&map, &["npm".into()], &installed).unwrap();
+        let names: Vec<_> = order.iter().map(|r| r.package.as_str()).collect();
+        assert_eq!(names, vec!["npm"]);
+        // Nothing installed: first alternative wins.
+        let order = resolve_dependencies(&map, &["npm".into()], &HashSet::new()).unwrap();
+        let names: Vec<_> = order.iter().map(|r| r.package.as_str()).collect();
+        assert_eq!(names, vec!["nodejs", "npm"]);
     }
 
     #[test]
