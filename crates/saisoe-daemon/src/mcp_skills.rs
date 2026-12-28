@@ -117,6 +117,128 @@ pub fn validate_server(s: &McpServer) -> Result<(), String> {
     Ok(())
 }
 
+/// One-click MCP presets (Settings → MCP). Commands/URLs are the
+/// providers' official ones, verified 2026-12-28; nothing third-party is
+/// bundled into the APK, presets only point at the official package or
+/// hosted endpoint. Keys go through the vault like any MCP secret.
+#[derive(Debug, Clone, Serialize)]
+pub struct McpPreset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub transport: &'static str,
+    pub command: &'static str,
+    pub args: &'static [&'static str],
+    pub url: &'static str,
+    /// Env var that receives the key (stdio), empty when none.
+    pub key_env: &'static str,
+    /// Header that receives the key (http), empty when none.
+    pub key_header: &'static str,
+    /// Prefix stored with the key value, e.g. "Bearer ".
+    pub key_prefix: &'static str,
+    pub key_label: &'static str,
+    pub key_required: bool,
+    /// Runtime binary needed on the phone ("npx", "uvx", "" for hosted).
+    pub runtime: &'static str,
+    /// Packages-tab package that provides the runtime.
+    pub runtime_package: &'static str,
+    pub note: &'static str,
+}
+
+pub const MCP_PRESETS: &[McpPreset] = &[
+    McpPreset {
+        id: "context7", name: "Context7",
+        description: "Up-to-date library documentation and code examples (Upstash).",
+        transport: "http", command: "", args: &[],
+        url: "https://mcp.context7.com/mcp",
+        key_env: "", key_header: "Authorization", key_prefix: "Bearer ",
+        key_label: "Context7 API key (optional, higher limits)", key_required: false,
+        runtime: "", runtime_package: "",
+        note: "Hosted by Upstash; no local runtime needed.",
+    },
+    McpPreset {
+        id: "github", name: "GitHub",
+        description: "Repos, issues, pull requests and Actions via GitHub's official MCP server.",
+        transport: "http", command: "", args: &[],
+        url: "https://api.githubcopilot.com/mcp/",
+        key_env: "", key_header: "Authorization", key_prefix: "Bearer ",
+        key_label: "GitHub personal access token", key_required: true,
+        runtime: "", runtime_package: "",
+        note: "Hosted by GitHub; needs a PAT (fine-grained, least privilege).",
+    },
+    McpPreset {
+        id: "tavily", name: "Tavily Search",
+        description: "Web search, extract, map and crawl (Tavily).",
+        transport: "http", command: "", args: &[],
+        url: "https://mcp.tavily.com/mcp",
+        key_env: "", key_header: "Authorization", key_prefix: "Bearer ",
+        key_label: "Tavily API key", key_required: true,
+        runtime: "", runtime_package: "",
+        note: "Hosted by Tavily; free tier key from tavily.com.",
+    },
+    McpPreset {
+        id: "fetch", name: "Fetch",
+        description: "Fetch a URL and convert it to Markdown (MCP reference server).",
+        transport: "stdio", command: "uvx", args: &["mcp-server-fetch"],
+        url: "", key_env: "", key_header: "", key_prefix: "",
+        key_label: "", key_required: false,
+        runtime: "uvx", runtime_package: "uv",
+        note: "Official reference server (Python, via uvx).",
+    },
+    McpPreset {
+        id: "sequential-thinking", name: "Sequential Thinking",
+        description: "Structured step-by-step reasoning (MCP reference server).",
+        transport: "stdio", command: "npx",
+        args: &["-y", "@modelcontextprotocol/server-sequential-thinking"],
+        url: "", key_env: "", key_header: "", key_prefix: "",
+        key_label: "", key_required: false,
+        runtime: "npx", runtime_package: "nodejs-lts",
+        note: "Official reference server (TypeScript, via npx).",
+    },
+    McpPreset {
+        id: "memory", name: "Memory",
+        description: "Knowledge-graph persistent memory (MCP reference server).",
+        transport: "stdio", command: "npx",
+        args: &["-y", "@modelcontextprotocol/server-memory"],
+        url: "", key_env: "", key_header: "", key_prefix: "",
+        key_label: "", key_required: false,
+        runtime: "npx", runtime_package: "nodejs-lts",
+        note: "Official reference server; graph stored in the engine home.",
+    },
+    McpPreset {
+        id: "sqlite", name: "SQLite",
+        description: "Query and explore a SQLite database file.",
+        transport: "stdio", command: "uvx",
+        args: &["mcp-server-sqlite", "--db-path", "saisoe.db"],
+        url: "", key_env: "", key_header: "", key_prefix: "",
+        key_label: "", key_required: false,
+        runtime: "uvx", runtime_package: "uv",
+        note: "Archived MCP reference server; db path is relative to the engine working directory — edit args after installing to point at your database.",
+    },
+    McpPreset {
+        id: "saisoe-browser", name: "SaIsoE Browser (built-in)",
+        description: "Built-in agent browser: open pages, read text, click, type and screenshot in the phone WebView. Already available to every engine through saisoe-ctl browser_* tools — nothing to install.",
+        transport: "builtin", command: "", args: &[],
+        url: "", key_env: "", key_header: "", key_prefix: "",
+        key_label: "", key_required: false,
+        runtime: "", runtime_package: "",
+        note: "Built in via saisoe-ctl; see Settings → Browser. Filesystem needs no preset either: saisoe-ctl already covers sessions, board and diff, and engines have their own file tools.",
+    },
+];
+
+/// Is a runtime binary present in the prefix (or PATH)?
+pub fn runtime_available(prefix: &Path, runtime: &str) -> bool {
+    if runtime.is_empty() {
+        return true;
+    }
+    if prefix.join("bin").join(runtime).exists() {
+        return true;
+    }
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|d| d.join(runtime).exists()))
+        .unwrap_or(false)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct EngineSupport {
     pub id: &'static str,
@@ -695,32 +817,168 @@ fn skill_engine_dirs(home: &Path) -> Vec<(&'static str, PathBuf)> {
 }
 
 /// Parses `name:` / `description:` from SKILL.md YAML frontmatter.
+/// Handles plain, single/double-quoted (including multi-line), and block
+/// scalars (`>`, `>-`, `>+`, `|`, `|-`, `|+`, optional indent indicator),
+/// which real-world skills use for long descriptions.
 pub fn parse_skill_frontmatter(text: &str) -> (Option<String>, Option<String>) {
     let mut name = None;
     let mut description = None;
-    let mut in_front = false;
-    for (i, line) in text.lines().enumerate() {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.first().map(|l| l.trim()) != Some("---") {
+        return (None, None);
+    }
+    let mut i = 1;
+    while i < lines.len() {
+        let line = lines[i];
         let t = line.trim();
-        if i == 0 && t == "---" {
-            in_front = true;
+        if t == "---" || t == "..." {
+            break;
+        }
+        // Only top-level keys (no indentation) are ours.
+        if line.starts_with([' ', '\t']) || t.is_empty() || t.starts_with('#') {
+            i += 1;
             continue;
         }
-        if in_front && t == "---" {
-            break;
+        let Some((k, v)) = t.split_once(':') else {
+            i += 1;
+            continue;
+        };
+        let key = k.trim();
+        if key != "name" && key != "description" {
+            i += 1;
+            continue;
         }
-        if !in_front {
-            break;
+        let raw = v.trim();
+        let (value, consumed) = parse_yaml_scalar(raw, &lines, i);
+        i += consumed;
+        let value = value.trim().to_string();
+        if value.is_empty() {
+            continue;
         }
-        if let Some((k, v)) = t.split_once(':') {
-            let v = v.trim().trim_matches(['"', '\'']).to_string();
-            match k.trim() {
-                "name" if !v.is_empty() => name = Some(v),
-                "description" if !v.is_empty() => description = Some(v),
-                _ => {}
-            }
+        match key {
+            "name" => name = Some(value),
+            _ => description = Some(value),
         }
     }
     (name, description)
+}
+
+/// Parses one YAML scalar starting at `lines[start]` (the part after
+/// `key:` is `raw`). Returns the value and how many lines it consumed.
+fn parse_yaml_scalar(raw: &str, lines: &[&str], start: usize) -> (String, usize) {
+    // Block scalar: >, >-, >+, |, |-, |+ with optional indent digit,
+    // optionally followed by a comment.
+    let head = raw.split_whitespace().next().unwrap_or("");
+    let mut chars = head.chars();
+    if let Some(style) = chars.next().filter(|c| *c == '>' || *c == '|') {
+        let rest: String = chars.collect();
+        if rest.chars().all(|c| c == '-' || c == '+' || c.is_ascii_digit()) {
+            let mut block: Vec<&str> = Vec::new();
+            let mut j = start + 1;
+            let mut indent: Option<usize> = None;
+            while j < lines.len() {
+                let l = lines[j];
+                if l.trim() == "---" && indent.is_none() {
+                    break;
+                }
+                if l.trim().is_empty() {
+                    block.push("");
+                    j += 1;
+                    continue;
+                }
+                let ind = l.len() - l.trim_start().len();
+                if ind == 0 {
+                    break;
+                }
+                let base = *indent.get_or_insert(ind);
+                if ind < base {
+                    break;
+                }
+                block.push(&l[base.min(l.len())..]);
+                j += 1;
+            }
+            while block.last().map(|l| l.is_empty()).unwrap_or(false) {
+                block.pop();
+            }
+            let value = if style == '|' {
+                block.join("\n")
+            } else {
+                // Folded: single newlines become spaces, blank lines
+                // become newlines.
+                let mut out = String::new();
+                for (n, l) in block.iter().enumerate() {
+                    if l.is_empty() {
+                        out.push('\n');
+                    } else {
+                        if n > 0 && !out.ends_with('\n') {
+                            out.push(' ');
+                        }
+                        out.push_str(l.trim());
+                    }
+                }
+                out
+            };
+            return (value, j - start);
+        }
+    }
+    // Quoted scalar, possibly spanning lines until the closing quote.
+    if (raw.starts_with('"') && !(raw.len() > 1 && raw.ends_with('"')))
+        || (raw.starts_with('\'') && !(raw.len() > 1 && raw.ends_with('\'')))
+    {
+        let quote = raw.chars().next().unwrap();
+        let mut joined = raw.to_string();
+        let mut j = start + 1;
+        while j < lines.len() && !joined[1..].contains(quote) {
+            joined.push(' ');
+            joined.push_str(lines[j].trim());
+            j += 1;
+        }
+        return (unquote_yaml(&joined), j - start);
+    }
+    if raw.starts_with('"') || raw.starts_with('\'') {
+        return (unquote_yaml(raw), 1);
+    }
+    // Plain scalar; indented continuation lines fold in with spaces.
+    let mut value = raw.to_string();
+    let mut j = start + 1;
+    while j < lines.len() {
+        let l = lines[j];
+        if l.trim().is_empty() || !l.starts_with([' ', '\t']) {
+            break;
+        }
+        if !value.is_empty() {
+            value.push(' ');
+        }
+        value.push_str(l.trim());
+        j += 1;
+    }
+    (value, j - start)
+}
+
+fn unquote_yaml(raw: &str) -> String {
+    let t = raw.trim();
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        let inner = &t[1..t.len() - 1];
+        let mut out = String::new();
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => out.push(other),
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
+        t[1..t.len() - 1].replace("''", "'")
+    } else {
+        t.trim_matches(['"', '\'']).to_string()
+    }
 }
 
 fn read_skill_meta_file(central: &Path) -> HashMap<String, SkillMeta> {
@@ -765,7 +1023,7 @@ pub fn list_skills(home: &Path) -> Vec<SkillStatus> {
         if !path.join("SKILL.md").exists() {
             continue;
         }
-        let m = meta.get(&name).cloned().unwrap_or(SkillMeta {
+        let mut m = meta.get(&name).cloned().unwrap_or(SkillMeta {
             name: name.clone(),
             description: String::new(),
             source: String::new(),
@@ -773,6 +1031,15 @@ pub fn list_skills(home: &Path) -> Vec<SkillStatus> {
             bundled: false,
             deleted: false,
         });
+        // Descriptions stored by older builds may be a raw block-scalar
+        // indicator (">"); the SKILL.md on disk is the truth.
+        if let Ok(text) = std::fs::read_to_string(path.join("SKILL.md")) {
+            if let Some(desc) = parse_skill_frontmatter(&text).1 {
+                if !desc.is_empty() {
+                    m.description = desc;
+                }
+            }
+        }
         let engines = skill_engine_dirs(home)
             .into_iter()
             .map(|(id, dir)| {
@@ -947,17 +1214,31 @@ fn validate_skill_tree(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct SkippedSkill {
+    pub name: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SkillInstallOutcome {
+    pub installed: Vec<SkillMeta>,
+    pub skipped: Vec<SkippedSkill>,
+}
+
 /// Installs every skill found under `staged` (recursively) into the central
 /// store. One skill behaves exactly as before; a repo/zip/folder bundling
 /// several skills installs all of them as separate skills. The user's
 /// optional name only applies when exactly one skill is found. All skills
 /// are validated before any is copied, so a bad bundle installs nothing.
+/// Duplicate names inside one source never fail the whole install: the
+/// first copy wins and later duplicates are reported as skipped.
 fn install_staged_skills(
     home: &Path,
     staged: &Path,
     source: &str,
     name_override: Option<&str>,
-) -> Result<Vec<SkillMeta>, String> {
+) -> Result<SkillInstallOutcome, String> {
     let roots = find_skill_roots(staged)?;
     if roots.is_empty() {
         return Err(
@@ -972,7 +1253,8 @@ fn install_staged_skills(
         ));
     }
     let single = roots.len() == 1;
-    let mut planned: Vec<(PathBuf, SkillMeta)> = Vec::new();
+    let mut planned: Vec<(PathBuf, SkillMeta, String)> = Vec::new();
+    let mut skipped: Vec<SkippedSkill> = Vec::new();
     for root in &roots {
         let skill_md = std::fs::read_to_string(root.join("SKILL.md")).map_err(|e| e.to_string())?;
         let (fm_name, fm_desc) = parse_skill_frontmatter(&skill_md);
@@ -985,10 +1267,14 @@ fn install_staged_skills(
         if !valid_slug(&name) {
             return Err(format!("invalid skill name {raw_name}"));
         }
-        if planned.iter().any(|(_, m)| m.name == name) {
-            return Err(format!(
-                "source contains more than one skill named {name}; install them one at a time"
-            ));
+        if let Some((_, _, first_md)) = planned.iter().find(|(_, m, _)| m.name == name) {
+            let reason = if *first_md == skill_md {
+                "duplicate name with identical SKILL.md; kept one copy".to_string()
+            } else {
+                "duplicate name with different content; kept the first copy".to_string()
+            };
+            skipped.push(SkippedSkill { name, reason });
+            continue;
         }
         validate_skill_tree(root)?;
         planned.push((
@@ -1001,13 +1287,14 @@ fn install_staged_skills(
                 bundled: false,
                 deleted: false,
             },
+            skill_md,
         ));
     }
     let central = skills_central_dir(home);
     std::fs::create_dir_all(&central).map_err(|e| e.to_string())?;
     let mut all = read_skill_meta_file(&central);
     let mut installed = Vec::new();
-    for (root, meta) in planned {
+    for (root, meta, _) in planned {
         let dest = central.join(&meta.name);
         if dest.exists() {
             std::fs::remove_dir_all(&dest).map_err(|e| e.to_string())?;
@@ -1017,7 +1304,7 @@ fn install_staged_skills(
         installed.push(meta);
     }
     write_skill_meta_file(&central, &all)?;
-    Ok(installed)
+    Ok(SkillInstallOutcome { installed, skipped })
 }
 
 pub fn set_skill_enabled(home: &Path, name: &str, enabled: bool) -> Result<Vec<SyncResult>, String> {
@@ -1190,7 +1477,7 @@ pub fn install_skill_from_folder(
     home: &Path,
     folder: &Path,
     name_override: Option<&str>,
-) -> Result<Vec<SkillMeta>, String> {
+) -> Result<SkillInstallOutcome, String> {
     if !folder.is_dir() {
         return Err(format!("{} is not a folder", folder.display()));
     }
@@ -1280,7 +1567,7 @@ pub fn install_skill_from_zip(
     home: &Path,
     bytes: &[u8],
     name_override: Option<&str>,
-) -> Result<Vec<SkillMeta>, String> {
+) -> Result<SkillInstallOutcome, String> {
     let staging = staging_dir(home)?;
     let result = extract_zip(bytes, &staging)
         .and_then(|_| install_staged_skills(home, &staging, "zip upload", name_override));
@@ -1331,7 +1618,7 @@ pub async fn install_skill_from_github(
     home: &Path,
     url: &str,
     name_override: Option<&str>,
-) -> Result<Vec<SkillMeta>, String> {
+) -> Result<SkillInstallOutcome, String> {
     let source = parse_github_skill_url(url)?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
@@ -1569,7 +1856,7 @@ mod tests {
             "---\nname: demo-skill\ndescription: Does demo things\n---\nBody\n",
         )
         .unwrap();
-        let metas = install_skill_from_folder(home, &src, None).unwrap();
+        let metas = install_skill_from_folder(home, &src, None).unwrap().installed;
         assert_eq!(metas.len(), 1);
         assert_eq!(metas[0].name, "demo-skill");
         assert_eq!(metas[0].description, "Does demo things");
@@ -1613,7 +1900,7 @@ mod tests {
         let good = stored_zip("demo/SKILL.md", b"---\nname: demo\n---\n");
         let home = tmp.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
-        let metas = install_skill_from_zip(&home, &good, None).unwrap();
+        let metas = install_skill_from_zip(&home, &good, None).unwrap().installed;
         assert_eq!(metas.len(), 1);
         assert_eq!(metas[0].name, "demo");
     }
@@ -1637,7 +1924,7 @@ mod tests {
         }
         std::fs::write(repo.join("README.md"), "hi").unwrap();
         // Name override must be ignored for a multi-skill source.
-        let metas = install_skill_from_folder(&home, &repo, Some("ponytail")).unwrap();
+        let metas = install_skill_from_folder(&home, &repo, Some("ponytail")).unwrap().installed;
         let names: Vec<&str> = metas.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, ["ponytail", "ponytail-audit", "ponytail-review"]);
         for name in names {
@@ -1685,7 +1972,7 @@ mod tests {
                 b"---\nname: ponytail-help\n---\n",
             ),
         ]);
-        let metas = install_skill_from_zip(&home, &zip, Some("ponytail")).unwrap();
+        let metas = install_skill_from_zip(&home, &zip, Some("ponytail")).unwrap().installed;
         let names: Vec<&str> = metas.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, ["ponytail", "ponytail-help"]);
         assert!(home.join(".saisoe/skills/ponytail-help/SKILL.md").exists());
@@ -1701,6 +1988,83 @@ mod tests {
         let err = install_skill_from_folder(&home, &src, None).unwrap_err();
         assert!(err.contains("no SKILL.md found"), "{err}");
         assert!(err.contains("recursively"), "{err}");
+    }
+
+    #[test]
+    fn frontmatter_block_scalars_and_quotes() {
+        let folded = "---\nname: cavecrew\ndescription: >\n  Delegates to caveman subagents\n  for compressed work.\nlicense: MIT\n---\nBody\n";
+        let (name, desc) = parse_skill_frontmatter(folded);
+        assert_eq!(name.as_deref(), Some("cavecrew"));
+        assert_eq!(
+            desc.as_deref(),
+            Some("Delegates to caveman subagents for compressed work.")
+        );
+        let folded_strip = "---\nname: x\ndescription: >-\n  one\n  two\n\n  three\n---\n";
+        assert_eq!(
+            parse_skill_frontmatter(folded_strip).1.as_deref(),
+            Some("one two\nthree")
+        );
+        let literal = "---\nname: x\ndescription: |\n  line one\n  line two\n---\n";
+        assert_eq!(
+            parse_skill_frontmatter(literal).1.as_deref(),
+            Some("line one\nline two")
+        );
+        let literal_strip = "---\nname: x\ndescription: |-2\n   indented\n   block\n---\n";
+        assert_eq!(
+            parse_skill_frontmatter(literal_strip).1.as_deref(),
+            Some("indented\nblock")
+        );
+        let dq = "---\nname: x\ndescription: \"quoted: with colon\"\n---\n";
+        assert_eq!(
+            parse_skill_frontmatter(dq).1.as_deref(),
+            Some("quoted: with colon")
+        );
+        let sq = "---\nname: x\ndescription: 'it''s fine'\n---\n";
+        assert_eq!(parse_skill_frontmatter(sq).1.as_deref(), Some("it's fine"));
+        let plain = "---\nname: x\ndescription: plain text\n  continued here\n---\n";
+        assert_eq!(
+            parse_skill_frontmatter(plain).1.as_deref(),
+            Some("plain text continued here")
+        );
+    }
+
+    #[test]
+    fn skill_duplicate_names_skip_not_fail() {
+        // Source like the one Kyra hit: banner-design twice (identical),
+        // banner-design again elsewhere with different content, plus
+        // other skills that must still install.
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        let banner = "---\nname: banner-design\ndescription: >\n  Makes banners\n  nicely.\n---\nBody\n";
+        for (rel, md) in [
+            ("a/banner-design", banner),
+            ("b/banner-design", banner),
+            (
+                "c/banner-design",
+                "---\nname: banner-design\ndescription: Different one\n---\nOther\n",
+            ),
+            (
+                "a/logo-design",
+                "---\nname: logo-design\ndescription: Logos\n---\nBody\n",
+            ),
+        ] {
+            let dir = repo.join(rel);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), md).unwrap();
+        }
+        let outcome = install_skill_from_folder(&home, &repo, None).unwrap();
+        let names: Vec<&str> = outcome.installed.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["banner-design", "logo-design"]);
+        assert_eq!(outcome.skipped.len(), 2, "{:?}", outcome.skipped);
+        assert!(outcome.skipped.iter().all(|k| k.name == "banner-design"));
+        assert!(outcome.skipped[0].reason.contains("identical"), "{:?}", outcome.skipped);
+        assert!(outcome.skipped[1].reason.contains("different"), "{:?}", outcome.skipped);
+        // First copy won, folded description parsed.
+        let listed = list_skills(&home);
+        let b = listed.iter().find(|s| s.name == "banner-design").unwrap();
+        assert_eq!(b.description, "Makes banners nicely.");
+        assert_eq!(listed.len(), 2);
     }
 
     #[test]

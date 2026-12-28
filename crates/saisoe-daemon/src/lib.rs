@@ -1,5 +1,6 @@
 pub mod api;
 pub mod auth;
+pub mod browser;
 pub mod claude_terminal;
 pub mod github;
 pub mod mcp_skills;

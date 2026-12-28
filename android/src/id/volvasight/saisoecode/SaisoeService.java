@@ -219,6 +219,16 @@ public class SaisoeService extends Service {
                     }
                     break;
                 }
+                case "browser_command": {
+                    Intent browser = new Intent(this, BrowserActivity.class);
+                    browser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    try {
+                        startActivity(browser);
+                    } catch (Exception e) {
+                        Log.w(TAG, "Could not open agent browser", e);
+                    }
+                    break;
+                }
                 case "session_attention": {
                     if (!MainActivity.isForeground()) {
                         String title = obj.optString("title", "Saisoe session");

@@ -185,6 +185,10 @@ pub enum WsBroadcast {
     OpenExternalUrl {
         url: String,
     },
+    BrowserCommand {
+        id: String,
+        action: String,
+    },
     StreamDelta {
         session_id: String,
         kind: String,
@@ -313,6 +317,7 @@ pub struct AppState {
     pub ota_downloaded_apk: Arc<RwLock<Option<crate::ota::DownloadedApkInfo>>>,
     /// Round-robin/cooldown state for the NVIDIA NIM backup keys.
     pub nvidia_pool: Arc<crate::nvidia_proxy::KeyPool>,
+    pub browser: Arc<crate::browser::BrowserHub>,
 }
 
 impl AppState {
@@ -374,6 +379,7 @@ impl AppState {
             ota_last_error: Arc::new(RwLock::new(None)),
             ota_downloaded_apk: Arc::new(RwLock::new(None)),
             nvidia_pool: Arc::new(crate::nvidia_proxy::KeyPool::default()),
+            browser: Arc::new(crate::browser::BrowserHub::default()),
         }
     }
 

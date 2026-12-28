@@ -4,6 +4,43 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.9] - 2026-12-28
+
+### Added
+- **Built-in agent browser**: a separate WebView (phone Chromium, own
+  profile and cookies — not full Chrome; sites that block WebViews may
+  refuse) driven by every engine through new saisoe-ctl MCP tools
+  `browser_open`, `browser_text`, `browser_click`, `browser_type`,
+  `browser_screenshot`, `browser_eval`, `browser_close`,
+  `browser_status`. Settings → Browser shows the page the agent opened
+  with Open/Stop; the browser window has its own URL bar for manual
+  takeover. Only http/https opens; `file://`, credential URLs, and the
+  daemon's loopback port are refused, other localhost ports work for
+  dev-server previews; downloads never start; text and screenshots are
+  size-capped; commands time out.
+- **Popular MCP presets** in Settings → MCP, one click with automatic
+  connection test: Context7, GitHub, Tavily (hosted; keys go to the
+  vault), Fetch and SQLite via uvx, Sequential Thinking and Memory via
+  npx, plus the built-in SaIsoE Browser. Presets needing a missing
+  runtime say so and offer its package (`nodejs-lts` / `uv`). SQLite is
+  the archived MCP reference server. No Filesystem preset: saisoe-ctl
+  plus each engine's own file tools already cover it.
+
+## [1.4.8] - 2026-12-28
+
+### Fixed
+- **Duplicate skill names no longer fail the whole install**: when a
+  source contains more than one skill with the same name (e.g. two
+  `banner-design` folders), the first copy installs, later duplicates
+  are skipped, and the result message reports what was skipped and why
+  (identical `SKILL.md` vs different content). Every other skill in
+  the source still installs.
+- **Skill descriptions from YAML block scalars**: frontmatter
+  `description: >` / `|` (folded/literal, with `-`/`+`/indent
+  indicators) and quoted values are now parsed, so the Skills tab
+  shows the real description instead of a bare `>`. Already-installed
+  and bundled skills heal on listing.
+
 ## [1.4.7] - 2026-12-28
 
 ### Added

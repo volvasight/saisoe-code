@@ -4,6 +4,7 @@ import {
   ChevronRight,
   Cpu,
   Download,
+  Globe,
   Layers,
   Package,
   Plug,
@@ -25,7 +26,9 @@ import {
   NativeAgyStatus,
   NativeClaudeStatus,
   NativeCodexStatus,
+  BrowserStatus,
   McpListResult,
+  McpPreset,
   McpServerInfo,
   McpTestResult,
   NativeEngineStatus,
@@ -39,13 +42,14 @@ import {
   OtaStatus,
   PkgPreset,
   PkgRecord,
+  openHostBrowser,
   reloadHostWebApp,
   saveHostSecret,
   ThemePreference,
 } from "../api/client";
 import { FLAGSHIP_ENGINE_IDS } from "../api/engines";
 
-export type SettingsTab = "engines" | "models" | "mcp" | "skills" | "packages" | "system";
+export type SettingsTab = "engines" | "models" | "mcp" | "skills" | "browser" | "packages" | "system";
 
 interface SettingsModalProps {
   initialTab?: SettingsTab;
@@ -219,6 +223,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [skillUrl, setSkillUrl] = useState("");
   const [skillPath, setSkillPath] = useState("");
   const [skillName, setSkillName] = useState("");
+  const [presetKeys, setPresetKeys] = useState<Record<string, string>>({});
+  const [presetBusy, setPresetBusy] = useState("");
+  const [browserStatus, setBrowserStatus] = useState<BrowserStatus | null>(null);
+  const [browserUrl, setBrowserUrl] = useState("");
+  const [browserMsg, setBrowserMsg] = useState("");
+  const [browserBusy, setBrowserBusy] = useState(false);
 
   const [presets, setPresets] = useState<PkgPreset[]>([]);
   const [installed, setInstalled] = useState<InstalledPkg[]>([]);
@@ -426,6 +436,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         setMcpErr(e instanceof Error ? e.message : "Failed loading MCP servers")
       );
     }
+    if (tab === "browser") {
+      api.browserStatus().then((r) => setBrowserStatus(r.result)).catch(() => {});
+    }
     if (tab === "skills" && !skillData) {
       api.listSkills().then(setSkillData).catch((e: unknown) =>
         setSkillErr(e instanceof Error ? e.message : "Failed loading skills")
@@ -443,6 +456,102 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       else out[t] = "";
     }
     return out;
+  };
+
+  const installPreset = async (preset: McpPreset) => {
+    setPresetBusy(preset.id);
+    setMcpErr("");
+    setMcpMsg("");
+    try {
+      const key = (presetKeys[preset.id] || "").trim();
+      if (preset.key_required && !key) {
+        throw new Error(`${preset.name} needs ${preset.key_label || "an API key"}`);
+      }
+      const env: Record<string, string> = {};
+      const headers: Record<string, string> = {};
+      if (key && preset.key_env) {
+        env[preset.key_env] = key;
+        saveHostSecret(`MCPENV_${preset.id}__${preset.key_env}`, key);
+      }
+      if (key && preset.key_header) {
+        const value = `${preset.key_prefix}${key}`;
+        headers[preset.key_header] = value;
+        saveHostSecret(`MCPHDR_${preset.id}__${preset.key_header}`, value);
+      }
+      const res = await api.upsertMcp({
+        id: preset.id,
+        name: preset.name,
+        transport: preset.transport === "http" ? "http" : "stdio",
+        command: preset.command,
+        args: preset.args,
+        env,
+        url: preset.url,
+        headers,
+        enabled: true,
+      });
+      setMcpData(res);
+      setPresetKeys((k) => ({ ...k, [preset.id]: "" }));
+      setMcpMsg(`${preset.name} installed and synced. Testing connection…`);
+      const server = res.servers.find((x) => x.id === preset.id);
+      if (server) await testMcpServer(server);
+    } catch (e: unknown) {
+      setMcpErr(e instanceof Error ? e.message : "Failed installing preset");
+    } finally {
+      setPresetBusy("");
+    }
+  };
+
+  const installRuntimePackage = async (preset: McpPreset) => {
+    setPresetBusy(preset.id);
+    setMcpErr("");
+    try {
+      await api.pkgInstall([preset.runtime_package]);
+      setMcpMsg(
+        `Installing ${preset.runtime_package} for ${preset.name} — watch progress in the Packages tab, then install the preset.`
+      );
+    } catch (e: unknown) {
+      setMcpErr(e instanceof Error ? e.message : "Failed installing runtime package");
+    } finally {
+      setPresetBusy("");
+    }
+  };
+
+  const refreshBrowser = async () => {
+    try {
+      const r = await api.browserStatus();
+      setBrowserStatus(r.result);
+    } catch {
+      // daemon busy; keep last status
+    }
+  };
+
+  const openBrowserUrl = async () => {
+    setBrowserBusy(true);
+    setBrowserMsg("");
+    try {
+      const url = browserUrl.trim();
+      if (url) {
+        const r = await api.browserCommand("open", { url });
+        setBrowserMsg(`Opened ${String(r.result.url || url)}`);
+      } else if (!openHostBrowser()) {
+        setBrowserMsg("Browser window opens from the Android app; use a URL here or ask an engine.");
+      }
+      await refreshBrowser();
+    } catch (e: unknown) {
+      setBrowserMsg(e instanceof Error ? e.message : "Failed opening browser");
+    } finally {
+      setBrowserBusy(false);
+    }
+  };
+
+  const stopBrowser = async () => {
+    try {
+      const r = await api.browserStop();
+      setBrowserStatus(r.result);
+      setBrowserMsg("Browser stopped.");
+    } catch (e: unknown) {
+      setBrowserMsg(e instanceof Error ? e.message : "Failed stopping browser");
+    }
   };
 
   const saveMcpServer = async () => {
@@ -551,10 +660,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           : names.length === 1
             ? `Skill ${names[0]} installed.`
             : "Skill installed.";
+      const skipped = res.skipped || [];
+      const skippedNote = skipped.length
+        ? ` Skipped ${skipped.length} duplicate${skipped.length > 1 ? "s" : ""}: ${skipped
+            .map((k) => `${k.name} (${k.reason})`)
+            .join("; ")}.`
+        : "";
       setSkillMsg(
-        failed.length
+        (failed.length
           ? `${what} Spread failed for ${[...new Set(failed.map((f) => f.engine))].join(", ")}: ${failed[0].detail}`
-          : `${what} Spread to every supported engine.`
+          : `${what} Spread to every supported engine.`) + skippedNote
       );
       setSkillUrl("");
       setSkillPath("");
@@ -974,6 +1089,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             onClick={() => setTab("skills")}
           >
             <Sparkles size={14} /> Skills
+          </button>
+          <button
+            className={tab === "browser" ? "active" : ""}
+            onClick={() => setTab("browser")}
+          >
+            <Globe size={14} /> Browser
           </button>
           <button
             className={tab === "packages" ? "active" : ""}
@@ -1766,6 +1887,91 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 )}
               </div>
               <div className="section-split-head">
+                <span className="section-label">Popular presets</span>
+              </div>
+              <div className="settings-group">
+                {(mcpData?.presets || []).map((preset) => {
+                  const test = mcpTests[preset.id];
+                  const needsRuntime = !!preset.runtime && !preset.runtime_available;
+                  return (
+                    <div key={preset.id} className="provider-row">
+                      <div className="provider-meta">
+                        <div className="provider-title-line">
+                          <span className="provider-name">{preset.name}</span>
+                          <span className={`status-pill ${preset.installed || preset.transport === "builtin" ? "ok" : ""}`}>
+                            {preset.transport === "builtin"
+                              ? "Built in"
+                              : preset.installed
+                                ? "Installed"
+                                : preset.transport}
+                          </span>
+                        </div>
+                        <span className="provider-desc">{preset.description}</span>
+                        <span className="provider-desc mono">
+                          {preset.transport === "http"
+                            ? preset.url
+                            : preset.transport === "stdio"
+                              ? `${preset.command} ${preset.args.join(" ")}`
+                              : "saisoe-ctl browser_* tools"}
+                        </span>
+                        <span className="provider-desc">{preset.note}</span>
+                        {needsRuntime && (
+                          <span className="provider-desc">
+                            Needs {preset.runtime} — install the {preset.runtime_package} package first.
+                          </span>
+                        )}
+                        {test && test !== "busy" && (
+                          <span className="provider-desc">
+                            {test.ok
+                              ? `Test OK — tools: ${test.tools.join(", ") || "(none)"}`
+                              : `Test failed: ${test.error}`}
+                          </span>
+                        )}
+                      </div>
+                      {preset.transport !== "builtin" && (
+                        <div className="secret-input-row">
+                          {preset.key_label && (
+                            <input
+                              type="password"
+                              placeholder={preset.key_label}
+                              value={presetKeys[preset.id] || ""}
+                              onChange={(e) =>
+                                setPresetKeys((k) => ({ ...k, [preset.id]: e.target.value }))
+                              }
+                            />
+                          )}
+                          {needsRuntime ? (
+                            <button
+                              type="button"
+                              className="btn-sm btn-secondary"
+                              disabled={presetBusy === preset.id}
+                              onClick={() => void installRuntimePackage(preset)}
+                            >
+                              {presetBusy === preset.id
+                                ? "Installing…"
+                                : `Install ${preset.runtime_package}`}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn-sm btn-primary"
+                              disabled={presetBusy === preset.id}
+                              onClick={() => void installPreset(preset)}
+                            >
+                              {presetBusy === preset.id
+                                ? "Installing…"
+                                : preset.installed
+                                  ? "Reinstall preset"
+                                  : "Install preset"}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="section-split-head">
                 <span className="section-label">Add MCP server</span>
               </div>
               <div className="settings-group">
@@ -2082,6 +2288,79 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   </div>
                 ))}
+              </div>
+            </div>
+          )}
+
+          {tab === "browser" && (
+            <div className="settings-stack">
+              <p className="modal-desc">
+                Built-in agent browser: a separate WebView (phone Chromium,
+                its own profile and cookies) that every engine can drive
+                through saisoe-ctl tools — browser_open, browser_text,
+                browser_click, browser_type, browser_screenshot,
+                browser_eval, browser_close. It is not full Chrome; sites
+                that block WebViews may refuse. Only http/https opens, the
+                daemon's own loopback port is refused, other localhost
+                ports work for dev previews, and downloads never start.
+              </p>
+              {browserMsg && <div className="inspector-banner">{browserMsg}</div>}
+              <div className="settings-group">
+                <div className="provider-row">
+                  <div className="provider-meta">
+                    <div className="provider-title-line">
+                      <span className="provider-name">Agent browser</span>
+                      <span className={`status-pill ${browserStatus?.open ? "ok" : ""}`}>
+                        {browserStatus?.open ? "Open" : "Closed"}
+                      </span>
+                    </div>
+                    <span className="provider-desc mono">
+                      {browserStatus?.url || "No page open"}
+                    </span>
+                    {browserStatus?.title && (
+                      <span className="provider-desc">{browserStatus.title}</span>
+                    )}
+                  </div>
+                  <div className="secret-input-row">
+                    <input
+                      type="text"
+                      placeholder="https://example.com"
+                      value={browserUrl}
+                      onChange={(e) => setBrowserUrl(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn-sm btn-primary"
+                      disabled={browserBusy}
+                      onClick={() => void openBrowserUrl()}
+                    >
+                      {browserBusy ? "Opening…" : browserUrl.trim() ? "Open URL" : "Open browser"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-sm btn-secondary"
+                      onClick={() => void refreshBrowser()}
+                    >
+                      Refresh
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-sm btn-secondary"
+                      onClick={() => void stopBrowser()}
+                    >
+                      Stop
+                    </button>
+                  </div>
+                </div>
+                <div className="provider-row">
+                  <span className="provider-desc">
+                    When an engine uses the browser, its window comes to the
+                    front so you can watch. Take over any time with the URL
+                    bar in that window, or press Stop there or here.
+                    Screenshots are saved under ~/browser-screenshots/
+                    unless the engine passes a path.
+                  </span>
+                </div>
               </div>
             </div>
           )}

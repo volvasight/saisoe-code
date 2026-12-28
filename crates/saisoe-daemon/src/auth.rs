@@ -168,6 +168,8 @@ pub fn agent_may_call(method: &Method, path: &str) -> bool {
             | ("GET" | "PUT", ["api", "projects", _, "board", _])
             | ("GET", ["api", "worktrees", _, "diff"])
             | ("POST", ["api", "host", "open-url"])
+            | ("POST", ["api", "browser", "command"])
+            | ("GET", ["api", "browser", "status"])
     )
 }
 

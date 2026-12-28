@@ -369,6 +369,7 @@ declare global {
       canInstallApks?: (cap: string) => boolean;
       hasVoiceDictation?: (cap: string) => boolean;
       startVoiceDictation?: (cap: string, languageTag: string) => boolean;
+      openBrowser?: (cap: string) => void;
       getCapabilityToken?: () => string;
     };
     __SAISOE_TOKEN__?: string;
@@ -541,10 +542,39 @@ export interface McpServerInfo {
   enabled: boolean;
 }
 
+export interface McpPreset {
+  id: string;
+  name: string;
+  description: string;
+  transport: "stdio" | "http" | "builtin";
+  command: string;
+  args: string[];
+  url: string;
+  key_env: string;
+  key_header: string;
+  key_prefix: string;
+  key_label: string;
+  key_required: boolean;
+  runtime: string;
+  runtime_package: string;
+  note: string;
+  runtime_available: boolean;
+  installed: boolean;
+}
+
 export interface McpListResult {
   servers: McpServerInfo[];
   engines: EngineSupport[];
+  presets?: McpPreset[];
   sync?: SyncResult[];
+}
+
+export interface BrowserStatus {
+  open: boolean;
+  url: string;
+  title: string;
+  last_action: string;
+  pending: number;
 }
 
 export interface McpTestResult {
@@ -574,6 +604,7 @@ export interface SkillListResult {
   engines: EngineSupport[];
   spread?: SyncResult[];
   installed?: InstalledSkill[];
+  skipped?: { name: string; reason: string }[];
 }
 
 export const api = {
@@ -849,6 +880,15 @@ export const api = {
       body: JSON.stringify(body),
     }),
   listMcp: () => req<McpListResult>("/api/mcp"),
+  browserStatus: () =>
+    req<{ ok: boolean; result: BrowserStatus }>("/api/browser/status"),
+  browserStop: () =>
+    req<{ ok: boolean; result: BrowserStatus }>("/api/browser/stop", { method: "POST" }),
+  browserCommand: (action: string, args: Record<string, unknown>) =>
+    req<{ ok: boolean; result: Record<string, unknown> }>("/api/browser/command", {
+      method: "POST",
+      body: JSON.stringify({ action, args }),
+    }),
   upsertMcp: (body: {
     id: string;
     name: string;
@@ -1039,6 +1079,16 @@ export function deleteHostSecret(key: string): boolean {
   const cap = window.__SAISOE_CAP__ || window.SaisoeHost?.getCapabilityToken?.() || "";
   if (window.SaisoeHost?.deleteSecret && cap) {
     return window.SaisoeHost.deleteSecret(cap, key);
+  }
+  return false;
+}
+
+
+export function openHostBrowser(): boolean {
+  const cap = window.__SAISOE_CAP__ || window.SaisoeHost?.getCapabilityToken?.() || "";
+  if (window.SaisoeHost?.openBrowser && cap) {
+    window.SaisoeHost.openBrowser(cap);
+    return true;
   }
   return false;
 }

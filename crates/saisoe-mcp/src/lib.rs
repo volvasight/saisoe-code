@@ -208,6 +208,16 @@ impl DaemonClient {
                 };
                 self.get_json(&path).await
             }
+            "browser_open" | "browser_text" | "browser_click" | "browser_type"
+            | "browser_screenshot" | "browser_eval" | "browser_close" | "browser_status" => {
+                let action = name.strip_prefix("browser_").unwrap_or(name);
+                let mut payload = json!({ "action": action, "args": args.clone() });
+                if !self.session_id.is_empty() {
+                    payload["args"]["session_id"] = json!(self.session_id);
+                }
+                let out = self.post_json("/api/browser/command", payload).await?;
+                Ok(out.get("result").cloned().unwrap_or(out))
+            }
             _ => Err(anyhow!("unknown Saisoe MCP tool: {name}")),
         }
     }
@@ -333,6 +343,71 @@ pub fn mcp_tools() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "browser_open",
+            "description": "Open a URL in the built-in SaIsoE agent browser (phone WebView, separate profile). http/https only; the daemon's own loopback port is refused, other localhost ports work for dev previews. Returns url and title.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "url": { "type": "string" } },
+                "required": ["url"]
+            }
+        }),
+        json!({
+            "name": "browser_text",
+            "description": "Read the current browser page: title, URL, visible text (truncated) and links.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "browser_click",
+            "description": "Click an element in the agent browser by CSS selector or visible text.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "selector": { "type": "string" },
+                    "text": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "browser_type",
+            "description": "Type text into an input/textarea in the agent browser; optionally submit its form.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "selector": { "type": "string" },
+                    "text": { "type": "string" },
+                    "submit": { "type": "boolean", "default": false }
+                },
+                "required": ["selector", "text"]
+            }
+        }),
+        json!({
+            "name": "browser_screenshot",
+            "description": "Screenshot the agent browser page as PNG, saved to the workspace (default ~/browser-screenshots/). Returns the file path.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "path": { "type": "string", "description": "Optional path inside home or shared storage" } }
+            }
+        }),
+        json!({
+            "name": "browser_eval",
+            "description": "Evaluate JavaScript in the agent browser page and return the string result. Use sparingly; prefer browser_text/click/type.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "script": { "type": "string" } },
+                "required": ["script"]
+            }
+        }),
+        json!({
+            "name": "browser_close",
+            "description": "Close the agent browser window.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "browser_status",
+            "description": "Agent browser status: open, current URL and title.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
     ]
 }
 
@@ -415,7 +490,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn mcp_initialize_and_tools_list_expose_9_tools() {
+    async fn mcp_initialize_and_tools_list_expose_tools() {
         let client = DaemonClient::new("http://127.0.0.1:45207".into(), "tok".into(), "s1".into());
         let init = handle_mcp_request(
             &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
@@ -439,8 +514,10 @@ mod tests {
         .await
         .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 17);
         assert!(tools.iter().any(|t| t["name"] == "saisoe_handoff"));
         assert!(tools.iter().any(|t| t["name"] == "saisoe_git_diff"));
+        assert!(tools.iter().any(|t| t["name"] == "browser_open"));
+        assert!(tools.iter().any(|t| t["name"] == "browser_screenshot"));
     }
 }

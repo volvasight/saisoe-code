@@ -185,6 +185,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/skills/:name", delete(delete_skill_handler))
         .route("/api/skills/:name/toggle", post(toggle_skill_handler))
         .route("/api/skills/restore-bundled", post(restore_bundled_skills_handler))
+        // Agent browser (Android WebView driven via saisoe-ctl MCP tools)
+        .route("/api/browser/command", post(browser_command_handler))
+        .route("/api/browser/next", get(browser_next_handler))
+        .route("/api/browser/result", post(browser_result_handler))
+        .route("/api/browser/status", get(browser_status_handler))
+        .route("/api/browser/stop", post(browser_stop_handler))
         // 9router -> NVIDIA NIM fallback proxy for engines
         .route("/proxy/v1/messages", post(crate::nvidia_proxy::proxy_messages))
         .route(
@@ -3607,6 +3613,172 @@ async fn handle_ws_pty(socket: WebSocket, state: AppState, pty_id: String) {
     }
 }
 
+
+// ---- Agent browser (Settings → Browser, saisoe-ctl browser_* tools) ----
+
+#[derive(Debug, Deserialize)]
+struct BrowserCommandBody {
+    action: String,
+    #[serde(default)]
+    args: Value,
+}
+
+async fn browser_command_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<BrowserCommandBody>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    let action = body.action.trim().to_string();
+    let args = match crate::browser::validate_action(&action, &body.args) {
+        Ok(a) => a,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    if action == "status" {
+        return Json(json!({ "ok": true, "result": state.browser.status() })).into_response();
+    }
+    let screenshot_req = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let (id, rx) = state.browser.enqueue(&action, args);
+    state.emit(WsBroadcast::BrowserCommand {
+        id: id.clone(),
+        action: action.clone(),
+    });
+    let waited = tokio::time::timeout(
+        std::time::Duration::from_secs(crate::browser::COMMAND_TIMEOUT_SECS),
+        rx,
+    )
+    .await;
+    match waited {
+        Ok(Ok(Ok(mut result))) => {
+            crate::browser::truncate_text(&mut result);
+            if action == "screenshot" {
+                match save_browser_screenshot(&state, &mut result, screenshot_req.as_deref()) {
+                    Ok(()) => {}
+                    Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+                }
+            }
+            Json(json!({ "ok": true, "result": result })).into_response()
+        }
+        Ok(Ok(Err(e))) => err_resp(StatusCode::BAD_GATEWAY, e),
+        Ok(Err(_)) => err_resp(StatusCode::BAD_GATEWAY, "browser command was dropped"),
+        Err(_) => {
+            state.browser.forget(&id);
+            err_resp(
+                StatusCode::GATEWAY_TIMEOUT,
+                "browser did not answer in time; is the SaIsoE Code app in the foreground?",
+            )
+        }
+    }
+}
+
+fn save_browser_screenshot(
+    state: &AppState,
+    result: &mut Value,
+    requested: Option<&str>,
+) -> Result<(), String> {
+    let b64 = result
+        .get("png_base64")
+        .and_then(Value::as_str)
+        .ok_or("browser screenshot returned no PNG data")?
+        .to_string();
+    let bytes = base64_decode(&b64)?;
+    if bytes.len() > crate::browser::MAX_SCREENSHOT_BYTES {
+        return Err("browser screenshot is too large".to_string());
+    }
+    if !bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return Err("browser screenshot is not a PNG".to_string());
+    }
+    let path = crate::browser::screenshot_path(&state.home_dir(), requested)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+    if let Some(obj) = result.as_object_mut() {
+        obj.remove("png_base64");
+        obj.insert("path".into(), json!(path.to_string_lossy()));
+        obj.insert("size".into(), json!(bytes.len()));
+    }
+    Ok(())
+}
+
+/// Android BrowserActivity polls this (host token only; agent tokens are
+/// limited to /api/browser/command by agent_may_call).
+async fn browser_next_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    Json(json!({ "command": state.browser.next() })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct BrowserResultBody {
+    id: String,
+    ok: bool,
+    #[serde(default)]
+    result: Value,
+    #[serde(default)]
+    error: String,
+}
+
+async fn browser_result_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<BrowserResultBody>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    if body.ok {
+        state.browser.resolve(&body.id, Ok(body.result));
+    } else {
+        let msg = if body.error.is_empty() {
+            "browser command failed".to_string()
+        } else {
+            body.error
+        };
+        state.browser.resolve(&body.id, Err(msg));
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn browser_status_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    Json(json!({ "ok": true, "result": state.browser.status() })).into_response()
+}
+
+async fn browser_stop_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    state.browser.stop_all();
+    state.emit(WsBroadcast::BrowserCommand {
+        id: "br-stop".to_string(),
+        action: "close".to_string(),
+    });
+    Json(json!({ "ok": true, "result": state.browser.status() })).into_response()
+}
+
 // ---- Shared MCP servers + skills (Settings → MCP / Skills) ----
 
 async fn load_mcp_servers(state: &AppState) -> Vec<crate::mcp_skills::McpServer> {
@@ -3696,9 +3868,20 @@ async fn mcp_public(state: &AppState, servers: &[crate::mcp_skills::McpServer]) 
             })
         })
         .collect();
+    let presets: Vec<Value> = crate::mcp_skills::MCP_PRESETS
+        .iter()
+        .map(|p| {
+            let mut v = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
+            v["runtime_available"] =
+                json!(crate::mcp_skills::runtime_available(&state.prefix_dir, p.runtime));
+            v["installed"] = json!(servers.iter().any(|s| s.id == p.id));
+            v
+        })
+        .collect();
     json!({
         "servers": list,
         "engines": crate::mcp_skills::ENGINE_SUPPORT,
+        "presets": presets,
     })
 }
 
@@ -4020,13 +4203,15 @@ async fn install_skill_handler(
         other => Err(format!("unknown source_type {other}")),
     };
     match outcome {
-        Ok(metas) => {
+        Ok(outcome) => {
+            let metas = outcome.installed;
             let spread: Vec<_> = metas
                 .iter()
                 .flat_map(|m| crate::mcp_skills::spread_skill(&home, &m.name, true))
                 .collect();
             Json(json!({
                 "installed": metas,
+                "skipped": outcome.skipped,
                 "skill": metas.first(),
                 "spread": spread,
                 "skills": crate::mcp_skills::list_skills(&home),

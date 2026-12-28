@@ -328,6 +328,17 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void openBrowser(String cap) {
+            if (!checkCap(cap)) return;
+            handler.post(() -> {
+                try {
+                    startActivity(new Intent(MainActivity.this, BrowserActivity.class));
+                } catch (Exception ignored) {
+                }
+            });
+        }
+
+        @JavascriptInterface
         public void notifyAttention(String cap, String title, String body) {
             if (!checkCap(cap)) return;
             SaisoeService.showAttentionNotification(MainActivity.this, title, body);

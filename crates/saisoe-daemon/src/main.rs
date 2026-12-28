@@ -270,6 +270,13 @@ async fn main() -> Result<()> {
                                     "summary": approval.summary,
                                 }));
                             }
+                            Ok(WsBroadcast::BrowserCommand { id, action }) => {
+                                emit_line(serde_json::json!({
+                                    "type": "browser_command",
+                                    "id": id,
+                                    "action": action,
+                                }));
+                            }
                             Ok(WsBroadcast::ApprovalResolved { approval }) => {
                                 emit_line(serde_json::json!({
                                     "type": "approval_resolved",
