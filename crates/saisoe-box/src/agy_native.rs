@@ -123,8 +123,8 @@ pub fn write_agy_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<PathB
          elif [ -x \"$PREFIX_DIR/bin/xdg-open\" ]; then\n\
            export BROWSER=\"${{BROWSER:-$PREFIX_DIR/bin/xdg-open}}\"\n\
          fi\n\
-         if [ -x \"$PREFIX_DIR/bin/bash\" ]; then\n\
-           export SHELL=\"$PREFIX_DIR/bin/saisoe-shell\"\n\
+         if [ -x \"$PREFIX_DIR/bin/saisoe/bash\" ]; then\n\
+           export SHELL=\"$PREFIX_DIR/bin/saisoe/bash\"\n\
          fi\n\
          mkdir -p \"$TMPDIR\" 2>/dev/null || true\n\
          exec \"$AGY_ELF\" \"$@\"\n"

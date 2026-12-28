@@ -131,8 +131,8 @@ pub fn write_codex_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<Pat
          elif [ -x \"$PREFIX_DIR/bin/xdg-open\" ]; then\n\
            export BROWSER=\"${{BROWSER:-$PREFIX_DIR/bin/xdg-open}}\"\n\
          fi\n\
-         if [ -x \"$PREFIX_DIR/bin/bash\" ]; then\n\
-           export SHELL=\"$PREFIX_DIR/bin/saisoe-shell\"\n\
+         if [ -x \"$PREFIX_DIR/bin/saisoe/bash\" ]; then\n\
+           export SHELL=\"$PREFIX_DIR/bin/saisoe/bash\"\n\
          fi\n\
          if [ -f \"$PREFIX_DIR/etc/shell-env.sh\" ]; then\n\
            export BASH_ENV=\"${{BASH_ENV:-$PREFIX_DIR/etc/shell-env.sh}}\"\n\
@@ -501,7 +501,7 @@ mod tests {
         assert!(text.contains("exec \"$CODEX_ELF\" \"$@\""));
         assert!(text.contains("BASH_ENV"));
         assert!(text.contains("etc/shell-env.sh"));
-        assert!(prefix.join("bin/saisoe-shell").exists());
+        assert!(prefix.join("bin/saisoe/bash").exists());
         let shell_env = std::fs::read_to_string(prefix.join("etc/shell-env.sh")).unwrap();
         assert!(shell_env.contains("LD_LIBRARY_PATH"));
         assert!(shell_env.contains("$PREFIX/lib"));

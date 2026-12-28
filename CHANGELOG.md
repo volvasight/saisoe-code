@@ -4,6 +4,22 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.3] - 2026-12-28
+
+### Fixed
+- **Bash Tool Shell Name**: v1.4.2's launcher was still rejected on a real
+  phone — Claude Code only honours `$SHELL` / `CLAUDE_CODE_SHELL` when the
+  basename is `bash` or `zsh`, so `bin/saisoe-shell` was ignored and the
+  real `$PREFIX/bin/bash` was spawned directly, dying at load time
+  (`libandroid-support.so not found`). The launcher now also lives at
+  `$PREFIX/bin/saisoe/bash` (basename `bash`, same script, copy kept at
+  `bin/saisoe-shell`), every engine wrapper points `SHELL` there, the
+  Claude wrapper also sets `CLAUDE_CODE_SHELL`, and daemon-spawned
+  terminals/sessions use it too. Existing installs heal on update — no
+  engine/bootstrap reinstall — but sessions started before the update keep
+  their old shell, so start a new session after updating. Not yet
+  re-tested on a phone.
+
 ## [1.4.2] - 2026-12-28
 
 ### Added

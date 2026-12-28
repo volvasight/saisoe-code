@@ -160,8 +160,9 @@ pub fn write_claude_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<Pa
          elif [ -x \"$PREFIX_DIR/bin/xdg-open\" ]; then\n\
            export BROWSER=\"${{BROWSER:-$PREFIX_DIR/bin/xdg-open}}\"\n\
          fi\n\
-         if [ -x \"$PREFIX_DIR/bin/bash\" ]; then\n\
-           export SHELL=\"$PREFIX_DIR/bin/saisoe-shell\"\n\
+         if [ -x \"$PREFIX_DIR/bin/saisoe/bash\" ]; then\n\
+           export SHELL=\"$PREFIX_DIR/bin/saisoe/bash\"\n\
+           export CLAUDE_CODE_SHELL=\"$PREFIX_DIR/bin/saisoe/bash\"\n\
          fi\n\
          export DISABLE_AUTOUPDATER=\"${{DISABLE_AUTOUPDATER:-1}}\"\n\
          if [ -f \"$PREFIX_DIR/etc/claude-env.sh\" ]; then\n\
@@ -713,7 +714,11 @@ mod tests {
             prefix.join("lib").to_string_lossy()
         );
         assert!(prefix.join("etc/shell-env.sh").exists());
-        assert!(prefix.join("bin/saisoe-shell").exists());
+        assert!(prefix.join("bin/saisoe/bash").exists());
+        // Claude only honours SHELL/CLAUDE_CODE_SHELL with basename bash/zsh.
+        let wrapper_text = std::fs::read_to_string(&wrapper).unwrap();
+        assert!(wrapper_text.contains("export SHELL=\"$PREFIX_DIR/bin/saisoe/bash\""));
+        assert!(wrapper_text.contains("export CLAUDE_CODE_SHELL=\"$PREFIX_DIR/bin/saisoe/bash\""));
     }
 
     #[tokio::test]

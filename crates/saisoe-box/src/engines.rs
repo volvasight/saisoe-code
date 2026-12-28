@@ -289,8 +289,8 @@ pub fn write_kilo_wrapper(prefix: &Path, target_pkg: &str) -> Result<PathBuf> {
              elif [ -x \"$PREFIX_DIR/bin/xdg-open\" ]; then\n\
                export BROWSER=\"${{BROWSER:-$PREFIX_DIR/bin/xdg-open}}\"\n\
              fi\n\
-             if [ -x \"$PREFIX_DIR/bin/bash\" ]; then\n\
-               export SHELL=\"$PREFIX_DIR/bin/saisoe-shell\"\n\
+             if [ -x \"$PREFIX_DIR/bin/saisoe/bash\" ]; then\n\
+               export SHELL=\"$PREFIX_DIR/bin/saisoe/bash\"\n\
              fi\n\
              if [ -f \"$PREFIX_DIR/etc/shell-env.sh\" ]; then\n\
                export BASH_ENV=\"${{BASH_ENV:-$PREFIX_DIR/etc/shell-env.sh}}\"\n\
@@ -350,8 +350,8 @@ pub fn write_npm_engine_wrapper(
              elif [ -x \"$PREFIX_DIR/bin/xdg-open\" ]; then\n\
                export BROWSER=\"${{BROWSER:-$PREFIX_DIR/bin/xdg-open}}\"\n\
              fi\n\
-             if [ -x \"$PREFIX_DIR/bin/saisoe-shell\" ]; then\n\
-               export SHELL=\"$PREFIX_DIR/bin/saisoe-shell\"\n\
+             if [ -x \"$PREFIX_DIR/bin/saisoe/bash\" ]; then\n\
+               export SHELL=\"$PREFIX_DIR/bin/saisoe/bash\"\n\
              fi\n\
              if [ -f \"$PREFIX_DIR/etc/shell-env.sh\" ]; then\n\
                export BASH_ENV=\"${{BASH_ENV:-$PREFIX_DIR/etc/shell-env.sh}}\"\n\
@@ -397,8 +397,8 @@ pub fn write_hermes_wrapper(prefix: &Path, target_pkg: &str) -> Result<PathBuf> 
              elif [ -x \"$PREFIX_DIR/bin/xdg-open\" ]; then\n\
                export BROWSER=\"${{BROWSER:-$PREFIX_DIR/bin/xdg-open}}\"\n\
              fi\n\
-             if [ -x \"$PREFIX_DIR/bin/saisoe-shell\" ]; then\n\
-               export SHELL=\"$PREFIX_DIR/bin/saisoe-shell\"\n\
+             if [ -x \"$PREFIX_DIR/bin/saisoe/bash\" ]; then\n\
+               export SHELL=\"$PREFIX_DIR/bin/saisoe/bash\"\n\
              fi\n\
              if [ -f \"$PREFIX_DIR/etc/shell-env.sh\" ]; then\n\
                export BASH_ENV=\"${{BASH_ENV:-$PREFIX_DIR/etc/shell-env.sh}}\"\n\
@@ -1651,12 +1651,12 @@ mod tests {
         let prefix = dir.path();
         let w = write_npm_engine_wrapper(prefix, DEFAULT_SAISOE_PKG, "qwen", "qwen", "dist/cli.js").unwrap();
         let text = std::fs::read_to_string(&w).unwrap();
-        assert!(text.contains("export SHELL=\"$PREFIX_DIR/bin/saisoe-shell\""));
+        assert!(text.contains("export SHELL=\"$PREFIX_DIR/bin/saisoe/bash\""));
         assert!(text.contains("BASH_ENV"));
-        assert!(prefix.join("bin/saisoe-shell").exists());
+        assert!(prefix.join("bin/saisoe/bash").exists());
         let h = write_hermes_wrapper(prefix, DEFAULT_SAISOE_PKG).unwrap();
         let text = std::fs::read_to_string(&h).unwrap();
-        assert!(text.contains("export SHELL=\"$PREFIX_DIR/bin/saisoe-shell\""));
+        assert!(text.contains("export SHELL=\"$PREFIX_DIR/bin/saisoe/bash\""));
     }
 
     #[test]
@@ -1672,6 +1672,6 @@ mod tests {
         let n = refresh_all_engine_wrappers(prefix, DEFAULT_SAISOE_PKG);
         assert_eq!(n, 1);
         assert!(std::fs::read_to_string(prefix.join("bin/hermes")).unwrap().contains("foreign"));
-        assert!(std::fs::read_to_string(prefix.join("bin/zcode")).unwrap().contains("saisoe-shell"));
+        assert!(std::fs::read_to_string(prefix.join("bin/zcode")).unwrap().contains("bin/saisoe/bash"));
     }
 }
