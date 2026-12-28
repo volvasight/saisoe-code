@@ -4,7 +4,6 @@ pub mod claude_cli;
 pub mod codex_cli;
 pub mod direct_llm;
 pub mod muse_cli;
-pub mod zcode_cli;
 
 pub use acp::{AcpConfigOption, AcpManager, AcpOptionChoice, AcpSessionInfo};
 use async_trait::async_trait;

@@ -254,7 +254,7 @@ pub fn mcp_tools() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "title": { "type": "string" },
-                    "agent_kind": { "type": "string", "description": "direct_llm | open_code_acp | generic_acp | claude_bridge | agy_cli | codex_cli | kilo_cli | qwen_cli | kimi_cli | minimax_cli | deepseek_cli | openclaw_cli | hermes_cli | zcode_cli | pty_terminal" },
+                    "agent_kind": { "type": "string", "description": "direct_llm | open_code_acp | generic_acp | claude_bridge | agy_cli | codex_cli | muse_code_cli | pty_terminal" },
                     "provider": { "type": "string" },
                     "model": { "type": "string" },
                     "branch": { "type": "string" },

@@ -2,15 +2,8 @@ export type AgentKind =
   | "open_code_acp"
   | "agy_cli"
   | "codex_cli"
-  | "kilo_cli"
-  | "qwen_cli"
-  | "kimi_cli"
-  | "minimax_cli"
-  | "deepseek_cli"
-  | "openclaw_cli"
-  | "hermes_cli"
-  | "zcode_cli"
   | "muse_code_cli"
+  | "removed_cli"
   | "generic_acp"
   | "direct_llm"
   | "pty_terminal"
@@ -995,24 +988,10 @@ export function agentLabel(kind: AgentKind): string {
       return "AGY CLI";
     case "codex_cli":
       return "Codex CLI";
-    case "kilo_cli":
-      return "Kilo Code";
-    case "qwen_cli":
-      return "Qwen Code";
-    case "kimi_cli":
-      return "Kimi Code";
-    case "minimax_cli":
-      return "MiniMax Code";
-    case "deepseek_cli":
-      return "DeepSeek Harness";
-    case "openclaw_cli":
-      return "OpenClaw";
-    case "hermes_cli":
-      return "Hermes Agent";
-    case "zcode_cli":
-      return "ZCode";
     case "muse_code_cli":
       return "Muse Code";
+    case "removed_cli":
+      return "Engine removed";
     case "generic_acp":
       return "ACP Agent";
     case "direct_llm":

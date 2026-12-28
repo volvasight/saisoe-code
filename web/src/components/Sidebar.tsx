@@ -63,22 +63,8 @@ function compactAgentName(kind: Session["agent_kind"]): string {
       return "AGY";
     case "codex_cli":
       return "Codex";
-    case "kilo_cli":
-      return "Kilo";
-    case "qwen_cli":
-      return "Qwen";
-    case "kimi_cli":
-      return "Kimi";
-    case "minimax_cli":
-      return "MiniMax";
-    case "deepseek_cli":
-      return "DeepSeek";
-    case "openclaw_cli":
-      return "OpenClaw";
-    case "hermes_cli":
-      return "Hermes";
-    case "zcode_cli":
-      return "ZCode";
+    case "removed_cli":
+      return "Removed";
     case "direct_llm":
       return "Direct API";
     case "pty_terminal":

@@ -23,12 +23,6 @@ pub const KNOWN_SECRET_KEYS: &[&str] = &[
     "OLLAMA_HOST",
     "OLLAMA_BASE_URL",
     "OLLAMA_API_KEY",
-    "DEEPSEEK_API_KEY",
-    "MOONSHOT_API_KEY",
-    "DASHSCOPE_API_KEY",
-    "MINIMAX_API_KEY",
-    "ZHIPU_API_KEY",
-    "KILOCODE_API_KEY",
     crate::nine_router::KEY_BASE_URL,
     crate::nine_router::KEY_API_KEY,
     crate::nine_router::KEY_MODEL,
@@ -49,12 +43,6 @@ pub const TERMINAL_SECRET_KEYS: &[&str] = &[
     "OLLAMA_HOST",
     "OLLAMA_BASE_URL",
     "OLLAMA_API_KEY",
-    "DEEPSEEK_API_KEY",
-    "MOONSHOT_API_KEY",
-    "DASHSCOPE_API_KEY",
-    "MINIMAX_API_KEY",
-    "ZHIPU_API_KEY",
-    "KILOCODE_API_KEY",
     crate::nine_router::KEY_BASE_URL,
     crate::nine_router::KEY_API_KEY,
     crate::nine_router::KEY_MODEL,
@@ -72,12 +60,6 @@ const MULTI_PROVIDER_KEYS: &[&str] = &[
     "OLLAMA_HOST",
     "OLLAMA_BASE_URL",
     "OLLAMA_API_KEY",
-    "DEEPSEEK_API_KEY",
-    "MOONSHOT_API_KEY",
-    "DASHSCOPE_API_KEY",
-    "MINIMAX_API_KEY",
-    "ZHIPU_API_KEY",
-    "KILOCODE_API_KEY",
     crate::nine_router::KEY_API_KEY,
 ];
 
@@ -91,12 +73,6 @@ const MULTI_PROVIDER_KEYS_NO_NINE_ROUTER: &[&str] = &[
     "OLLAMA_HOST",
     "OLLAMA_BASE_URL",
     "OLLAMA_API_KEY",
-    "DEEPSEEK_API_KEY",
-    "MOONSHOT_API_KEY",
-    "DASHSCOPE_API_KEY",
-    "MINIMAX_API_KEY",
-    "ZHIPU_API_KEY",
-    "KILOCODE_API_KEY",
 ];
 
 /// Saved settings an engine gets in its environment. Engines tied to one provider get
@@ -107,21 +83,14 @@ pub fn engine_secret_keys(kind: &AgentKind) -> &'static [&'static str] {
         AgentKind::ClaudeBridge => &["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"],
         AgentKind::AgyCli => &["GEMINI_API_KEY"],
         AgentKind::CodexCli => &["OPENAI_API_KEY", crate::nine_router::KEY_API_KEY],
-        AgentKind::KimiCli => &["MOONSHOT_API_KEY"],
-        AgentKind::MiniMaxCli => &["MINIMAX_API_KEY"],
-        AgentKind::DeepSeekCli => &["DEEPSEEK_API_KEY"],
-        AgentKind::ZCodeCli => &["ZHIPU_API_KEY"],
         AgentKind::MuseCodeCli => &["NINEROUTER_API_KEY"],
         // The daemon calls the provider itself; the agent's shell commands need no key.
         AgentKind::DirectLlm => &[],
-        AgentKind::OpenCodeAcp
-        | AgentKind::KiloCli
-        | AgentKind::QwenCli
-        | AgentKind::OpenClawCli
-        | AgentKind::HermesCli => MULTI_PROVIDER_KEYS,
+        AgentKind::OpenCodeAcp => MULTI_PROVIDER_KEYS,
         AgentKind::GenericAcp => MULTI_PROVIDER_KEYS_NO_NINE_ROUTER,
         // The user's own shell may launch any engine by hand.
         AgentKind::PtyTerminal => TERMINAL_SECRET_KEYS,
+        AgentKind::RemovedCli => &[],
     }
 }
 
@@ -133,14 +102,6 @@ pub fn terminal_agent_kind(command: &str) -> Option<AgentKind> {
         "agy" | "antigravity" => Some(AgentKind::AgyCli),
         "codex" => Some(AgentKind::CodexCli),
         "opencode" => Some(AgentKind::OpenCodeAcp),
-        "kilo" | "kilocode" => Some(AgentKind::KiloCli),
-        "qwen" => Some(AgentKind::QwenCli),
-        "openclaw" => Some(AgentKind::OpenClawCli),
-        "hermes" => Some(AgentKind::HermesCli),
-        "kimi" => Some(AgentKind::KimiCli),
-        "mcode" => Some(AgentKind::MiniMaxCli),
-        "dsh" => Some(AgentKind::DeepSeekCli),
-        "zcode" => Some(AgentKind::ZCodeCli),
         "muse" => Some(AgentKind::MuseCodeCli),
         _ => None,
     }
@@ -578,10 +539,6 @@ impl AppState {
                 AgentKind::ClaudeBridge
                     | AgentKind::CodexCli
                     | AgentKind::OpenCodeAcp
-                    | AgentKind::KiloCli
-                    | AgentKind::QwenCli
-                    | AgentKind::OpenClawCli
-                    | AgentKind::HermesCli
                     | AgentKind::AgyCli
             )
         }) {

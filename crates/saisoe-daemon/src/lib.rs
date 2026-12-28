@@ -464,7 +464,7 @@ mod tests {
             (AgentKind::ClaudeBridge, vec!["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"]),
             (AgentKind::AgyCli, vec!["GEMINI_API_KEY"]),
             (AgentKind::CodexCli, vec!["OPENAI_API_KEY", "NINEROUTER_API_KEY"]),
-            (AgentKind::ZCodeCli, vec!["ZHIPU_API_KEY"]),
+            (AgentKind::RemovedCli, vec![]),
         ] {
             let env = state
                 .child_env(None, state::engine_secret_keys(&kind), Some(&kind))
@@ -503,9 +503,9 @@ mod tests {
             state::terminal_secret_keys("claude"),
             ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"]
         );
-        assert_eq!(state::terminal_secret_keys("dsh --profile tui"), ["DEEPSEEK_API_KEY"]);
+        assert_eq!(state::terminal_secret_keys("dsh --profile tui").len(), all - 2);
         assert!(state::terminal_secret_keys("opencode").contains(&"NINEROUTER_API_KEY"));
-        assert!(!state::terminal_secret_keys("kimi").contains(&"NINEROUTER_API_KEY"));
+        assert!(state::terminal_secret_keys("kimi").contains(&"NINEROUTER_API_KEY"));
 
         // With an active 9router preset, derived env overrides provider keys
         // for covered engines and never reaches the others.
@@ -554,8 +554,8 @@ mod tests {
         let env = state
             .child_env(
                 None,
-                state::engine_secret_keys(&AgentKind::KimiCli),
-                Some(&AgentKind::KimiCli),
+                state::engine_secret_keys(&AgentKind::RemovedCli),
+                Some(&AgentKind::RemovedCli),
             )
             .await;
         assert!(env.iter().all(|(k, v)| k != "NINEROUTER_API_KEY" && v != "nine-key"));
@@ -1967,54 +1967,13 @@ else:
     }
 
     #[tokio::test]
-    async fn engines_status_lists_13_engines_and_runs_zcode_and_kilo_sessions() {
+    async fn engines_status_lists_5_engines_and_removed_sessions_are_graceful() {
         let tmp = tempfile::tempdir().unwrap();
         let proj_dir = tmp.path().join("proj");
         let web_dir = tmp.path().join("web");
         std::fs::create_dir_all(&proj_dir).unwrap();
         std::fs::create_dir_all(&web_dir).unwrap();
         std::fs::write(web_dir.join("index.html"), "<html></html>").unwrap();
-
-        let mock_zcode = tmp.path().join("mock-zcode");
-        std::fs::write(
-            &mock_zcode,
-            r#"#!/bin/sh
-echo '{"type":"model.streaming","text":"ZCode OK: '"$*"'"}'
-echo '{"type":"result","response":"dup","sessionId":"zc-int-42","eventCount":1}'
-"#,
-        )
-        .unwrap();
-        let mock_kilo = tmp.path().join("mock-kilo-acp");
-        std::fs::write(
-            &mock_kilo,
-            r#"#!/usr/bin/env python3
-import json, sys
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    mid = msg.get("id")
-    method = msg.get("method", "")
-    if method == "initialize":
-        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentInfo":{"name":"kilo-mock","version":"1.0"},"agentCapabilities":{}}}) + "\n")
-        sys.stdout.flush()
-    elif method == "session/new":
-        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"kl-int-77"}}) + "\n")
-        sys.stdout.flush()
-    elif method == "session/prompt":
-        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"kl-int-77","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Kilo ACP OK"}}}}) + "\n")
-        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}) + "\n")
-        sys.stdout.flush()
-"#,
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&mock_zcode, std::fs::Permissions::from_mode(0o755)).unwrap();
-            std::fs::set_permissions(&mock_kilo, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
 
         let db = DbHandle::open_in_memory().unwrap();
         let tok = "f".repeat(64);
@@ -2049,7 +2008,13 @@ for line in sys.stdin:
             .json()
             .await
             .unwrap();
-        assert_eq!(engines.as_array().unwrap().len(), 13);
+        let ids: Vec<&str> = engines
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["claude", "opencode", "agy", "codex", "muse"]);
 
         let info: serde_json::Value = http
             .get(format!("{daemon_url}/api/info"))
@@ -2060,15 +2025,18 @@ for line in sys.stdin:
             .json()
             .await
             .unwrap();
-        assert_eq!(info["engines"].as_array().unwrap().len(), 13);
+        assert_eq!(info["engines"].as_array().unwrap().len(), 5);
 
-        let bad_install = http
-            .post(format!("{daemon_url}/api/engines/unknown-xyz/install"))
-            .bearer_auth(&tok)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(bad_install.status(), 400);
+        // Installing a removed engine is rejected like an unknown one.
+        for gone in ["kilo", "qwen", "kimi", "minimax", "deepseek", "openclaw", "hermes", "zcode"] {
+            let bad_install = http
+                .post(format!("{daemon_url}/api/engines/{gone}/install"))
+                .bearer_auth(&tok)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(bad_install.status(), 400, "{gone}");
+        }
 
         let proj: serde_json::Value = http
             .post(format!("{daemon_url}/api/projects"))
@@ -2081,121 +2049,76 @@ for line in sys.stdin:
             .await
             .unwrap();
         let pid = proj["project"]["id"].as_str().unwrap().to_string();
+        let wid = state
+            .db
+            .list_worktrees(Some(pid.clone()))
+            .await
+            .unwrap()[0]
+            .id
+            .clone();
 
-        // ZCode session
-        let zc: serde_json::Value = http
+        // Creating a session for a removed engine is rejected.
+        let bad_session = http
             .post(format!("{daemon_url}/api/sessions"))
             .bearer_auth(&tok)
             .json(&json!({
                 "project_id": pid,
-                "title": "ZCode test",
-                "agent_kind": "zcode_cli",
-                "command": mock_zcode.to_string_lossy(),
-            }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let zc_id = zc["id"].as_str().unwrap().to_string();
-        assert_eq!(zc["provider"], "zcode");
-        let _ = http
-            .post(format!("{daemon_url}/api/sessions/{zc_id}/turns"))
-            .bearer_auth(&tok)
-            .json(&json!({ "prompt": "hello zcode" }))
-            .send()
-            .await
-            .unwrap();
-        for _ in 0..40 {
-            let evs: serde_json::Value = http
-                .get(format!("{daemon_url}/api/sessions/{zc_id}/events"))
-                .bearer_auth(&tok)
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            if evs.as_array().unwrap().iter().any(|e| {
-                e["payload"]["type"] == "assistant_message"
-                    && e["payload"]["text"].as_str().unwrap_or("").contains("ZCode OK")
-            }) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        assert_eq!(
-            state.db.get_setting(format!("zcode_sid:{zc_id}")).await.unwrap().as_deref(),
-            Some("zc-int-42")
-        );
-
-        // Kilo ACP session
-        let kl: serde_json::Value = http
-            .post(format!("{daemon_url}/api/sessions"))
-            .bearer_auth(&tok)
-            .json(&json!({
-                "project_id": pid,
-                "title": "Kilo test",
+                "title": "Old engine",
                 "agent_kind": "kilo_cli",
-                "command": format!("python3 {}", mock_kilo.display()),
             }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_session.status(), 400);
+
+        // A pre-v1.4.12 session (stored kind parses to the tombstone) stays
+        // readable, but turns and TUI attach fail gracefully, no crash.
+        let now = Utc::now();
+        let old = Session {
+            id: "old-removed-session".into(),
+            project_id: pid.clone(),
+            worktree_id: wid,
+            parent_session_id: None,
+            handoff_from_session_id: None,
+            title: "Kilo lama".into(),
+            agent_kind: AgentKind::parse("kilo_cli"),
+            provider: "kilo".into(),
+            model: String::new(),
+            command: Some("kilo acp".into()),
+            status: SessionStatus::Idle,
+            unread: false,
+            auto_approve: false,
+            pty_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        state.db.insert_session(old).await.unwrap();
+        let got: serde_json::Value = http
+            .get(format!("{daemon_url}/api/sessions/old-removed-session"))
+            .bearer_auth(&tok)
             .send()
             .await
             .unwrap()
             .json()
             .await
             .unwrap();
-        let kl_id = kl["id"].as_str().unwrap().to_string();
-        assert_eq!(kl["provider"], "kilo");
-        let _ = http
-            .post(format!("{daemon_url}/api/sessions/{kl_id}/turns"))
+        assert_eq!(got["agent_kind"], "removed_cli");
+        assert_eq!(got["title"], "Kilo lama");
+        let turn = http
+            .post(format!("{daemon_url}/api/sessions/old-removed-session/turns"))
             .bearer_auth(&tok)
-            .json(&json!({ "prompt": "hello kilo" }))
+            .json(&json!({ "prompt": "hello" }))
             .send()
             .await
             .unwrap();
-        let mut saw_kilo = false;
-        for _ in 0..40 {
-            let evs: serde_json::Value = http
-                .get(format!("{daemon_url}/api/sessions/{kl_id}/events"))
-                .bearer_auth(&tok)
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            if evs.as_array().unwrap().iter().any(|e| {
-                e["payload"]["type"] == "assistant_message"
-                    && e["payload"]["text"].as_str().unwrap_or("").contains("Kilo ACP OK")
-            }) {
-                saw_kilo = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        assert!(saw_kilo, "expected Kilo ACP assistant_message");
-        assert_eq!(
-            state.db.get_setting(format!("kilo_sid:{kl_id}")).await.unwrap().as_deref(),
-            Some("kl-int-77")
-        );
-
-        // Attach TUI on both sessions
-        let zc_tui = http
-            .post(format!("{daemon_url}/api/sessions/{zc_id}/attach-tui"))
+        assert_eq!(turn.status(), 400);
+        let tui = http
+            .post(format!("{daemon_url}/api/sessions/old-removed-session/attach-tui"))
             .bearer_auth(&tok)
             .send()
             .await
             .unwrap();
-        assert_eq!(zc_tui.status(), 200);
-        let kl_tui = http
-            .post(format!("{daemon_url}/api/sessions/{kl_id}/attach-tui"))
-            .bearer_auth(&tok)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(kl_tui.status(), 200);
+        assert!(!tui.status().is_success());
 
         server.abort();
     }

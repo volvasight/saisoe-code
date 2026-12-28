@@ -36,11 +36,11 @@ ContextBoard                             saisoe-ctl (MCP 9 tools)
 - `NetworkConfigWriter.java` registers a live Android `ConnectivityManager.NetworkCallback` to keep `$PREFIX/etc/resolv.conf` and `$PREFIX/glibc/etc/resolv.conf` synchronized across Wi-Fi / cellular switches.
 
 ### 2. Agent Execution & Inter-Agent Orchestration
-- **Unified Engine Registry (`saisoe-box/src/engines.rs`)**: Tracks status, prerequisites, SHA-256 checksums, wrappers, and 1-tap installers for all **12 native CLI engines** via `/api/engines/status` and `/api/engines/:id/install`.
-- **ACP v1 (`acp.rs`)**: Stdio JSON-RPC 2.0 client supporting persistent sessions, dynamic `configOptions` (model/mode switching), session resume, provider-aware auth hints, and permission routing. Used for **OpenCode**, **AGY CLI**, **Kilo Code**, **Qwen Code**, **Kimi Code**, **MiniMax Code**, **DeepSeek Harness**, **OpenClaw**, and **Hermes Agent**.
+- **Unified Engine Registry (`saisoe-box/src/engines.rs`)**: Tracks status, prerequisites, SHA-256 checksums, wrappers, and 1-tap installers for all **5 native CLI engines** (Claude Code, OpenCode, AGY CLI, Codex CLI, Muse Code) via `/api/engines/status` and `/api/engines/:id/install`.
+- **ACP v1 (`acp.rs`)**: Stdio JSON-RPC 2.0 client supporting persistent sessions, dynamic `configOptions` (model/mode switching), session resume, provider-aware auth hints, and permission routing. Used for **OpenCode** and **AGY CLI**.
 - **Claude Code (`claude_cli.rs`)**: Runs the unmodified official binary in structured streaming mode (`-p --output-format stream-json --verbose --include-partial-messages`) with `--resume` continuity and `--mcp-config`. Preserves OAuth credentials in `~/.claude/`.
 - **Codex CLI (`codex_cli.rs`)**: Runs the official static musl binary via `codex exec --json` (and `resume`), preserving `~/.codex/auth.json`.
-- **ZCode (`zcode_cli.rs`)**: Runs `@zcode/cli` (built natively via Node.js 24 LTS + `pnpm` from `zai-org/ZCode`) via `zcode --output-format stream-json --cwd <wt> [--resume <sid>] --prompt <text>`.
+- **Muse Code (`muse_cli.rs`)**: Runs Meta's static `muse` binary via `muse exec --json` with `--disable-sandbox`, routed through the daemon proxy when the 9router preset is on.
 - **Direct LLM (`direct_llm.rs`)**: Built-in tool-calling loop supporting Anthropic, Gemini, OpenAI, OpenRouter, Ollama, and offline `mock` testing.
 - **MCP Server (`saisoe-mcp` / `saisoe-ctl`)**: Registers 9 orchestration tools (`saisoe_session_list`, `saisoe_session_read`, `saisoe_spawn_worker`, `saisoe_handoff`, `saisoe_send_message`, `saisoe_wait`, `saisoe_board_read`, `saisoe_board_write`, `saisoe_git_diff`).
 - **Context Board**: Project-scoped Markdown files under `.saisoe/context/{PLAN,DECISIONS,BOARD}.md`, guarded against path traversal.

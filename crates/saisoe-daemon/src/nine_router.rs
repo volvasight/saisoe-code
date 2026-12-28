@@ -121,11 +121,7 @@ pub fn derived_env(kind: &AgentKind, preset: &NineRouterPreset) -> Vec<(String, 
             ("OPENAI_API_KEY".into(), String::new()),
             ("CODEX_API_KEY".into(), String::new()),
         ],
-        AgentKind::OpenCodeAcp
-        | AgentKind::KiloCli
-        | AgentKind::QwenCli
-        | AgentKind::OpenClawCli
-        | AgentKind::HermesCli => vec![(KEY_API_KEY.into(), preset.api_key.clone())],
+        AgentKind::OpenCodeAcp => vec![(KEY_API_KEY.into(), preset.api_key.clone())],
         AgentKind::MuseCodeCli => {
             let mut env = vec![
                 ("META_API_KEY".into(), preset.api_key.clone()),
@@ -176,12 +172,8 @@ fn result(engine: &str, outcome: Result<String, String>) -> ApplyResult {
 /// `home`. Claude Code needs no config file: it is driven by environment.
 pub fn apply_preset_configs(home: &Path, preset: Option<&NineRouterPreset>) -> Vec<ApplyResult> {
     vec![
-        result("opencode", apply_opencode_like(home, preset, false)),
-        result("kilo", apply_opencode_like(home, preset, true)),
+        result("opencode", apply_opencode(home, preset)),
         result("codex", apply_codex(home, preset)),
-        result("qwen", apply_qwen(home, preset)),
-        result("openclaw", apply_openclaw(home, preset)),
-        result("hermes", apply_hermes(home, preset)),
         result("agy", apply_agy(home, preset)),
     ]
 }
@@ -314,7 +306,7 @@ pub(crate) fn object_entry<'a>(map: &'a mut Map<String, Value>, key: &str) -> &'
     entry.as_object_mut().expect("object entry")
 }
 
-// ---- OpenCode / Kilo ----
+// ---- OpenCode ----
 
 fn opencode_provider(preset: &NineRouterPreset) -> Value {
     let mut models = Map::new();
@@ -332,17 +324,12 @@ fn opencode_provider(preset: &NineRouterPreset) -> Value {
     })
 }
 
-fn apply_opencode_like(
+fn apply_opencode(
     home: &Path,
     preset: Option<&NineRouterPreset>,
-    kilo: bool,
 ) -> Result<String, String> {
-    let dir = home
-        .join(".config")
-        .join(if kilo { "kilo" } else { "opencode" });
-    let path: PathBuf = if kilo {
-        dir.join("kilo.jsonc")
-    } else if dir.join("opencode.jsonc").exists() {
+    let dir = home.join(".config/opencode");
+    let path: PathBuf = if dir.join("opencode.jsonc").exists() {
         dir.join("opencode.jsonc")
     } else {
         dir.join("opencode.json")
@@ -369,130 +356,6 @@ fn apply_opencode_like(
             {
                 root.remove("model");
                 changed = true;
-            }
-            if changed {
-                write_json_object(&path, &root)
-            } else {
-                Ok("nothing to remove".into())
-            }
-        }
-    }
-}
-
-// ---- Qwen ----
-
-fn apply_qwen(home: &Path, preset: Option<&NineRouterPreset>) -> Result<String, String> {
-    let path = home.join(".qwen/settings.json");
-    let mut root = read_json_object(&path)?;
-    match preset {
-        Some(p) => {
-            let providers = object_entry(&mut root, "modelProviders");
-            let openai = providers
-                .entry("openai".to_string())
-                .or_insert_with(|| json!([]));
-            if !openai.is_array() {
-                *openai = json!([]);
-            }
-            let list = openai.as_array_mut().expect("array");
-            list.retain(|e| {
-                e.get("envKey").and_then(Value::as_str) != Some(KEY_API_KEY)
-                    && !e
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .is_some_and(|n| n.starts_with("9router"))
-            });
-            if !p.model.is_empty() {
-                list.push(json!({
-                    "id": p.model,
-                    "name": format!("9router: {}", p.model),
-                    "baseUrl": p.openai_base_url(),
-                    "envKey": KEY_API_KEY
-                }));
-                let model = object_entry(&mut root, "model");
-                model.insert("name".into(), json!(p.model));
-            }
-            root.insert("selectedType".into(), json!("openai"));
-            let security = object_entry(&mut root, "security");
-            let auth = object_entry(security, "auth");
-            auth.insert("selectedType".into(), json!("openai"));
-            write_json_object(&path, &root)
-        }
-        None => {
-            let mut changed = false;
-            if let Some(list) = root
-                .get_mut("modelProviders")
-                .and_then(|v| v.get_mut("openai"))
-                .and_then(Value::as_array_mut)
-            {
-                let before = list.len();
-                list.retain(|e| e.get("envKey").and_then(Value::as_str) != Some(KEY_API_KEY));
-                changed |= list.len() != before;
-            }
-            if changed {
-                write_json_object(&path, &root)
-            } else {
-                Ok("nothing to remove".into())
-            }
-        }
-    }
-}
-
-// ---- OpenClaw ----
-
-fn apply_openclaw(home: &Path, preset: Option<&NineRouterPreset>) -> Result<String, String> {
-    let path = home.join(".openclaw/openclaw.json");
-    let mut root = read_json_object(&path)?;
-    match preset {
-        Some(p) => {
-            let models = object_entry(&mut root, "models");
-            let providers = object_entry(models, "providers");
-            let mut model_list = Vec::new();
-            if !p.model.is_empty() {
-                model_list.push(json!({ "id": p.model, "name": p.model }));
-            }
-            providers.insert(
-                "nine-router".into(),
-                json!({
-                    "baseUrl": p.openai_base_url(),
-                    "apiKey": "${NINEROUTER_API_KEY}",
-                    "api": "openai-completions",
-                    "models": model_list
-                }),
-            );
-            if !p.model.is_empty() {
-                let agents = object_entry(&mut root, "agents");
-                let defaults = object_entry(agents, "defaults");
-                let model = object_entry(defaults, "model");
-                model.insert("primary".into(), json!(format!("nine-router/{}", p.model)));
-            }
-            write_json_object(&path, &root)
-        }
-        None => {
-            let mut changed = false;
-            if let Some(providers) = root
-                .get_mut("models")
-                .and_then(|v| v.get_mut("providers"))
-                .and_then(Value::as_object_mut)
-            {
-                changed |= providers.remove("nine-router").is_some();
-            }
-            let primary_is_ours = root
-                .get("agents")
-                .and_then(|v| v.get("defaults"))
-                .and_then(|v| v.get("model"))
-                .and_then(|v| v.get("primary"))
-                .and_then(Value::as_str)
-                .is_some_and(|m| m.starts_with("nine-router/"));
-            if primary_is_ours {
-                if let Some(model) = root
-                    .get_mut("agents")
-                    .and_then(|v| v.get_mut("defaults"))
-                    .and_then(|v| v.get_mut("model"))
-                    .and_then(Value::as_object_mut)
-                {
-                    model.remove("primary");
-                    changed = true;
-                }
             }
             if changed {
                 write_json_object(&path, &root)
@@ -675,115 +538,6 @@ fn apply_codex(home: &Path, preset: Option<&NineRouterPreset>) -> Result<String,
     }
 }
 
-// ---- Hermes (YAML, model-block merge) ----
-
-pub(crate) fn yaml_string(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
-
-/// Finds the top-level `model:` block: (header index, end index exclusive).
-fn hermes_model_block(lines: &[String]) -> Option<(usize, usize)> {
-    let start = lines.iter().position(|l| {
-        let t = l.trim_end();
-        t == "model:" || t.starts_with("model: #")
-    })?;
-    let mut end = start + 1;
-    while end < lines.len() {
-        let line = &lines[end];
-        if line.trim().is_empty() || line.starts_with([' ', '\t']) {
-            end += 1;
-        } else {
-            break;
-        }
-    }
-    Some((start, end))
-}
-
-fn apply_hermes(home: &Path, preset: Option<&NineRouterPreset>) -> Result<String, String> {
-    let path = home.join(".hermes/config.yaml");
-    let existing = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    if existing.lines().any(|l| {
-        l.starts_with("model:")
-            && l.trim() != "model:"
-            && !l.trim_start_matches("model:").trim().starts_with('#')
-    }) {
-        return Err(format!(
-            "{} has an inline model value; left untouched",
-            path.display()
-        ));
-    }
-    let mut lines: Vec<String> = existing.lines().map(str::to_string).collect();
-    let ours = ["default", "provider", "base_url", "key_env", "api_key"];
-    match preset {
-        Some(p) => {
-            let mut block: Vec<String> = Vec::new();
-            if !p.model.is_empty() {
-                block.push(format!("  default: {}", yaml_string(&p.model)));
-            }
-            block.push("  provider: 'custom'".into());
-            block.push(format!("  base_url: {}", yaml_string(&p.openai_base_url())));
-            block.push(format!("  key_env: {}", yaml_string(KEY_API_KEY)));
-            match hermes_model_block(&lines) {
-                Some((start, end)) => {
-                    let preserved: Vec<String> = lines[start + 1..end]
-                        .iter()
-                        .filter(|l| {
-                            let key = l.trim().split(':').next().unwrap_or_default().trim();
-                            !ours.contains(&key)
-                        })
-                        .cloned()
-                        .collect();
-                    let mut replacement = vec!["model:".to_string()];
-                    replacement.extend(block);
-                    replacement.extend(preserved);
-                    lines.splice(start..end, replacement);
-                }
-                None => {
-                    if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
-                        lines.push(String::new());
-                    }
-                    lines.push("model:".into());
-                    lines.extend(block);
-                }
-            }
-            write_private_file(&path, &format!("{}\n", lines.join("\n")))?;
-            Ok(format!("written {}", path.display()))
-        }
-        None => {
-            let Some((start, end)) = hermes_model_block(&lines) else {
-                return Ok("nothing to remove".into());
-            };
-            let is_ours = lines[start + 1..end]
-                .iter()
-                .any(|l| l.trim().starts_with("key_env:") && l.contains(KEY_API_KEY));
-            if !is_ours {
-                return Ok("nothing to remove".into());
-            }
-            let preserved: Vec<String> = lines[start + 1..end]
-                .iter()
-                .filter(|l| {
-                    let key = l.trim().split(':').next().unwrap_or_default().trim();
-                    !ours.contains(&key) && !l.trim().is_empty()
-                })
-                .cloned()
-                .collect();
-            if preserved.is_empty() {
-                lines.splice(start..end, []);
-            } else {
-                let mut replacement = vec!["model:".to_string()];
-                replacement.extend(preserved);
-                lines.splice(start..end, replacement);
-            }
-            write_private_file(&path, &format!("{}\n", lines.join("\n")))?;
-            Ok(format!("written {}", path.display()))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -857,10 +611,7 @@ mod tests {
         assert!(agy.contains(&("GEMINI_API_KEY".into(), "test-key-not-real".into())));
 
         for kind in [
-            AgentKind::KimiCli,
-            AgentKind::MiniMaxCli,
-            AgentKind::DeepSeekCli,
-            AgentKind::ZCodeCli,
+            AgentKind::RemovedCli,
             AgentKind::GenericAcp,
             AgentKind::DirectLlm,
             AgentKind::PtyTerminal,
@@ -884,6 +635,12 @@ mod tests {
         let home = tmp.path();
         let results = apply_preset_configs(home, Some(&preset()));
         assert!(results.iter().all(|r| r.ok), "{results:?}");
+        let engines: Vec<&str> = results.iter().map(|r| r.engine.as_str()).collect();
+        assert_eq!(engines, vec!["opencode", "codex", "agy"]);
+        // Removed engines get no config written anymore.
+        for rel in [".config/kilo", ".qwen", ".openclaw", ".hermes"] {
+            assert!(!home.join(rel).exists(), "{rel} must not be created");
+        }
 
         let opencode: Value =
             serde_json::from_str(&read(&home.join(".config/opencode/opencode.json"))).unwrap();
@@ -901,9 +658,6 @@ mod tests {
             "{env:NINEROUTER_API_KEY}"
         );
 
-        let kilo = read(&home.join(".config/kilo/kilo.jsonc"));
-        assert!(kilo.contains("nine-router/my-combo"));
-
         let codex = read(&home.join(".codex/config.toml"));
         assert!(codex.contains("[model_providers.nine_router]"));
         assert!(codex.contains("base_url = \"http://127.0.0.1:20128/v1\""));
@@ -912,39 +666,6 @@ mod tests {
         assert!(codex.contains("env_key = \"NINEROUTER_API_KEY\""));
         assert!(codex.contains("model_provider = \"nine_router\""));
         assert!(!codex.contains("model_providers.openai"));
-
-        let qwen: Value = serde_json::from_str(&read(&home.join(".qwen/settings.json"))).unwrap();
-        assert_eq!(qwen["selectedType"], "openai");
-        assert_eq!(
-            qwen["modelProviders"]["openai"][0]["baseUrl"],
-            "http://127.0.0.1:20128/v1"
-        );
-        assert_eq!(
-            qwen["modelProviders"]["openai"][0]["envKey"],
-            "NINEROUTER_API_KEY"
-        );
-        assert_eq!(qwen["model"]["name"], "my-combo");
-
-        let openclaw: Value =
-            serde_json::from_str(&read(&home.join(".openclaw/openclaw.json"))).unwrap();
-        assert_eq!(
-            openclaw["models"]["providers"]["nine-router"]["api"],
-            "openai-completions"
-        );
-        assert_eq!(
-            openclaw["models"]["providers"]["nine-router"]["apiKey"],
-            "${NINEROUTER_API_KEY}"
-        );
-        assert_eq!(
-            openclaw["agents"]["defaults"]["model"]["primary"],
-            "nine-router/my-combo"
-        );
-
-        let hermes = read(&home.join(".hermes/config.yaml"));
-        assert!(hermes.contains("provider: 'custom'"));
-        assert!(hermes.contains("base_url: 'http://127.0.0.1:20128/v1'"));
-        assert!(hermes.contains("key_env: 'NINEROUTER_API_KEY'"));
-        assert!(hermes.contains("default: 'my-combo'"));
 
         let agy: Value =
             serde_json::from_str(&read(&home.join(".gemini/antigravity-cli/settings.json")))
@@ -955,11 +676,7 @@ mod tests {
         // The key itself must not land in any config file.
         for rel in [
             ".config/opencode/opencode.json",
-            ".config/kilo/kilo.jsonc",
             ".codex/config.toml",
-            ".qwen/settings.json",
-            ".openclaw/openclaw.json",
-            ".hermes/config.yaml",
             ".gemini/antigravity-cli/settings.json",
         ] {
             assert!(
@@ -995,19 +712,6 @@ mod tests {
             "# mine\nmodel = \"gpt-x\"\napproval_policy = \"on-request\"\n\n[profiles.work]\nmodel = \"gpt-y\"\n",
         )
         .unwrap();
-        std::fs::create_dir_all(home.join(".hermes")).unwrap();
-        std::fs::write(
-            home.join(".hermes/config.yaml"),
-            "model:\n  default: 'old'\n  temperature: 0.5\nterminal:\n  backend: local\n",
-        )
-        .unwrap();
-        std::fs::create_dir_all(home.join(".qwen")).unwrap();
-        std::fs::write(
-            home.join(".qwen/settings.json"),
-            r#"{"modelProviders":{"openai":[{"id":"other","name":"Other","baseUrl":"https://x/v1","envKey":"OTHER_KEY"}]},"ui":{"theme":"dark"}}"#,
-        )
-        .unwrap();
-
         let results = apply_preset_configs(home, Some(&preset()));
         assert!(results.iter().all(|r| r.ok), "{results:?}");
 
@@ -1026,19 +730,6 @@ mod tests {
         );
         assert!(codex.contains("model = \"my-combo\""));
 
-        let hermes = read(&home.join(".hermes/config.yaml"));
-        assert!(hermes.contains("temperature: 0.5"));
-        assert!(hermes.contains("backend: local"));
-        assert!(hermes.contains("default: 'my-combo'"));
-        assert!(!hermes.contains("'old'"));
-
-        let qwen: Value = serde_json::from_str(&read(&home.join(".qwen/settings.json"))).unwrap();
-        assert_eq!(
-            qwen["modelProviders"]["openai"].as_array().unwrap().len(),
-            2
-        );
-        assert_eq!(qwen["ui"]["theme"], "dark");
-
         // Clearing removes only our entries.
         let results = apply_preset_configs(home, None);
         assert!(results.iter().all(|r| r.ok), "{results:?}");
@@ -1050,30 +741,21 @@ mod tests {
         let codex = read(&home.join(".codex/config.toml"));
         assert!(!codex.contains("nine_router"), "{codex}");
         assert!(codex.contains("[profiles.work]"));
-        let hermes = read(&home.join(".hermes/config.yaml"));
-        assert!(hermes.contains("temperature: 0.5"));
-        assert!(!hermes.contains("NINEROUTER"), "{hermes}");
-        let qwen: Value = serde_json::from_str(&read(&home.join(".qwen/settings.json"))).unwrap();
-        assert_eq!(
-            qwen["modelProviders"]["openai"].as_array().unwrap().len(),
-            1
-        );
-        assert_eq!(qwen["modelProviders"]["openai"][0]["id"], "other");
     }
 
     #[test]
     fn unparseable_config_is_left_untouched_and_reported() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
-        std::fs::create_dir_all(home.join(".openclaw")).unwrap();
-        std::fs::write(home.join(".openclaw/openclaw.json"), "{not json").unwrap();
+        std::fs::create_dir_all(home.join(".config/opencode")).unwrap();
+        std::fs::write(home.join(".config/opencode/opencode.json"), "{not json").unwrap();
         let results = apply_preset_configs(home, Some(&preset()));
-        let openclaw = results.iter().find(|r| r.engine == "openclaw").unwrap();
-        assert!(!openclaw.ok);
-        assert_eq!(read(&home.join(".openclaw/openclaw.json")), "{not json");
+        let opencode = results.iter().find(|r| r.engine == "opencode").unwrap();
+        assert!(!opencode.ok);
+        assert_eq!(read(&home.join(".config/opencode/opencode.json")), "{not json");
         assert!(results
             .iter()
-            .filter(|r| r.engine != "openclaw")
+            .filter(|r| r.engine != "opencode")
             .all(|r| r.ok));
     }
 

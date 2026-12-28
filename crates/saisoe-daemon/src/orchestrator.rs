@@ -13,17 +13,13 @@ use chrono::Utc;
 use saisoe_agents::acp::{resolve_executable, split_command};
 use saisoe_agents::bridge::{
     build_bridge_launch_with_cwd, build_native_agy_launch, build_native_codex_launch,
-    build_native_deepseek_launch, build_native_glibc_claude_launch, build_native_hermes_launch,
-    build_native_kilo_launch, build_native_kimi_launch, build_native_minimax_launch,
-    build_native_muse_launch,
-    build_native_openclaw_launch, build_native_opencode_launch, build_native_qwen_launch,
-    build_native_zcode_launch, write_bridge_handoff_file,
+    build_native_glibc_claude_launch, build_native_muse_launch, build_native_opencode_launch,
+    write_bridge_handoff_file,
 };
 use saisoe_agents::claude_cli::{self, ClaudeCliOptions};
 use saisoe_agents::codex_cli::{self, CodexCliOptions};
 use saisoe_agents::direct_llm::run_direct_llm_turn;
 use saisoe_agents::muse_cli::{self, MuseCliOptions};
-use saisoe_agents::zcode_cli::{self, ZCodeCliOptions};
 use saisoe_agents::{
     build_handoff_context_packet, AcpSessionInfo, AgentStreamEvent, AgentTurnRequest, HistoryTurn,
     ToolExecutionResult, ToolExecutor,
@@ -179,6 +175,9 @@ pub async fn set_session_status(
     Ok(())
 }
 
+pub const REMOVED_ENGINE_MSG: &str =
+    "This session's engine was removed in SaIsoE Code v1.4.12, so it can no longer run. Start a new session with Claude Code, Codex, AGY, OpenCode, or Muse Code.";
+
 pub const AGENT_BUSY_IN_CHAT: &str =
     "The agent is still working in chat. Stop the turn or wait for it to finish before opening it in the terminal.";
 
@@ -231,6 +230,9 @@ pub async fn start_turn(
         .get_session(session_id.clone())
         .await?
         .ok_or_else(|| anyhow!("session {session_id} not found"))?;
+    if session.agent_kind.is_removed() {
+        return Err(anyhow!(REMOVED_ENGINE_MSG));
+    }
     let worktree = state
         .db
         .get_worktree(session.worktree_id.clone())
@@ -538,60 +540,7 @@ pub async fn start_turn(
                     .run_prompt(&req, ev_tx.clone(), executor, cancel_rx.clone())
                     .await
             }
-            AgentKind::ZCodeCli => {
-                let stored_sid = state_done
-                    .db
-                    .get_setting(format!("zcode_sid:{sid_done}"))
-                    .await
-                    .ok()
-                    .flatten()
-                    .filter(|s| {
-                        let t = s.trim();
-                        !t.is_empty() && t != "default"
-                    });
-                let opts = ZCodeCliOptions {
-                    resume_session_id: stored_sid.clone(),
-                };
-                match zcode_cli::run_zcode_cli_turn(&req, opts, ev_tx.clone(), cancel_rx.clone())
-                    .await
-                {
-                    Ok(outcome) if outcome.resume_not_found && stored_sid.is_some() => {
-                        let _ = state_done
-                            .db
-                            .set_setting(format!("zcode_sid:{sid_done}"), String::new())
-                            .await;
-                        match zcode_cli::run_zcode_cli_turn(
-                            &req,
-                            ZCodeCliOptions::default(),
-                            ev_tx.clone(),
-                            cancel_rx.clone(),
-                        )
-                        .await
-                        {
-                            Ok(o2) => {
-                                if let Some(ext) = o2.external_session_id {
-                                    let _ = state_done
-                                        .db
-                                        .set_setting(format!("zcode_sid:{sid_done}"), ext)
-                                        .await;
-                                }
-                                Ok(())
-                            }
-                            Err(e) => Err(e),
-                        }
-                    }
-                    Ok(outcome) => {
-                        if let Some(ext) = outcome.external_session_id {
-                            let _ = state_done
-                                .db
-                                .set_setting(format!("zcode_sid:{sid_done}"), ext)
-                                .await;
-                        }
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
-                }
-            }
+            AgentKind::RemovedCli => Err(anyhow!(REMOVED_ENGINE_MSG)),
             AgentKind::MuseCodeCli => {
                 let stored_sid = state_done
                     .db
@@ -842,6 +791,9 @@ pub async fn ensure_session_pty(
     session: &Session,
     worktree: &Worktree,
 ) -> Result<String> {
+    if session.agent_kind.is_removed() {
+        return Err(anyhow!(REMOVED_ENGINE_MSG));
+    }
     if let Some(existing) = &session.pty_id {
         if let Ok(info) = state.pty.info(existing) {
             if info.alive {
@@ -960,6 +912,9 @@ pub async fn attach_session_tui(state: &AppState, session_id: &str) -> Result<(S
         .get_session(session_id.to_string())
         .await?
         .ok_or_else(|| anyhow!("session {session_id} not found"))?;
+    if session.agent_kind.is_removed() {
+        return Err(anyhow!(REMOVED_ENGINE_MSG));
+    }
     let worktree = state
         .db
         .get_worktree(session.worktree_id.clone())
@@ -1034,45 +989,20 @@ pub async fn attach_session_tui(state: &AppState, session_id: &str) -> Result<(S
                 });
             build_native_codex_launch(&state.prefix_dir, resume_sid.as_deref())
         }
-        AgentKind::KiloCli
-        | AgentKind::QwenCli
-        | AgentKind::KimiCli
-        | AgentKind::MiniMaxCli
-        | AgentKind::DeepSeekCli
-        | AgentKind::OpenClawCli
-        | AgentKind::HermesCli
-        | AgentKind::ZCodeCli
-        | AgentKind::MuseCodeCli => {
-            if session.agent_kind.is_acp() {
-                state.acp.close_session(&session.id).await;
-            }
-            let resume_sid = match session.agent_kind.session_id_setting_prefix() {
-                Some(prefix) => state
-                    .db
-                    .get_setting(format!("{prefix}:{}", session.id))
-                    .await
-                    .ok()
-                    .flatten()
-                    .filter(|s| {
-                        let t = s.trim();
-                        !t.is_empty() && t != "default"
-                    }),
-                None => None,
-            };
-            let sid_ref = resume_sid.as_deref();
-            match session.agent_kind {
-                AgentKind::KiloCli => build_native_kilo_launch(&state.prefix_dir, sid_ref),
-                AgentKind::QwenCli => build_native_qwen_launch(&state.prefix_dir, sid_ref),
-                AgentKind::KimiCli => build_native_kimi_launch(&state.prefix_dir, sid_ref),
-                AgentKind::MiniMaxCli => build_native_minimax_launch(&state.prefix_dir, sid_ref),
-                AgentKind::DeepSeekCli => build_native_deepseek_launch(&state.prefix_dir, sid_ref),
-                AgentKind::OpenClawCli => build_native_openclaw_launch(&state.prefix_dir, sid_ref),
-                AgentKind::HermesCli => build_native_hermes_launch(&state.prefix_dir, sid_ref),
-                AgentKind::ZCodeCli => build_native_zcode_launch(&state.prefix_dir, sid_ref),
-                AgentKind::MuseCodeCli => build_native_muse_launch(&state.prefix_dir, sid_ref),
-                _ => unreachable!(),
-            }
+        AgentKind::MuseCodeCli => {
+            let resume_sid = state
+                .db
+                .get_setting(format!("muse_sid:{}", session.id))
+                .await
+                .ok()
+                .flatten()
+                .filter(|s| {
+                    let t = s.trim();
+                    !t.is_empty() && t != "default"
+                });
+            build_native_muse_launch(&state.prefix_dir, resume_sid.as_deref())
         }
+        AgentKind::RemovedCli => return Err(anyhow!(REMOVED_ENGINE_MSG)),
         AgentKind::ClaudeBridge => {
             let cmd_ref = session.command.as_deref().filter(|s| !s.trim().is_empty());
             let is_native = match cmd_ref {
@@ -1227,6 +1157,9 @@ pub async fn probe_acp_options(state: &AppState, session_id: &str) -> Result<Acp
         .ok_or_else(|| anyhow!("session {session_id} not found"))?;
     if !session.agent_kind.is_acp() {
         return Err(anyhow!("session is not an ACP agent"));
+    }
+    if session.agent_kind.is_removed() {
+        return Err(anyhow!(REMOVED_ENGINE_MSG));
     }
     let worktree = state
         .db
@@ -1394,6 +1327,9 @@ pub async fn spawn_worker(
         .as_deref()
         .map(AgentKind::parse)
         .unwrap_or_else(|| parent.agent_kind.clone());
+    if kind.is_removed() {
+        return Err(anyhow!(REMOVED_ENGINE_MSG));
+    }
     let provider = req
         .provider
         .filter(|s| !s.trim().is_empty())
@@ -1654,6 +1590,9 @@ pub async fn handoff_session(
     };
 
     let target_kind = AgentKind::parse(&req.target_agent_kind);
+    if target_kind.is_removed() {
+        return Err(anyhow!(REMOVED_ENGINE_MSG));
+    }
     let target_provider = req
         .target_provider
         .filter(|s| !s.trim().is_empty())

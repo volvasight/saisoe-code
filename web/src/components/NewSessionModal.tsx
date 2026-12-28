@@ -264,9 +264,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                 </label>
               )}
 
-              {(isAcpAgentKind(agentKind) ||
-                agentKind === "zcode_cli" ||
-                agentKind === "pty_terminal") && (
+              {(isAcpAgentKind(agentKind) || agentKind === "pty_terminal") && (
                 <label className="field">
                   <span>Command</span>
                   <input

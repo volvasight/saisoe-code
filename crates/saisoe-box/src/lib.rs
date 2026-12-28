@@ -24,11 +24,8 @@ pub use muse_native::{
     write_muse_native_wrapper, NativeMuseInstallResult, NativeMuseStatus, MUSE_CHANNEL_URL,
 };
 pub use engines::{
-    detect_kilo_asset, inspect_all_native_engines, install_kilo_native,
-    install_native_engine_by_id, is_known_engine_id, refresh_all_engine_wrappers, refresh_kilo_wrapper, write_hermes_wrapper,
-    write_kilo_wrapper,
-    write_npm_engine_wrapper, write_zcode_wrapper, NativeEngineInstallResult, NativeEngineStatus,
-    KILO_RELEASES_BASE,
+    inspect_all_native_engines, install_native_engine_by_id, is_known_engine_id,
+    refresh_all_engine_wrappers, NativeEngineInstallResult, NativeEngineStatus,
 };
 pub use pkg::{
     bootstrap_prefix, ensure_dns_files, InstalledPackage, PackageRecord, PkgManager,

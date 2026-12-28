@@ -4,6 +4,22 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.12] - 2026-12-28
+
+### Removed
+- **Eight engines removed** to slim the app down to five: Kilo Code,
+  Qwen Code, Kimi Code, MiniMax Code, DeepSeek Harness, OpenClaw,
+  Hermes Agent, and ZCode are gone — installers, wrappers, New Session
+  and Engines entries, 9router/NVIDIA preset routing, MCP config sync,
+  and skill spread for them, plus their API-key fields. Remaining:
+  Claude Code, Codex CLI, AGY CLI, OpenCode, and Muse Code, with their
+  9router preset, MCP sync (Claude/Codex/OpenCode/AGY), skill spread
+  (Claude/Codex/OpenCode), browser agent, and shell shim unchanged.
+  Sessions created by a removed engine stay readable and are labelled
+  "Engine removed"; they can no longer run (turns and TUI attach are
+  refused with an explanation instead of crashing). Config files and
+  installed binaries of removed engines on the phone are left untouched.
+
 ## [1.4.11] - 2026-12-28
 
 ### Fixed

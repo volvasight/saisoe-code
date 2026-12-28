@@ -49,13 +49,6 @@ async fn terminate_acp_child(child: &mut Child) {
 fn default_acp_command_for_provider(provider: &str) -> &'static str {
     match provider.to_ascii_lowercase().as_str() {
         "agy" | "antigravity" => "agy acp",
-        "kilo" | "kilocode" => "kilo acp",
-        "qwen" => "qwen --acp",
-        "kimi" => "kimi acp",
-        "minimax" | "mcode" => "mcode acp",
-        "deepseek" | "dsh" => "dsh --profile acp",
-        "openclaw" => "openclaw acp",
-        "hermes" => "hermes acp",
         _ => "opencode acp",
     }
 }
@@ -63,7 +56,7 @@ fn default_acp_command_for_provider(provider: &str) -> &'static str {
 fn is_known_auth_hint_provider(provider: &str) -> bool {
     matches!(
         provider.to_ascii_lowercase().as_str(),
-        "agy" | "antigravity" | "kilo" | "kilocode" | "qwen" | "kimi" | "minimax" | "mcode" | "deepseek" | "dsh" | "openclaw" | "hermes"
+        "agy" | "antigravity"
     )
 }
 
@@ -71,27 +64,6 @@ fn format_acp_auth_hint(provider: &str, message: &str) -> String {
     match provider.to_ascii_lowercase().as_str() {
         "agy" | "antigravity" => format!(
             "AGY CLI authentication required (-32000): {message}. Open Terminal and run 'agy login' (or configure GEMINI_API_KEY in Settings -> Engines)."
-        ),
-        "kilo" | "kilocode" => format!(
-            "Kilo Code authentication required (-32000): {message}. Open Terminal and run 'kilo' to sign in (or configure KILOCODE_API_KEY in Settings -> Engines)."
-        ),
-        "qwen" => format!(
-            "Qwen Code authentication required (-32000): {message}. Open Terminal and run 'qwen' -> /auth (or configure DASHSCOPE_API_KEY in Settings -> Engines)."
-        ),
-        "kimi" => format!(
-            "Kimi Code authentication required (-32000): {message}. Open Terminal and run 'kimi' -> /login (or configure MOONSHOT_API_KEY in Settings -> Engines)."
-        ),
-        "minimax" | "mcode" => format!(
-            "MiniMax Code authentication required (-32000): {message}. Open Terminal and run 'mcode' to sign in (or configure MINIMAX_API_KEY in Settings -> Engines)."
-        ),
-        "deepseek" | "dsh" => format!(
-            "DeepSeek Harness authentication required (-32000): {message}. Open Terminal to configure dsh auth (or configure DEEPSEEK_API_KEY in Settings -> Engines)."
-        ),
-        "openclaw" => format!(
-            "OpenClaw authentication required (-32000): {message}. Open Terminal and check 'openclaw gateway' / provider keys in Settings -> Engines."
-        ),
-        "hermes" => format!(
-            "Hermes Agent authentication required (-32000): {message}. Open Terminal and run 'hermes' to configure providers or login."
         ),
         _ => format!("ACP authentication required (-32000): {message}."),
     }

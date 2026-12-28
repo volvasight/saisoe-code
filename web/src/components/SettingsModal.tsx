@@ -85,12 +85,6 @@ const PRIMARY_SECRET_FIELDS = [
 const EXTRA_SECRET_FIELDS = [
   { key: "ANTHROPIC_BASE_URL", label: "Anthropic Base URL", desc: "Optional custom Anthropic endpoint (no /v1)" },
   { key: "OLLAMA_API_KEY", label: "Ollama API Key", desc: "Only if your Ollama server requires one" },
-  { key: "KILOCODE_API_KEY", label: "Kilo Code", desc: "Kilo Code API key" },
-  { key: "DASHSCOPE_API_KEY", label: "DashScope (Qwen)", desc: "Qwen Code / Alibaba Model Studio key" },
-  { key: "MOONSHOT_API_KEY", label: "Moonshot (Kimi)", desc: "Kimi Code / Moonshot Open Platform key" },
-  { key: "MINIMAX_API_KEY", label: "MiniMax", desc: "MiniMax Code API key" },
-  { key: "DEEPSEEK_API_KEY", label: "DeepSeek", desc: "DeepSeek API key (dsh)" },
-  { key: "ZHIPU_API_KEY", label: "Zhipu AI (ZCode)", desc: "GLM / ZCode API key" },
 ];
 
 interface ModelScanState {
@@ -868,7 +862,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       if (status.key_configured) void scanNineModels();
       setNineMsg(
         status.configured
-          ? "9router preset active for Claude Code, Codex, OpenCode, Kilo, Qwen, OpenClaw, Hermes and AGY."
+          ? "9router preset active for Claude Code, Codex, OpenCode, AGY and Muse Code."
           : "9router address saved. Add the API key to activate the preset."
       );
     } catch (e: unknown) {
@@ -1477,7 +1471,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
               <p className="modal-desc">
                 API keys are stored encrypted with AndroidKeyStore (AES-256-GCM) and kept in memory by the local daemon.
-                Single-provider engines only receive their own key. OpenCode, Kilo, Qwen, OpenClaw and Hermes receive the provider keys; your own terminal receives all of them.
+                Single-provider engines only receive their own key. OpenCode receives the provider keys; your own terminal receives all of them.
               </p>
               {secretMsg && <div className="inspector-banner">{secretMsg}</div>}
               {secretErr && <div className="error-banner">{secretErr}</div>}
@@ -1627,8 +1621,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </span>
               </div>
               <p className="modal-desc">
-                Fill in once: Claude Code, Codex, OpenCode, Kilo, Qwen, OpenClaw, Hermes,
-                AGY and Direct API are pointed at your 9router. The address may be a
+                Fill in once: Claude Code, Codex, OpenCode, AGY, Muse Code
+                and Direct API are pointed at your 9router. The address may be a
                 localhost or Tailscale host (with or without <code>/v1</code>); the model
                 must be a 9router combo/model with tool calling. The key is stored in
                 AndroidKeyStore and only handed to those engines — engine config files
@@ -1733,7 +1727,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
               <p className="modal-desc">
                 Optional backup: when 9router answers 429/5xx or cannot be reached,
-                Claude Code, Codex, OpenCode, Kilo, Qwen, OpenClaw, Hermes, Muse Code
+                Claude Code, Codex, OpenCode, Muse Code
                 and Direct API fall back to NVIDIA NIM through the local daemon proxy.
                 Paste as many <code>nvapi-</code> keys as you like, one per line — they
                 rotate automatically and a rate-limited key cools down for a minute.
@@ -1819,8 +1813,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div className="settings-stack">
               <p className="modal-desc">
                 Add an MCP server once — it is merged into every supported
-                engine's config (Claude Code, Codex, OpenCode, Kilo, Qwen,
-                OpenClaw, Hermes, AGY), keeping your own entries. Env/header
+                engine's config (Claude Code, Codex, OpenCode, AGY),
+                keeping your own entries. Env/header
                 values are stored in AndroidKeyStore and referenced by name in
                 engine configs, never written in plain text where the engine
                 supports references. Engines without a proven MCP config
@@ -2121,7 +2115,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <p className="modal-desc">
                 Install a skill once — it is stored centrally and spread to
                 every supported engine's skills folder (Claude Code, Codex,
-                OpenCode, Qwen, OpenClaw, Hermes). Ponytail and caveman
+                OpenCode). Ponytail and caveman
                 skills come bundled with the app. Bundled skills can be
                 disabled or deleted; your choice survives updates, and
                 deleted ones only come back via Restore bundled skills.

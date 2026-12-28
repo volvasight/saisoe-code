@@ -1357,6 +1357,12 @@ async fn create_session(
         },
     };
     let kind = AgentKind::parse(&body.agent_kind);
+    if kind.is_removed() {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "that engine was removed in SaIsoE Code v1.4.12; choose Claude Code, Codex, AGY, OpenCode, or Muse Code",
+        );
+    }
     let profile = state
         .db
         .get_setting(crate::state::SETTING_PERMISSION_PROFILE.into())

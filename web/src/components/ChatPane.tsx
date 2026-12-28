@@ -1163,7 +1163,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                       type="button"
                       className="quick-agent-pill"
                       onClick={() => setSheet({ kind: "quick_agent" })}
-                      aria-label="Choose from all 12 engines"
+                      aria-label="Choose from all 5 engines"
                     >
                       <span>More</span>
                       <ChevronDown size={13} />
@@ -2073,7 +2073,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         <SheetOptionRow
           icon={<SlidersHorizontal size={17} />}
           label="Manage engines"
-          description="Install or update all 12 native CLIs"
+          description="Install or update all 5 native CLIs"
           onClick={() => {
             setSheet(null);
             onOpenClaudeSettings();

@@ -21,7 +21,7 @@
 
 use crate::nine_router::{
     join_toml, normalized_header, object_entry, read_json_object, split_toml, toml_string,
-    write_json_object, write_private_file, yaml_string,
+    write_json_object, write_private_file,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -255,16 +255,8 @@ pub const ENGINE_SUPPORT: &[EngineSupport] = &[
     EngineSupport { id: "claude", label: "Claude Code", mcp: true, skills: true, note: "~/.claude.json mcpServers, ~/.claude/skills" },
     EngineSupport { id: "codex", label: "Codex CLI", mcp: true, skills: true, note: "~/.codex/config.toml [mcp_servers], ~/.codex/skills" },
     EngineSupport { id: "opencode", label: "OpenCode", mcp: true, skills: true, note: "opencode.json mcp, ~/.config/opencode/skills" },
-    EngineSupport { id: "kilo", label: "Kilo Code", mcp: true, skills: false, note: "kilo.jsonc mcp; skills folder not yet proven" },
-    EngineSupport { id: "qwen", label: "Qwen Code", mcp: true, skills: true, note: "~/.qwen/settings.json mcpServers, ~/.qwen/skills" },
-    EngineSupport { id: "openclaw", label: "OpenClaw", mcp: true, skills: true, note: "openclaw.json mcp.servers, ~/.openclaw/skills" },
-    EngineSupport { id: "hermes", label: "Hermes Agent", mcp: true, skills: true, note: "~/.hermes/config.yaml mcp_servers, ~/.hermes/skills" },
     EngineSupport { id: "agy", label: "AGY CLI", mcp: true, skills: false, note: "antigravity-cli settings.json mcpServers (untested on device); skills folder not yet proven" },
     EngineSupport { id: "muse", label: "Muse Code", mcp: false, skills: false, note: "MCP/skills config format not yet proven" },
-    EngineSupport { id: "kimi", label: "Kimi Code", mcp: false, skills: false, note: "MCP/skills config format not yet proven" },
-    EngineSupport { id: "minimax", label: "MiniMax Code", mcp: false, skills: false, note: "MCP/skills config format not yet proven" },
-    EngineSupport { id: "deepseek", label: "DeepSeek Harness", mcp: false, skills: false, note: "MCP/skills config format not yet proven" },
-    EngineSupport { id: "zcode", label: "ZCode", mcp: false, skills: false, note: "MCP/skills config format not yet proven" },
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -295,7 +287,7 @@ fn env_ref_map(names: &[String], style: &str) -> Value {
     Value::Object(map)
 }
 
-/// Claude / Qwen / AGY style `mcpServers` entry.
+/// Claude / AGY style `mcpServers` entry.
 fn mcp_servers_entry(s: &McpServer, http_url_key: &str) -> Value {
     if s.transport == "http" {
         json!({
@@ -334,16 +326,13 @@ fn sync_json_mcp_servers(
     write_json_object(path, &root)
 }
 
-fn sync_opencode_like(
+fn sync_opencode(
     home: &Path,
-    kilo: bool,
     servers: &[McpServer],
     managed_prev: &[String],
 ) -> Result<String, String> {
-    let dir = home.join(".config").join(if kilo { "kilo" } else { "opencode" });
-    let path = if kilo {
-        dir.join("kilo.jsonc")
-    } else if dir.join("opencode.jsonc").exists() {
+    let dir = home.join(".config/opencode");
+    let path = if dir.join("opencode.jsonc").exists() {
         dir.join("opencode.jsonc")
     } else {
         dir.join("opencode.json")
@@ -377,29 +366,6 @@ fn sync_opencode_like(
     }
     if table.is_empty() {
         root.remove("mcp");
-    }
-    write_json_object(&path, &root)
-}
-
-fn sync_openclaw(
-    home: &Path,
-    servers: &[McpServer],
-    managed_prev: &[String],
-) -> Result<String, String> {
-    let path = home.join(".openclaw/openclaw.json");
-    let mut root = read_json_object(&path)?;
-    let mcp = object_entry(&mut root, "mcp");
-    let table = object_entry(mcp, "servers");
-    for name in managed_prev {
-        if !servers.iter().any(|s| &s.id == name) {
-            table.remove(name);
-        }
-    }
-    for s in servers {
-        table.insert(s.id.clone(), mcp_servers_entry(s, "url"));
-    }
-    if table.is_empty() {
-        mcp.remove("servers");
     }
     write_json_object(&path, &root)
 }
@@ -449,102 +415,6 @@ fn sync_codex(
     Ok(format!("written {}", path.display()))
 }
 
-const HERMES_BEGIN: &str = "  # saisoe-managed-mcp begin (do not edit; managed from Settings → MCP)";
-const HERMES_END: &str = "  # saisoe-managed-mcp end";
-
-fn hermes_managed_lines(servers: &[McpServer]) -> Vec<String> {
-    let mut lines = vec![HERMES_BEGIN.to_string()];
-    for s in servers {
-        lines.push(format!("  {}:", s.id));
-        if s.transport == "http" {
-            lines.push(format!("    url: {}", yaml_string(&s.url)));
-            if !s.header_names.is_empty() {
-                lines.push("    headers:".into());
-                for h in &s.header_names {
-                    lines.push(format!("      {}: {}", yaml_string(h), yaml_string(&format!("${{{h}}}"))));
-                }
-            }
-        } else {
-            lines.push(format!("    command: {}", yaml_string(&s.command)));
-            if !s.args.is_empty() {
-                let args: Vec<String> = s.args.iter().map(|a| yaml_string(a)).collect();
-                lines.push(format!("    args: [{}]", args.join(", ")));
-            }
-            if !s.env_names.is_empty() {
-                lines.push("    env:".into());
-                for n in &s.env_names {
-                    lines.push(format!("      {}: {}", yaml_string(n), yaml_string(&format!("${{{n}}}"))));
-                }
-            }
-        }
-    }
-    lines.push(HERMES_END.to_string());
-    lines
-}
-
-fn sync_hermes(
-    home: &Path,
-    servers: &[McpServer],
-    _managed_prev: &[String],
-) -> Result<String, String> {
-    let path = home.join(".hermes/config.yaml");
-    let existing = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    let mut lines: Vec<String> = existing.lines().map(str::to_string).collect();
-    // Drop our previous managed block wherever it is.
-    if let (Some(begin), Some(end)) = (
-        lines.iter().position(|l| l.trim() == HERMES_BEGIN.trim()),
-        lines.iter().position(|l| l.trim() == HERMES_END.trim()),
-    ) {
-        if begin <= end {
-            lines.splice(begin..=end, []);
-        }
-    }
-    if !servers.is_empty() {
-        let block = hermes_managed_lines(servers);
-        // Find the top-level mcp_servers: block and append inside it;
-        // create the block at the end when absent.
-        let header = lines.iter().position(|l| {
-            let t = l.trim_end();
-            t == "mcp_servers:" || t.starts_with("mcp_servers: #")
-        });
-        match header {
-            Some(start) => {
-                let mut end = start + 1;
-                while end < lines.len()
-                    && (lines[end].trim().is_empty() || lines[end].starts_with([' ', '\t']))
-                {
-                    end += 1;
-                }
-                // Insert before trailing blank lines of the block.
-                let mut insert_at = end;
-                while insert_at > start + 1 && lines[insert_at - 1].trim().is_empty() {
-                    insert_at -= 1;
-                }
-                lines.splice(insert_at..insert_at, block);
-            }
-            None => {
-                if lines.iter().any(|l| l.starts_with("mcp_servers:")) {
-                    return Err(format!(
-                        "{} has an inline mcp_servers value; left untouched",
-                        path.display()
-                    ));
-                }
-                if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
-                    lines.push(String::new());
-                }
-                lines.push("mcp_servers:".into());
-                lines.extend(block);
-            }
-        }
-    }
-    write_private_file(&path, &format!("{}\n", lines.join("\n")))?;
-    Ok(format!("written {}", path.display()))
-}
-
 /// Merges enabled servers into every supported engine config under `home`,
 /// removing previously managed entries that are no longer enabled. User
 /// entries (including saisoe-ctl, which is registered per session, not in
@@ -558,11 +428,7 @@ pub fn sync_mcp_configs(
     vec![
         sync_result("claude", sync_json_mcp_servers(&home.join(".claude.json"), &enabled, managed_prev, "url")),
         sync_result("codex", sync_codex(home, &enabled, managed_prev)),
-        sync_result("opencode", sync_opencode_like(home, false, &enabled, managed_prev)),
-        sync_result("kilo", sync_opencode_like(home, true, &enabled, managed_prev)),
-        sync_result("qwen", sync_json_mcp_servers(&home.join(".qwen/settings.json"), &enabled, managed_prev, "httpUrl")),
-        sync_result("openclaw", sync_openclaw(home, &enabled, managed_prev)),
-        sync_result("hermes", sync_hermes(home, &enabled, managed_prev)),
+        sync_result("opencode", sync_opencode(home, &enabled, managed_prev)),
         sync_result("agy", sync_json_mcp_servers(&home.join(".gemini/antigravity-cli/settings.json"), &enabled, managed_prev, "serverUrl")),
     ]
 }
@@ -810,9 +676,6 @@ fn skill_engine_dirs(home: &Path) -> Vec<(&'static str, PathBuf)> {
         ("claude", home.join(".claude/skills")),
         ("codex", home.join(".codex/skills")),
         ("opencode", home.join(".config/opencode/skills")),
-        ("qwen", home.join(".qwen/skills")),
-        ("openclaw", home.join(".openclaw/skills")),
-        ("hermes", home.join(".hermes/skills")),
     ]
 }
 
@@ -1751,6 +1614,12 @@ mod tests {
         let servers = vec![server("demo")];
         let results = sync_mcp_configs(home, &servers, &[]);
         assert!(results.iter().all(|r| r.ok), "{results:?}");
+        let engines: Vec<&str> = results.iter().map(|r| r.engine.as_str()).collect();
+        assert_eq!(engines, vec!["claude", "codex", "opencode", "agy"]);
+        // Removed engines get no config written anymore.
+        for rel in [".config/kilo", ".qwen", ".openclaw", ".hermes"] {
+            assert!(!home.join(rel).exists(), "{rel} must not be created");
+        }
         let claude: Value = serde_json::from_str(&read(&home.join(".claude.json"))).unwrap();
         assert_eq!(claude["mcpServers"]["mine"]["command"], "x");
         assert_eq!(claude["mcpServers"]["demo"]["env"]["MY_API_KEY"], "${MY_API_KEY}");
@@ -1759,18 +1628,11 @@ mod tests {
         assert!(codex.contains("[mcp_servers.mine]"), "{codex}");
         assert!(codex.contains("[mcp_servers.demo]"), "{codex}");
         assert!(codex.contains("env_vars = [\"MY_API_KEY\"]"), "{codex}");
-        let hermes = read(&home.join(".hermes/config.yaml"));
-        assert!(hermes.contains("mcp_servers:"), "{hermes}");
-        assert!(hermes.contains("demo:"), "{hermes}");
         // No secret value anywhere: only env references.
         for rel in [
             ".claude.json",
             ".codex/config.toml",
             ".config/opencode/opencode.json",
-            ".config/kilo/kilo.jsonc",
-            ".qwen/settings.json",
-            ".openclaw/openclaw.json",
-            ".hermes/config.yaml",
             ".gemini/antigravity-cli/settings.json",
         ] {
             let text = read(&home.join(rel));
@@ -1787,8 +1649,6 @@ mod tests {
         let codex = read(&home.join(".codex/config.toml"));
         assert!(!codex.contains("mcp_servers.demo"), "{codex}");
         assert!(codex.contains("[mcp_servers.mine]"), "{codex}");
-        let hermes = read(&home.join(".hermes/config.yaml"));
-        assert!(!hermes.contains("demo:"), "{hermes}");
     }
 
     #[test]
@@ -1862,6 +1722,11 @@ mod tests {
         assert_eq!(metas[0].description, "Does demo things");
         let results = spread_skill(home, "demo-skill", true);
         assert!(results.iter().all(|r| r.ok), "{results:?}");
+        let engines: Vec<&str> = results.iter().map(|r| r.engine.as_str()).collect();
+        assert_eq!(engines, vec!["claude", "codex", "opencode"]);
+        for rel in [".qwen/skills", ".openclaw/skills", ".hermes/skills"] {
+            assert!(!home.join(rel).exists(), "{rel} must not be created");
+        }
         assert!(home.join(".claude/skills/demo-skill/SKILL.md").exists());
         assert!(home.join(".codex/skills/demo-skill/SKILL.md").exists());
         let listed = list_skills(home);

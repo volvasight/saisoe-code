@@ -14,14 +14,14 @@
 
 **SaIsoE Code** is a native Android ARM64 Multi-Agent Development Environment (ADE) that runs official coding agent CLIs directly on your phone or tablet — **zero PRoot, zero container emulation, zero Termux dependency**.
 
-Orchestrate **12 native Android ARM64 coding agent CLIs** — **Claude Code**, **OpenCode**, **AGY CLI**, **Codex CLI**, **Kilo Code**, **Qwen Code**, **Kimi Code**, **MiniMax Code**, **DeepSeek Harness**, **OpenClaw**, **Hermes Agent**, and **ZCode** — plus Direct API models and remote SSH hosts inside a calm, mobile-first workspace with connected sessions, Git worktree isolation, an integrated terminal, and automatic Hybrid 2-Tier OTA updates.
+Orchestrate **5 native Android ARM64 coding agent CLIs** — **Claude Code**, **OpenCode**, **AGY CLI**, **Codex CLI**, and **Muse Code** — plus Direct API models and remote SSH hosts inside a calm, mobile-first workspace with connected sessions, Git worktree isolation, an integrated terminal, and automatic Hybrid 2-Tier OTA updates.
 
 ---
 
 ## Highlights
 
 - **100% Native Android ARM64 Runtime** — Runs Rust binaries directly on Android Bionic (compiled with 16 KB page alignment for Android 15/16), static ARM64 musl binaries, native Bionic Node.js 24 LTS & Python 3.14 + `uv`, plus a native `glibc` loader for unmodified Linux ARM64 CLIs. No PRoot overhead.
-- **13 Unified Native Engines** — Install, filter, update, and launch all 13 CLI engines alongside BYOK **Direct API** providers and **Remote SSH Hosts** from a single `Engines` tab.
+- **5 Unified Native Engines** — Install, filter, update, and launch all 5 CLI engines alongside BYOK **Direct API** providers and **Remote SSH Hosts** from a single `Engines` tab.
 - **Connected Multi-Agent Sessions** — Hand off context, decisions, and git diffs between any of the 12 agents, spawn parallel child workers in isolated Git worktrees, inspect a shared Markdown Context Board (`.saisoe/context/{PLAN,DECISIONS,BOARD}.md`), and coordinate agents via the built-in `saisoe-ctl` MCP server (9 tools).
 - **Mobile-First Agent UI & Power Composer** — Calm monochrome design with `Dark`, `Light`, and `System` themes, edge-swipe navigation drawer, single-row header, grouped/humanized tool activity timeline, `@file` mentions, `/` slash commands, image attachments, native voice dictation, lightweight syntax highlighting, Android native Back-button integration, global `Ctrl/Cmd+K` Command Palette, and a 1-tap toggle (or side-by-side Split View on tablets) to an interactive `@xterm/xterm` terminal with soft modifier keys (`Esc`, `Tab`, `S-Tab`, `Ctrl`, `Alt`, arrows, `^C`, `^D`).
 - **Git, PR, Issues & Live Preview** — Full worktree Git inspector (stage/unstage, discard, branch switch/create, pull/push/merge, offline Conventional Commit draft, inline PR creation, batch diff review, GitHub Issues tab with **Work on Issue**), plus an embedded loopback Live Preview proxy with auto-discovered dev servers and **Design Mode** visual element picking.
@@ -31,7 +31,7 @@ Orchestrate **12 native Android ARM64 coding agent CLIs** — **Claude Code**, *
 
 ---
 
-## Supported Native Engines (12)
+## Supported Native Engines (5)
 
 | Engine | Kind | Runtime | Chat Protocol | TUI Command |
 | --- | --- | --- | --- | --- |
@@ -39,14 +39,7 @@ Orchestrate **12 native Android ARM64 coding agent CLIs** — **Claude Code**, *
 | **OpenCode** | `open_code_acp` | Bionic pkg | ACP v1 | `opencode` |
 | **AGY CLI** | `agy_cli` | Standalone Bionic | ACP v1 | `agy` |
 | **Codex CLI** | `codex_cli` | Static musl | `exec --json` | `codex` |
-| **Kilo Code** | `kilo_cli` | Static musl | ACP v1 | `kilo` |
-| **Qwen Code** | `qwen_cli` | Node 24 LTS (Bionic) | ACP v1 | `qwen` |
-| **Kimi Code** | `kimi_cli` | Node 24 LTS (Bionic) | ACP v1 | `kimi` |
-| **MiniMax Code** | `minimax_cli` | Node 24 LTS (Bionic) | ACP v1 | `mcode` |
-| **DeepSeek Harness** | `deepseek_cli` | Node 24 LTS (Bionic) | ACP v1 | `dsh --profile tui` |
-| **OpenClaw** | `openclaw_cli` | Node 24 LTS (Bionic) | ACP v1 | `openclaw tui` |
-| **Hermes Agent** | `hermes_cli` | Python 3.14 + `uv` | ACP v1 | `hermes` |
-| **ZCode** | `zcode_cli` | Node 24 LTS + `pnpm` | `stream-json` | `zcode` |
+| **Muse Code** | `muse_code_cli` | Static (large download) | `exec --json` | `muse` |
 
 ---
 
@@ -90,10 +83,7 @@ calling). The preset then drives:
 | --- | --- |
 | Claude Code | `ANTHROPIC_BASE_URL` = root, `ANTHROPIC_AUTH_TOKEN` = 9router key, `ANTHROPIC_API_KEY` cleared, `ANTHROPIC_MODEL` = combo |
 | Codex | `nine_router` provider in `~/.codex/config.toml`, `base_url` = root + `/v1`, `wire_api = "responses"`, key via `env_key` |
-| OpenCode / Kilo | `@ai-sdk/openai-compatible` provider `nine-router`, `baseURL` = root + `/v1`, `apiKey` = `{env:NINEROUTER_API_KEY}` (Kilo: `~/.config/kilo/kilo.jsonc`) |
-| Qwen | `modelProviders.openai[]` in `~/.qwen/settings.json`, `envKey` reference, `selectedType = "openai"` |
-| OpenClaw | `models.providers.nine-router` in `~/.openclaw/openclaw.json`, `api = "openai-completions"`, key `${NINEROUTER_API_KEY}` |
-| Hermes | `model.provider = custom` in `~/.hermes/config.yaml`, `key_env` reference |
+| OpenCode | `@ai-sdk/openai-compatible` provider `nine-router`, `baseURL` = root + `/v1`, `apiKey` = `{env:NINEROUTER_API_KEY}` |
 | AGY | `modelProvider = "gemini"`, `GOOGLE_GEMINI_BASE_URL` = root, `GEMINI_API_KEY` = 9router key, custom model `gemini-api://<combo>` — **not yet proven end-to-end** |
 | Direct API | Provider **9router** in the provider picker |
 
@@ -108,8 +98,7 @@ entries.
 
 Settings → Models → **NVIDIA NIM (backup 9router)** takes many `nvapi-`
 keys (one per line) and a hosted NIM model. When set, the preset engines
-(Claude Code, Codex, OpenCode, Kilo, Qwen, OpenClaw, Hermes, Muse Code,
-Direct API) go through a daemon proxy that tries 9router first and falls
+(Claude Code, Codex, OpenCode, Muse Code, Direct API) go through a daemon proxy that tries 9router first and falls
 back to NVIDIA NIM on 429/5xx or connection failure, rotating keys
 round-robin with a 60-second cooldown for rate-limited keys. Anthropic
 Messages and OpenAI Responses are translated to Chat Completions and back,
@@ -120,19 +109,17 @@ or environments. AGY is not proxied. Not yet tested on a phone.
 
 **Settings → MCP**: add an MCP server once — stdio (command/args/env) or
 HTTP/SSE (URL/headers) — test it from the daemon (initialize + tools/list),
-and it is merged into Claude Code, Codex, OpenCode, Kilo, Qwen, OpenClaw,
-Hermes and AGY configs, preserving your own entries. Env/header values live
-in AndroidKeyStore and are referenced by name, not written in plain text
-where the engine supports references. Muse Code, Kimi, MiniMax, DeepSeek
-and ZCode have no proven MCP config format yet and are shown as not yet
-supported; AGY's format is not yet proven on a phone.
+and it is merged into Claude Code, Codex, OpenCode and AGY configs,
+preserving your own entries. Env/header values live in AndroidKeyStore and
+are referenced by name, not written in plain text where the engine supports
+references. Muse Code has no proven MCP config format yet and is shown as
+not yet supported; AGY's format is not yet proven on a phone.
 
 **Settings → Skills**: install a skill once from a GitHub URL, a zip file,
 or a folder on the phone. It is stored centrally (`~/.saisoe/skills`),
 validated (SKILL.md required; symlinks, path traversal and oversized trees
-refused; scripts never executed), and spread to the Claude Code, Codex,
-OpenCode, Qwen, OpenClaw and Hermes skills folders. Kilo and AGY skills
-folders are not yet proven. Disable/delete updates every engine, and a
+refused; scripts never executed), and spread to the Claude Code, Codex and
+OpenCode skills folders. AGY and Muse skills folders are not yet proven. Disable/delete updates every engine, and a
 folder you placed yourself is never overwritten.
 
 ### Muse Code
