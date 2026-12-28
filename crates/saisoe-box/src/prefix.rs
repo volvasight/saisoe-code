@@ -78,6 +78,9 @@ pub const SAISOE_SHELL_SCRIPT: &str = concat!(
     "    *) export LD_LIBRARY_PATH=\"$PREFIX_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\" ;;\n",
     "  esac\n",
     "fi\n",
+    "if [ -x \"$PREFIX_DIR/bin/bash.real\" ]; then\n",
+    "  exec \"$PREFIX_DIR/bin/bash.real\" \"$@\"\n",
+    "fi\n",
     "if [ -x \"$PREFIX_DIR/bin/bash\" ]; then\n",
     "  exec \"$PREFIX_DIR/bin/bash\" \"$@\"\n",
     "fi\n",
@@ -103,6 +106,133 @@ pub fn write_saisoe_shell_launcher(prefix: &Path) -> Result<PathBuf> {
         }
     }
     Ok(bash_path)
+}
+
+/// Marker identifying the `bin/bash` shim script written by
+/// [`ensure_bash_shim`], so re-runs can tell it apart from the real bash ELF
+/// a package install just extracted over it.
+pub const BASH_SHIM_MARKER: &str = "[SaIsoE Code] bin/bash shim";
+
+/// Content of the `$PREFIX/bin/bash` shim. Engines demonstrably ignore
+/// `SHELL`/`CLAUDE_CODE_SHELL` on a real phone and spawn `$PREFIX/bin/bash`
+/// directly (Codex's own command log shows `usr/bin/bash -lc ...`), and the
+/// real bash ELF cannot load without `LD_LIBRARY_PATH=$PREFIX/lib` because
+/// its embedded RUNPATH still points at the Termux prefix (our package ID is
+/// too long for the in-place ELF rewrite). So `bin/bash` itself is this
+/// script, started by the always-loadable system shell: it restores the
+/// prefix libraries, then execs the real bash at `bin/bash.real` with the
+/// caller's arguments untouched (`-l`/`-c` pass through; a `-bash` argv0
+/// login invocation loses argv0 through the shebang, which `-l` covers).
+/// Children inherit the exported `LD_LIBRARY_PATH`, so every other prefix
+/// binary the shell runs loads too.
+pub const BASH_SHIM_SCRIPT: &str = concat!(
+    "#!/system/bin/sh\n",
+    "# [SaIsoE Code] bin/bash shim: restores prefix libraries, then execs\n",
+    "# bin/bash.real. Do not edit; refreshed on daemon start and after\n",
+    "# package installs. The real bash ELF lives at bin/bash.real.\n",
+    "PREFIX_DIR=$(cd \"$(dirname \"$0\")/..\" && pwd)\n",
+    "export PREFIX=\"$PREFIX_DIR\"\n",
+    "if [ -d \"$PREFIX_DIR/lib\" ]; then\n",
+    "  case \":${LD_LIBRARY_PATH:-}:\" in\n",
+    "    *\":$PREFIX_DIR/lib:\"*) ;;\n",
+    "    *) export LD_LIBRARY_PATH=\"$PREFIX_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\" ;;\n",
+    "  esac\n",
+    "fi\n",
+    "if [ -x \"$PREFIX_DIR/bin/bash.real\" ]; then\n",
+    "  exec \"$PREFIX_DIR/bin/bash.real\" \"$@\"\n",
+    "fi\n",
+    "exec /system/bin/sh \"$@\"\n",
+);
+
+fn is_elf_file(path: &Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok_and(|_| magic == [0x7f, b'E', b'L', b'F'])
+}
+
+fn is_bash_shim(path: &Path) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|text| text.contains(BASH_SHIM_MARKER))
+}
+
+fn write_executable_atomic(path: &Path, content: &str) -> Result<()> {
+    let tmp = path.with_extension("saisoe-tmp");
+    std::fs::write(&tmp, content)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Makes `$PREFIX/bin/bash` the shim script above, moving the real bash ELF
+/// to `bin/bash.real`. Idempotent and safe to run on every daemon start and
+/// after every package install:
+///
+/// - `bin/bash` is an ELF (fresh install, or `pkg` just extracted a bash
+///   update over the shim): it is moved to `bin/bash.real`, replacing any
+///   older copy — the ELF just extracted is the newest bash we have.
+/// - `bin/bash` is already the shim: it is rewritten in place (atomic
+///   rename), `bash.real` untouched.
+/// - `bin/bash` is a symlink to `bash.real` or another bash: the link is
+///   replaced by the shim. A symlink to something else (e.g. dash) is left
+///   alone and reported as not shimmed.
+/// - `bin/bash` is missing: the shim is written anyway; it falls back to
+///   `/system/bin/sh` until a real bash is installed, and the next package
+///   install + this call turns that ELF into `bash.real`.
+///
+/// Returns true when `bin/bash` is the shim afterwards.
+pub fn ensure_bash_shim(prefix: &Path) -> Result<bool> {
+    let bin_dir = prefix.join("bin");
+    std::fs::create_dir_all(&bin_dir)?;
+    let bash = bin_dir.join("bash");
+    let real = bin_dir.join("bash.real");
+
+    match std::fs::symlink_metadata(&bash) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let target = std::fs::read_link(&bash).unwrap_or_default();
+            let target_name = target
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if target_name != "bash" && target_name != "bash.real" {
+                return Ok(false);
+            }
+            std::fs::remove_file(&bash)?;
+        }
+        Ok(_) if is_elf_file(&bash) => {
+            // Move the real bash aside. Rename within the same directory;
+            // fall back to copy+remove if the filesystem refuses.
+            if std::fs::rename(&bash, &real).is_err() {
+                std::fs::copy(&bash, &real)?;
+                std::fs::remove_file(&bash)?;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        Ok(_) if !is_bash_shim(&bash) => {
+            // Some other script/binary we do not recognise: do not clobber.
+            return Ok(false);
+        }
+        _ => {}
+    }
+    write_executable_atomic(&bash, BASH_SHIM_SCRIPT)?;
+    Ok(true)
+}
+
+/// Whether `$PREFIX/bin/bash` is currently the shim and the real bash ELF
+/// sits beside it — for the Settings shell diagnostic.
+pub fn bash_shim_status(prefix: &Path) -> (bool, bool) {
+    (
+        is_bash_shim(&prefix.join("bin/bash")),
+        is_elf_file(&prefix.join("bin/bash.real")),
+    )
 }
 
 /// Maximum file size eligible for in-memory prefix rewriting (256 MiB).
@@ -382,5 +512,71 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o755);
         }
+    }
+
+    fn fake_bash_elf(tag: u8) -> Vec<u8> {
+        let mut v = b"\x7fELF".to_vec();
+        v.extend_from_slice(&[tag; 64]);
+        v
+    }
+
+    #[test]
+    fn bash_shim_moves_elf_aside_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("bash"), fake_bash_elf(1)).unwrap();
+
+        assert!(ensure_bash_shim(dir.path()).unwrap());
+        assert_eq!(std::fs::read(bin.join("bash.real")).unwrap(), fake_bash_elf(1));
+        let shim = std::fs::read_to_string(bin.join("bash")).unwrap();
+        assert!(shim.starts_with("#!/system/bin/sh\n"));
+        assert!(shim.contains(BASH_SHIM_MARKER));
+        assert!(shim.contains("exec \"$PREFIX_DIR/bin/bash.real\" \"$@\""));
+        assert_eq!(bash_shim_status(dir.path()), (true, true));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(bin.join("bash")).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+        }
+
+        // Idempotent: second run keeps the same real bash.
+        assert!(ensure_bash_shim(dir.path()).unwrap());
+        assert_eq!(std::fs::read(bin.join("bash.real")).unwrap(), fake_bash_elf(1));
+    }
+
+    #[test]
+    fn bash_shim_recovers_after_pkg_overwrites_bash_with_new_elf() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("bash"), fake_bash_elf(1)).unwrap();
+        assert!(ensure_bash_shim(dir.path()).unwrap());
+
+        // pkg reinstall/update extracts a newer bash ELF over the shim.
+        std::fs::write(bin.join("bash"), fake_bash_elf(2)).unwrap();
+        assert!(ensure_bash_shim(dir.path()).unwrap());
+        assert_eq!(std::fs::read(bin.join("bash.real")).unwrap(), fake_bash_elf(2));
+        assert!(is_bash_shim(&bin.join("bash")));
+    }
+
+    #[test]
+    fn bash_shim_written_when_bash_missing_and_foreign_files_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(ensure_bash_shim(dir.path()).unwrap());
+        assert_eq!(bash_shim_status(dir.path()), (true, false));
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let bin2 = dir2.path().join("bin");
+        std::fs::create_dir_all(&bin2).unwrap();
+        std::fs::write(bin2.join("bash"), "#!/bin/sh\necho custom\n").unwrap();
+        assert!(!ensure_bash_shim(dir2.path()).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(bin2.join("bash")).unwrap(),
+            "#!/bin/sh\necho custom\n"
+        );
     }
 }

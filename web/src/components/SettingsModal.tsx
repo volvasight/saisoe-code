@@ -27,6 +27,7 @@ import {
   NineRouterStatus,
   NvidiaBackupStatus,
   ScannedModel,
+  ShellTestResult,
   OtaCheckResult,
   OtaProgressEvent,
   OtaStatus,
@@ -160,6 +161,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [info, setInfo] = useState<DaemonInfo | null>(null);
+  const [shellTest, setShellTest] = useState<ShellTestResult | null>(null);
+  const [shellTestBusy, setShellTestBusy] = useState(false);
+  const [shellTestErr, setShellTestErr] = useState("");
   const [claudeStatus, setClaudeStatus] = useState<NativeClaudeStatus | null>(null);
   const [agyStatus, setAgyStatus] = useState<NativeAgyStatus | null>(null);
   const [codexStatus, setCodexStatus] = useState<NativeCodexStatus | null>(null);
@@ -1543,6 +1547,61 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {tab === "system" && (
             <div className="settings-stack">
               <div className="engine-card">
+                <div className="engine-card-head">
+                  <div>
+                    <div className="engine-card-title">Diagnostics</div>
+                    <div className="engine-card-sub">
+                      Daemon v{shellTest?.daemon_version || info?.version || "—"} · Shell
+                      test runs bin/bash -lc 'echo ok; uname -a' the way engines spawn it
+                    </div>
+                  </div>
+                  <span className={`status-pill ${shellTest?.ok ? "ok" : ""}`}>
+                    {shellTest ? (shellTest.ok ? "Shell OK" : "Shell failed") : "Not tested"}
+                  </span>
+                </div>
+                <div className="engine-actions">
+                  <button
+                    type="button"
+                    className="btn-sm btn-secondary"
+                    disabled={shellTestBusy}
+                    onClick={async () => {
+                      setShellTestBusy(true);
+                      setShellTestErr("");
+                      try {
+                        setShellTest(await api.shellTest());
+                      } catch (e) {
+                        setShellTestErr(e instanceof Error ? e.message : String(e));
+                      } finally {
+                        setShellTestBusy(false);
+                      }
+                    }}
+                  >
+                    <TerminalSquare size={13} /> {shellTestBusy ? "Testing…" : "Shell test"}
+                  </button>
+                </div>
+                {shellTestErr && <div className="engine-note">{shellTestErr}</div>}
+                {shellTest && (
+                  <div className="engine-note">
+                    bash shim: {shellTest.bash_is_shim ? "installed" : "missing"} · real
+                    bash: {shellTest.bash_real_present ? "present" : "missing"} · exit{" "}
+                    {shellTest.exit_code ?? "—"}
+                    {shellTest.stdout && (
+                      <>
+                        <br />
+                        {shellTest.stdout}
+                      </>
+                    )}
+                    {shellTest.stderr && (
+                      <>
+                        <br />
+                        {shellTest.stderr}
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="engine-card">
                 <div className="secret-head">
                   <span>Appearance</span>
                 </div>
@@ -1565,9 +1624,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div>
                     <div className="engine-card-title">Updates</div>
                     <div className="engine-card-sub">
-                      App v{otaStatus?.app_version || info?.version || "1.4.3"} (build{" "}
+                      App v{otaStatus?.app_version || info?.version || "1.4.4"} (build{" "}
                       {otaStatus?.version_code ?? info?.version_code ?? 20}) · Web UI v
-                      {otaStatus?.web_version || info?.web_version || info?.version || "1.4.3"}
+                      {otaStatus?.web_version || info?.web_version || info?.version || "1.4.4"}
                       {otaStatus?.web_is_ota ? " (OTA)" : ""}
                     </div>
                   </div>

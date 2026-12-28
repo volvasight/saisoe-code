@@ -502,6 +502,17 @@ export interface NineRouterStatus {
   applied?: NineRouterApplyResult[];
 }
 
+export interface ShellTestResult {
+  ok: boolean;
+  daemon_version: string;
+  bash_path: string;
+  bash_is_shim: boolean;
+  bash_real_present: boolean;
+  exit_code: number | null;
+  stdout: string;
+  stderr: string;
+}
+
 export const api = {
   exchangeAuth: (token: string) =>
     req<{ ok: boolean }>("/api/auth/session", {
@@ -509,6 +520,8 @@ export const api = {
       body: JSON.stringify({ token }),
     }),
   getInfo: () => req<DaemonInfo>("/api/info"),
+  shellTest: () =>
+    req<ShellTestResult>("/api/system/shell-test", { method: "POST" }),
   listProjects: () => req<Project[]>("/api/projects"),
   createProject: (name: string, root_path: string, init_git: boolean) =>
     req<{ project: Project; worktree: Worktree }>("/api/projects", {

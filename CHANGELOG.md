@@ -4,6 +4,26 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.4] - 2026-12-28
+
+### Fixed
+- **bin/bash Shim**: v1.4.3 still failed on a real phone in brand-new
+  Claude and Codex sessions — Codex's own command log showed it spawning
+  `$PREFIX/bin/bash -lc ...` directly, ignoring `SHELL` /
+  `CLAUDE_CODE_SHELL`, and the real bash ELF cannot load without
+  `LD_LIBRARY_PATH=$PREFIX/lib` (its embedded RUNPATH points at the Termux
+  prefix). The fix no longer relies on environment variables: `$PREFIX/bin/bash`
+  is now a small system-shell shim that restores the prefix libraries and
+  execs the real bash, moved to `$PREFIX/bin/bash.real`. The daemon installs
+  it on every start and after every package install (a bash package update
+  extracting over the shim is re-shimmed), idempotently, without touching a
+  foreign `bin/bash`. Children inherit the restored `LD_LIBRARY_PATH`, so
+  other prefix binaries load too.
+- **Shell Diagnostic**: Settings → System now shows the daemon version and
+  a *Shell test* button that runs `bin/bash -lc 'echo ok; uname -a'` from
+  the daemon exactly the way engines spawn it, reporting shim/real-bash
+  status and output. Not yet re-tested on a phone.
+
 ## [1.4.3] - 2026-12-28
 
 ### Fixed

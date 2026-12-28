@@ -98,6 +98,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/health", get(health))
         .route("/api/auth/session", post(exchange_auth_cookie))
         .route("/api/info", get(get_info))
+        .route("/api/system/shell-test", post(shell_test))
         // Projects & Worktrees & Git
         .route("/api/projects", get(list_projects).post(create_project))
         .route("/api/projects/:id", delete(delete_project))
@@ -291,6 +292,54 @@ async fn get_info(
         "engines": saisoe_box::inspect_all_native_engines(&state.prefix_dir),
         "max_workers": max_workers,
         "secrets": state.secrets_status().await,
+    }))
+    .into_response()
+}
+
+/// Diagnostic: run `$PREFIX/bin/bash -lc 'echo ok; uname -a'` exactly the
+/// way engines spawn it — direct path, no `LD_LIBRARY_PATH` in the
+/// environment — so the bin/bash shim has to do the work itself. Lets the
+/// user verify the shell from Settings without starting an engine session.
+async fn shell_test(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    // Heal first, in case packages changed since daemon start.
+    let _ = saisoe_box::ensure_bash_shim(&state.prefix_dir);
+    let (shim, real) = saisoe_box::bash_shim_status(&state.prefix_dir);
+    let bash = state.prefix_dir.join("bin/bash");
+    let run = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::process::Command::new(&bash)
+            .args(["-lc", "echo ok; uname -a"])
+            .env_remove("LD_LIBRARY_PATH")
+            .env("PREFIX", &state.prefix_dir)
+            .output(),
+    )
+    .await;
+    let (ok, exit_code, stdout, stderr) = match run {
+        Ok(Ok(out)) => (
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("ok"),
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ),
+        Ok(Err(e)) => (false, None, String::new(), format!("spawn failed: {e}")),
+        Err(_) => (false, None, String::new(), "timed out after 10s".to_string()),
+    };
+    Json(json!({
+        "ok": ok,
+        "daemon_version": env!("CARGO_PKG_VERSION"),
+        "bash_path": bash,
+        "bash_is_shim": shim,
+        "bash_real_present": real,
+        "exit_code": exit_code,
+        "stdout": stdout,
+        "stderr": stderr,
     }))
     .into_response()
 }

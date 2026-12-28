@@ -1,6 +1,6 @@
 use anyhow::Result;
 use saisoe_box::{
-    bootstrap_prefix, parse_target_pkg, refresh_claude_native_wrapper,
+    bootstrap_prefix, ensure_bash_shim, parse_target_pkg, refresh_claude_native_wrapper,
     refresh_all_engine_wrappers, refresh_codex_native_wrapper, refresh_muse_native_wrapper,
     write_saisoe_shell_launcher, DEFAULT_SAISOE_PKG,
 };
@@ -97,6 +97,15 @@ async fn main() -> Result<()> {
         .or_else(|| std::env::var("PREFIX").ok().map(PathBuf::from))
         .unwrap_or_else(|| data_dir.join("usr"));
     let _ = bootstrap_prefix(&prefix_dir, &target_pkg);
+    // Engines spawn $PREFIX/bin/bash directly, ignoring SHELL, and the real
+    // bash ELF cannot load without LD_LIBRARY_PATH=$PREFIX/lib. Make
+    // bin/bash itself the shim (real ELF moves to bin/bash.real) so every
+    // spawn path works without relying on environment variables.
+    match ensure_bash_shim(&prefix_dir) {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!("bin/bash is not the SaIsoE shim; leaving it as found"),
+        Err(e) => tracing::warn!("could not install the bin/bash shim: {e:#}"),
+    }
     // Heal existing installs: engine Bash tools spawn $SHELL directly, and
     // the glibc wrappers unset LD_LIBRARY_PATH, so $PREFIX/bin/bash cannot
     // load. The launcher (system sh) restores it before exec'ing bash.

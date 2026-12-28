@@ -1,4 +1,4 @@
-use crate::prefix::{rewrite_file_bytes, rewrite_symlink_target};
+use crate::prefix::{ensure_bash_shim, rewrite_file_bytes, rewrite_symlink_target};
 use anyhow::{anyhow, Context, Result};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
@@ -648,6 +648,7 @@ impl PkgManager {
             if names.iter().any(|n| n == "clang") {
                 let _ = ensure_cc_symlink(&self.prefix);
             }
+            let _ = ensure_bash_shim(&self.prefix);
             on_log("All requested packages are already installed.".to_string());
             return Ok(Vec::new());
         }
@@ -736,6 +737,13 @@ impl PkgManager {
         }
         let _ = ensure_dns_files(&self.prefix);
         let _ = ensure_open_url_wrapper(&self.prefix, &self.target_pkg);
+        // A bash package extracted above overwrote the bin/bash shim with
+        // the real ELF; move it to bash.real and restore the shim.
+        match ensure_bash_shim(&self.prefix) {
+            Ok(true) => {}
+            Ok(false) => on_log("bin/bash left as found (not shimmed).".to_string()),
+            Err(e) => on_log(format!("Could not restore bin/bash shim: {e}")),
+        }
         self.save_installed(&installed_list)?;
         Ok(newly_installed)
     }
