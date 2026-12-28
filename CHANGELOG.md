@@ -4,6 +4,58 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.6] - 2026-12-28
+
+### Added
+- **MCP Tab**: Settings gains an MCP tab (Engines, Models, MCP, Skills,
+  Packages, System). Add an MCP server once — stdio (command/args/env) or
+  HTTP/SSE (URL/headers) — test the connection from the daemon
+  (initialize + tools/list, tool names shown), enable/disable, and it is
+  merged into every supported engine's config: Claude Code
+  (`~/.claude.json` mcpServers), Codex (`[mcp_servers.*]`), OpenCode and
+  Kilo (`mcp`), Qwen and AGY (`mcpServers`), OpenClaw (`mcp.servers`),
+  Hermes (`mcp_servers` in config.yaml). Your own config entries are
+  preserved; disabling or deleting removes exactly the managed entries.
+  Env/header values are stored in AndroidKeyStore and referenced by name
+  in engine configs, never written in plain text where the engine
+  supports references. Muse Code, Kimi, MiniMax, DeepSeek and ZCode
+  have no proven MCP config format yet and are shown as not yet
+  supported in the tab instead of being guessed. AGY's format follows
+  the Gemini-family settings file and is not yet proven on a phone.
+- **Skills Tab**: install a skill once from a GitHub URL (repo,
+  /tree/branch/path, or raw SKILL.md), a zip file, or a folder on the
+  phone. Skills are stored centrally (`~/.saisoe/skills`), validated
+  (SKILL.md required, symlinks/traversal/oversized trees refused, scripts
+  never executed), and spread to Claude Code, Codex, OpenCode, Qwen,
+  OpenClaw and Hermes skills folders. Enable/disable/delete updates every
+  engine; a folder you placed yourself is never overwritten. Kilo and
+  AGY skills folders are not yet proven and are shown as not yet
+  supported.
+- MCP configs and skill spread are re-synced on every daemon start, so
+  engines installed later pick them up. Tested in the emulator before
+  release (daemon API: MCP add/test/sync, skill install/spread/disable,
+  shell test); not yet tested on a phone with real engines.
+
+## [1.4.5] - 2026-12-28
+
+### Fixed
+- **Bash Shim Prefix Resolution**: v1.4.4's shim resolved its own prefix
+  with `dirname`, itself a prefix binary that cannot load before
+  `LD_LIBRARY_PATH` is restored — on a real phone `dirname` failed with
+  the same `libandroid-support.so` linker error, the prefix resolved
+  wrong, and the shim fell back to `/system/bin/sh` where prefix binaries
+  (`uname`, ...) still could not load. Every generated launcher/shim/
+  wrapper script (bin/bash shim, bin/saisoe/bash, bin/saisoe-shell, all
+  engine wrappers, the open-url wrapper) now resolves the prefix with
+  shell parameter expansion and `cd`/`pwd` builtins only — no external
+  command runs before `LD_LIBRARY_PATH` is set. Wrapper `mkdir` calls
+  that ran after `unset LD_LIBRARY_PATH` now restore it inline.
+- **Shell Diagnostic**: the Settings → System *Shell test* now runs with
+  a clean environment (no `PREFIX`, no `LD_LIBRARY_PATH`) and PATH
+  pointing at the prefix, and checks `uname`/`dirname` plus the restored
+  `LD_LIBRARY_PATH`, exactly the conditions engines spawn under. Not yet
+  re-tested on a phone.
+
 ## [1.4.4] - 2026-12-28
 
 ### Fixed

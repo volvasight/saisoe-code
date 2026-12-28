@@ -177,6 +177,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/nine-router/scan-models", post(scan_nine_router_models))
         .route("/api/nvidia-backup", get(get_nvidia_backup).post(update_nvidia_backup))
         .route("/api/nvidia-backup/scan-models", post(scan_nvidia_models))
+        // Shared MCP servers + skills for every engine
+        .route("/api/mcp", get(list_mcp).post(upsert_mcp))
+        .route("/api/mcp/:id", delete(delete_mcp))
+        .route("/api/mcp/:id/test", post(test_mcp))
+        .route("/api/skills", get(list_skills_handler).post(install_skill_handler).layer(DefaultBodyLimit::max(48 * 1024 * 1024)))
+        .route("/api/skills/:name", delete(delete_skill_handler))
+        .route("/api/skills/:name/toggle", post(toggle_skill_handler))
         // 9router -> NVIDIA NIM fallback proxy for engines
         .route("/proxy/v1/messages", post(crate::nvidia_proxy::proxy_messages))
         .route(
@@ -296,10 +303,14 @@ async fn get_info(
     .into_response()
 }
 
-/// Diagnostic: run `$PREFIX/bin/bash -lc 'echo ok; uname -a'` exactly the
-/// way engines spawn it — direct path, no `LD_LIBRARY_PATH` in the
-/// environment — so the bin/bash shim has to do the work itself. Lets the
-/// user verify the shell from Settings without starting an engine session.
+/// Diagnostic: run `$PREFIX/bin/bash -lc 'echo ok; uname -a; dirname /a/b;
+/// echo LD_LIBRARY_PATH=...'` exactly the way engines spawn it — direct
+/// path, clean environment (no `PREFIX`, no `LD_LIBRARY_PATH`), PATH
+/// pointing at the prefix so `uname`/`dirname` resolve to prefix binaries
+/// that only load if the shim restored `LD_LIBRARY_PATH`. The shim has to
+/// do all the work itself, including resolving the prefix from `$0` with
+/// shell builtins only. Lets the user verify the shell from Settings
+/// without starting an engine session.
 async fn shell_test(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -315,15 +326,26 @@ async fn shell_test(
     let run = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         tokio::process::Command::new(&bash)
-            .args(["-lc", "echo ok; uname -a"])
-            .env_remove("LD_LIBRARY_PATH")
-            .env("PREFIX", &state.prefix_dir)
+            .args([
+                "-lc",
+                "echo ok; uname -a; dirname /a/b; echo \"LD_LIBRARY_PATH=$LD_LIBRARY_PATH\"",
+            ])
+            .env_clear()
+            .env(
+                "PATH",
+                format!("{}/bin:/system/bin", state.prefix_dir.display()),
+            )
+            .env("HOME", state.prefix_dir.join("home"))
             .output(),
     )
     .await;
     let (ok, exit_code, stdout, stderr) = match run {
         Ok(Ok(out)) => (
-            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("ok"),
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout).contains("ok")
+                && String::from_utf8_lossy(&out.stdout).contains("/a\n")
+                && String::from_utf8_lossy(&out.stdout)
+                    .contains(&format!("{}/lib", state.prefix_dir.display())),
             out.status.code(),
             String::from_utf8_lossy(&out.stdout).trim().to_string(),
             String::from_utf8_lossy(&out.stderr).trim().to_string(),
@@ -3581,5 +3603,455 @@ async fn handle_ws_pty(socket: WebSocket, state: AppState, pty_id: String) {
                 }
             }
         }
+    }
+}
+
+// ---- Shared MCP servers + skills (Settings → MCP / Skills) ----
+
+async fn load_mcp_servers(state: &AppState) -> Vec<crate::mcp_skills::McpServer> {
+    state
+        .db
+        .get_setting(crate::mcp_skills::SETTING_MCP_SERVERS.into())
+        .await
+        .ok()
+        .flatten()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+async fn save_mcp_servers(
+    state: &AppState,
+    servers: &[crate::mcp_skills::McpServer],
+) -> Result<(), String> {
+    let text = serde_json::to_string(servers).map_err(|e| e.to_string())?;
+    state
+        .db
+        .set_setting(crate::mcp_skills::SETTING_MCP_SERVERS.into(), text)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Syncs enabled MCP servers into engine configs and records which names we
+/// manage, so disable/delete cleans up exactly our entries.
+async fn sync_mcp(state: &AppState, servers: &[crate::mcp_skills::McpServer]) -> Vec<crate::mcp_skills::SyncResult> {
+    let managed_prev: Vec<String> = state
+        .db
+        .get_setting(crate::mcp_skills::SETTING_MCP_MANAGED.into())
+        .await
+        .ok()
+        .flatten()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let results = crate::mcp_skills::sync_mcp_configs(&state.home_dir(), servers, &managed_prev);
+    let managed_now: Vec<String> = servers
+        .iter()
+        .filter(|s| s.enabled)
+        .map(|s| s.id.clone())
+        .collect();
+    if let Ok(text) = serde_json::to_string(&managed_now) {
+        let _ = state
+            .db
+            .set_setting(crate::mcp_skills::SETTING_MCP_MANAGED.into(), text)
+            .await;
+    }
+    results
+}
+
+async fn mcp_public(state: &AppState, servers: &[crate::mcp_skills::McpServer]) -> Value {
+    let secrets = state.secrets_snapshot().await;
+    let list: Vec<Value> = servers
+        .iter()
+        .map(|s| {
+            let env_configured: Vec<&String> = s
+                .env_names
+                .iter()
+                .filter(|n| {
+                    secrets
+                        .get(&crate::mcp_skills::env_secret_key(&s.id, n))
+                        .is_some_and(|v| !v.is_empty())
+                })
+                .collect();
+            let headers_configured: Vec<&String> = s
+                .header_names
+                .iter()
+                .filter(|n| {
+                    secrets
+                        .get(&crate::mcp_skills::hdr_secret_key(&s.id, n))
+                        .is_some_and(|v| !v.is_empty())
+                })
+                .collect();
+            json!({
+                "id": s.id,
+                "name": s.name,
+                "transport": s.transport,
+                "command": s.command,
+                "args": s.args,
+                "env_names": s.env_names,
+                "env_configured": env_configured,
+                "url": s.url,
+                "header_names": s.header_names,
+                "headers_configured": headers_configured,
+                "enabled": s.enabled,
+            })
+        })
+        .collect();
+    json!({
+        "servers": list,
+        "engines": crate::mcp_skills::ENGINE_SUPPORT,
+    })
+}
+
+/// Re-syncs MCP engine configs and re-spreads enabled skills on daemon
+/// start (fresh prefix, app update, engine installed later).
+pub async fn refresh_mcp_and_skills(state: &AppState) {
+    let servers = load_mcp_servers(state).await;
+    if !servers.is_empty() {
+        for applied in sync_mcp(state, &servers).await {
+            if !applied.ok {
+                tracing::warn!("MCP sync: {} config not applied: {}", applied.engine, applied.detail);
+            }
+        }
+    }
+    let home = state.home_dir();
+    for skill in crate::mcp_skills::list_skills(&home) {
+        let _ = crate::mcp_skills::spread_skill(&home, &skill.name, skill.enabled);
+    }
+}
+
+async fn list_mcp(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    let servers = load_mcp_servers(&state).await;
+    Json(mcp_public(&state, &servers).await).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct McpUpsertBody {
+    id: String,
+    name: String,
+    transport: String,
+    #[serde(default)]
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    /// Env values; empty string keeps the saved value, null deletes.
+    #[serde(default)]
+    env: HashMap<String, Option<String>>,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    headers: HashMap<String, Option<String>>,
+    #[serde(default = "default_true_body")]
+    enabled: bool,
+}
+
+fn default_true_body() -> bool {
+    true
+}
+
+async fn upsert_mcp(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<McpUpsertBody>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    let mut env_names: Vec<String> = body.env.keys().cloned().collect();
+    env_names.sort();
+    let mut header_names: Vec<String> = body.headers.keys().cloned().collect();
+    header_names.sort();
+    let server = crate::mcp_skills::McpServer {
+        id: body.id.trim().to_lowercase(),
+        name: body.name.trim().to_string(),
+        transport: body.transport.trim().to_string(),
+        command: body.command.trim().to_string(),
+        args: body.args,
+        env_names,
+        url: body.url.trim().to_string(),
+        header_names,
+        enabled: body.enabled,
+    };
+    if let Err(e) = crate::mcp_skills::validate_server(&server) {
+        return err_resp(StatusCode::BAD_REQUEST, e);
+    }
+    // Store secret values in the daemon secrets map (UI also saves them to
+    // the Android vault under the same keys). Never in the registry JSON.
+    {
+        let mut guard = state.secrets.write().await;
+        for (name, value) in &body.env {
+            let key = crate::mcp_skills::env_secret_key(&server.id, name);
+            match value {
+                Some(v) if !v.is_empty() => {
+                    guard.insert(key, v.clone());
+                }
+                Some(_) => {} // empty = keep saved
+                None => {
+                    guard.remove(&key);
+                }
+            }
+        }
+        for (name, value) in &body.headers {
+            let key = crate::mcp_skills::hdr_secret_key(&server.id, name);
+            match value {
+                Some(v) if !v.is_empty() => {
+                    guard.insert(key, v.clone());
+                }
+                Some(_) => {}
+                None => {
+                    guard.remove(&key);
+                }
+            }
+        }
+    }
+    let mut servers = load_mcp_servers(&state).await;
+    match servers.iter_mut().find(|s| s.id == server.id) {
+        Some(slot) => *slot = server,
+        None => servers.push(server),
+    }
+    if let Err(e) = save_mcp_servers(&state, &servers).await {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    let sync = sync_mcp(&state, &servers).await;
+    let mut out = mcp_public(&state, &servers).await;
+    out["sync"] = json!(sync);
+    Json(out).into_response()
+}
+
+async fn delete_mcp(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    let mut servers = load_mcp_servers(&state).await;
+    let before = servers.len();
+    servers.retain(|s| s.id != id);
+    if servers.len() == before {
+        return err_resp(StatusCode::NOT_FOUND, "MCP server not found");
+    }
+    {
+        let mut guard = state.secrets.write().await;
+        guard.retain(|k, _| {
+            !k.starts_with(&format!("{}{id}__", crate::mcp_skills::ENV_SECRET_PREFIX))
+                && !k.starts_with(&format!("{}{id}__", crate::mcp_skills::HDR_SECRET_PREFIX))
+        });
+    }
+    if let Err(e) = save_mcp_servers(&state, &servers).await {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    let sync = sync_mcp(&state, &servers).await;
+    let mut out = mcp_public(&state, &servers).await;
+    out["sync"] = json!(sync);
+    Json(out).into_response()
+}
+
+async fn test_mcp(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    let servers = load_mcp_servers(&state).await;
+    let Some(server) = servers.iter().find(|s| s.id == id) else {
+        return err_resp(StatusCode::NOT_FOUND, "MCP server not found");
+    };
+    let secrets = state.secrets_snapshot().await;
+    let env_values: HashMap<String, String> = server
+        .env_names
+        .iter()
+        .filter_map(|n| {
+            secrets
+                .get(&crate::mcp_skills::env_secret_key(&server.id, n))
+                .map(|v| (n.clone(), v.clone()))
+        })
+        .collect();
+    let header_values: HashMap<String, String> = server
+        .header_names
+        .iter()
+        .filter_map(|n| {
+            secrets
+                .get(&crate::mcp_skills::hdr_secret_key(&server.id, n))
+                .map(|v| (n.clone(), v.clone()))
+        })
+        .collect();
+    let result = crate::mcp_skills::test_mcp_server(
+        server,
+        &env_values,
+        &header_values,
+        &state.home_dir(),
+        &state.prefix_dir,
+    )
+    .await;
+    Json(json!(result)).into_response()
+}
+
+async fn list_skills_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    Json(json!({
+        "skills": crate::mcp_skills::list_skills(&state.home_dir()),
+        "engines": crate::mcp_skills::ENGINE_SUPPORT,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct SkillInstallBody {
+    /// "github" | "zip" | "folder"
+    source_type: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    path: String,
+    /// Base64 zip contents for source_type=zip.
+    #[serde(default)]
+    zip_base64: String,
+    #[serde(default)]
+    name: String,
+}
+
+fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    fn val(c: u8) -> Result<u32, String> {
+        match c {
+            b'A'..=b'Z' => Ok((c - b'A') as u32),
+            b'a'..=b'z' => Ok((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Ok((c - b'0' + 52) as u32),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("invalid base64".to_string()),
+        }
+    }
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for chunk in clean.chunks(4) {
+        if chunk.len() < 2 {
+            return Err("invalid base64".into());
+        }
+        let pad = chunk.iter().filter(|b| **b == b'=').count();
+        let mut acc: u32 = 0;
+        for (i, b) in chunk.iter().enumerate() {
+            let v = if *b == b'=' { 0 } else { val(*b)? };
+            acc |= v << (18 - 6 * i);
+        }
+        out.push((acc >> 16) as u8);
+        if pad < 2 && chunk.len() > 2 {
+            out.push((acc >> 8) as u8);
+        }
+        if pad < 1 && chunk.len() > 3 {
+            out.push(acc as u8);
+        }
+    }
+    Ok(out)
+}
+
+async fn install_skill_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<SkillInstallBody>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    let home = state.home_dir();
+    let name_override = if body.name.trim().is_empty() {
+        None
+    } else {
+        Some(body.name.trim())
+    };
+    let outcome = match body.source_type.as_str() {
+        "github" => {
+            crate::mcp_skills::install_skill_from_github(&home, body.url.trim(), name_override)
+                .await
+        }
+        "zip" => match base64_decode(&body.zip_base64) {
+            Ok(bytes) => crate::mcp_skills::install_skill_from_zip(&home, &bytes, name_override),
+            Err(e) => Err(e),
+        },
+        "folder" => crate::mcp_skills::install_skill_from_folder(
+            &home,
+            &PathBuf::from(body.path.trim()),
+            name_override,
+        ),
+        other => Err(format!("unknown source_type {other}")),
+    };
+    match outcome {
+        Ok(meta) => {
+            let spread = crate::mcp_skills::spread_skill(&home, &meta.name, true);
+            Json(json!({
+                "skill": meta,
+                "spread": spread,
+                "skills": crate::mcp_skills::list_skills(&home),
+                "engines": crate::mcp_skills::ENGINE_SUPPORT,
+            }))
+            .into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SkillToggleBody {
+    enabled: bool,
+}
+
+async fn toggle_skill_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    AxumPath(name): AxumPath<String>,
+    Json(body): Json<SkillToggleBody>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    let home = state.home_dir();
+    match crate::mcp_skills::set_skill_enabled(&home, &name, body.enabled) {
+        Ok(spread) => Json(json!({
+            "spread": spread,
+            "skills": crate::mcp_skills::list_skills(&home),
+            "engines": crate::mcp_skills::ENGINE_SUPPORT,
+        }))
+        .into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn delete_skill_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    let home = state.home_dir();
+    match crate::mcp_skills::delete_skill(&home, &name) {
+        Ok(spread) => Json(json!({
+            "spread": spread,
+            "skills": crate::mcp_skills::list_skills(&home),
+            "engines": crate::mcp_skills::ENGINE_SUPPORT,
+        }))
+        .into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
 }

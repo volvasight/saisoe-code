@@ -343,6 +343,16 @@ impl AppState {
                 initial_secrets.insert("OLLAMA_BASE_URL".into(), host);
             }
         }
+        // MCP env/header values saved in the Android vault return as daemon
+        // env (MCPENV_<id>__<NAME> / MCPHDR_<id>__<NAME>).
+        for (key, value) in std::env::vars() {
+            if (key.starts_with(crate::mcp_skills::ENV_SECRET_PREFIX)
+                || key.starts_with(crate::mcp_skills::HDR_SECRET_PREFIX))
+                && !value.trim().is_empty()
+            {
+                initial_secrets.insert(key, value);
+            }
+        }
         let (event_tx, _) = broadcast::channel(1024);
         Self {
             db,
@@ -551,6 +561,39 @@ impl AppState {
         for (k, v) in secrets.iter() {
             if !v.is_empty() && secret_keys.contains(&k.as_str()) {
                 env.push((k.clone(), v.clone()));
+            }
+        }
+        // MCP env/header values: engine configs reference them by name
+        // (${NAME} / env_vars / {env:NAME}), so engine processes need the
+        // real values in their environment. Only for engines with MCP sync.
+        if kind.is_some_and(|k| {
+            matches!(
+                k,
+                AgentKind::ClaudeBridge
+                    | AgentKind::CodexCli
+                    | AgentKind::OpenCodeAcp
+                    | AgentKind::KiloCli
+                    | AgentKind::QwenCli
+                    | AgentKind::OpenClawCli
+                    | AgentKind::HermesCli
+                    | AgentKind::AgyCli
+            )
+        }) {
+            for (k, v) in secrets.iter() {
+                if v.is_empty() {
+                    continue;
+                }
+                let name = k
+                    .strip_prefix(crate::mcp_skills::ENV_SECRET_PREFIX)
+                    .or_else(|| k.strip_prefix(crate::mcp_skills::HDR_SECRET_PREFIX))
+                    .and_then(|rest| rest.split_once("__"))
+                    .map(|(_, name)| name);
+                if let Some(name) = name {
+                    match env.iter_mut().find(|(ek, _)| ek == name) {
+                        Some(slot) => slot.1 = v.clone(),
+                        None => env.push((name.to_string(), v.clone())),
+                    }
+                }
             }
         }
         if let Some(kind) = kind {

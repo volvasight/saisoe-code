@@ -6,7 +6,9 @@ import {
   Download,
   Layers,
   Package,
+  Plug,
   RefreshCw,
+  Sparkles,
   SlidersHorizontal,
   TerminalSquare,
   Trash2,
@@ -23,11 +25,15 @@ import {
   NativeAgyStatus,
   NativeClaudeStatus,
   NativeCodexStatus,
+  McpListResult,
+  McpServerInfo,
+  McpTestResult,
   NativeEngineStatus,
   NineRouterStatus,
   NvidiaBackupStatus,
   ScannedModel,
   ShellTestResult,
+  SkillListResult,
   OtaCheckResult,
   OtaProgressEvent,
   OtaStatus,
@@ -39,7 +45,7 @@ import {
 } from "../api/client";
 import { FLAGSHIP_ENGINE_IDS } from "../api/engines";
 
-export type SettingsTab = "engines" | "models" | "packages" | "system";
+export type SettingsTab = "engines" | "models" | "mcp" | "skills" | "packages" | "system";
 
 interface SettingsModalProps {
   initialTab?: SettingsTab;
@@ -195,6 +201,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [nvidiaMsg, setNvidiaMsg] = useState("");
   const [nvidiaErr, setNvidiaErr] = useState("");
   const [nvidiaScan, setNvidiaScan] = useState<ModelScanState>(emptyScan);
+
+  const [mcpData, setMcpData] = useState<McpListResult | null>(null);
+  const [mcpMsg, setMcpMsg] = useState("");
+  const [mcpErr, setMcpErr] = useState("");
+  const [mcpBusy, setMcpBusy] = useState(false);
+  const [mcpTests, setMcpTests] = useState<Record<string, McpTestResult | "busy">>({});
+  const [mcpForm, setMcpForm] = useState({
+    id: "", name: "", transport: "stdio" as "stdio" | "http",
+    command: "", args: "", env: "", url: "", headers: "",
+  });
+  const [skillData, setSkillData] = useState<SkillListResult | null>(null);
+  const [skillMsg, setSkillMsg] = useState("");
+  const [skillErr, setSkillErr] = useState("");
+  const [skillBusy, setSkillBusy] = useState(false);
+  const [skillSource, setSkillSource] = useState<"github" | "zip" | "folder">("github");
+  const [skillUrl, setSkillUrl] = useState("");
+  const [skillPath, setSkillPath] = useState("");
+  const [skillName, setSkillName] = useState("");
 
   const [presets, setPresets] = useState<PkgPreset[]>([]);
   const [installed, setInstalled] = useState<InstalledPkg[]>([]);
@@ -392,6 +416,177 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setEnginesList(engs);
     } catch (e: unknown) {
       setPkgMsg(e instanceof Error ? e.message : "Failed to refresh engine status");
+    }
+  };
+
+  // ---- MCP + Skills (shared by every engine) ----
+  useEffect(() => {
+    if (tab === "mcp" && !mcpData) {
+      api.listMcp().then(setMcpData).catch((e: unknown) =>
+        setMcpErr(e instanceof Error ? e.message : "Failed loading MCP servers")
+      );
+    }
+    if (tab === "skills" && !skillData) {
+      api.listSkills().then(setSkillData).catch((e: unknown) =>
+        setSkillErr(e instanceof Error ? e.message : "Failed loading skills")
+      );
+    }
+  }, [tab, mcpData, skillData]);
+
+  const parseKeyValues = (text: string): Record<string, string> => {
+    const out: Record<string, string> = {};
+    for (const line of text.split("\n")) {
+      const t = line.trim();
+      if (!t) continue;
+      const eq = t.indexOf("=");
+      if (eq > 0) out[t.slice(0, eq).trim()] = t.slice(eq + 1).trim();
+      else out[t] = "";
+    }
+    return out;
+  };
+
+  const saveMcpServer = async () => {
+    setMcpBusy(true);
+    setMcpErr("");
+    setMcpMsg("");
+    try {
+      const id = mcpForm.id.trim().toLowerCase();
+      const env = parseKeyValues(mcpForm.env);
+      const headers = parseKeyValues(mcpForm.headers);
+      // Secret values go to the AndroidKeyStore vault under the same keys
+      // the daemon uses, so they survive restarts.
+      for (const [k, v] of Object.entries(env)) {
+        if (v) saveHostSecret(`MCPENV_${id}__${k}`, v);
+      }
+      for (const [k, v] of Object.entries(headers)) {
+        if (v) saveHostSecret(`MCPHDR_${id}__${k}`, v);
+      }
+      const res = await api.upsertMcp({
+        id,
+        name: mcpForm.name.trim() || id,
+        transport: mcpForm.transport,
+        command: mcpForm.command.trim(),
+        args: mcpForm.args.trim() ? mcpForm.args.trim().split(/\s+/) : [],
+        env,
+        url: mcpForm.url.trim(),
+        headers,
+        enabled: true,
+      });
+      setMcpData(res);
+      const failed = (res.sync || []).filter((s) => !s.ok);
+      setMcpMsg(
+        failed.length
+          ? `Saved. Sync failed for ${failed.map((f) => f.engine).join(", ")}: ${failed[0].detail}`
+          : "Saved and synced to every supported engine."
+      );
+      setMcpForm({ id: "", name: "", transport: "stdio", command: "", args: "", env: "", url: "", headers: "" });
+    } catch (e: unknown) {
+      setMcpErr(e instanceof Error ? e.message : "Failed saving MCP server");
+    } finally {
+      setMcpBusy(false);
+    }
+  };
+
+  const toggleMcpServer = async (s: McpServerInfo) => {
+    setMcpErr("");
+    try {
+      const env: Record<string, string> = {};
+      for (const n of s.env_names) env[n] = "";
+      const headers: Record<string, string> = {};
+      for (const n of s.header_names) headers[n] = "";
+      const res = await api.upsertMcp({
+        id: s.id, name: s.name, transport: s.transport,
+        command: s.command, args: s.args, env, url: s.url, headers,
+        enabled: !s.enabled,
+      });
+      setMcpData(res);
+    } catch (e: unknown) {
+      setMcpErr(e instanceof Error ? e.message : "Failed toggling MCP server");
+    }
+  };
+
+  const deleteMcpServer = async (s: McpServerInfo) => {
+    setMcpErr("");
+    try {
+      for (const n of s.env_names) deleteHostSecret(`MCPENV_${s.id}__${n}`);
+      for (const n of s.header_names) deleteHostSecret(`MCPHDR_${s.id}__${n}`);
+      setMcpData(await api.deleteMcp(s.id));
+      setMcpMsg(`${s.name} removed from every engine.`);
+    } catch (e: unknown) {
+      setMcpErr(e instanceof Error ? e.message : "Failed deleting MCP server");
+    }
+  };
+
+  const testMcpServer = async (s: McpServerInfo) => {
+    setMcpTests((t) => ({ ...t, [s.id]: "busy" }));
+    try {
+      const res = await api.testMcp(s.id);
+      setMcpTests((t) => ({ ...t, [s.id]: res }));
+    } catch (e: unknown) {
+      setMcpTests((t) => ({
+        ...t,
+        [s.id]: { ok: false, tools: [], error: e instanceof Error ? e.message : "Test failed" },
+      }));
+    }
+  };
+
+  const installSkill = async (zipBase64?: string) => {
+    setSkillBusy(true);
+    setSkillErr("");
+    setSkillMsg("");
+    try {
+      const res = await api.installSkill({
+        source_type: skillSource,
+        url: skillUrl.trim(),
+        path: skillPath.trim(),
+        zip_base64: zipBase64 || "",
+        name: skillName.trim(),
+      });
+      setSkillData(res);
+      const failed = (res.spread || []).filter((s) => !s.ok);
+      setSkillMsg(
+        failed.length
+          ? `Installed. Spread failed for ${failed.map((f) => f.engine).join(", ")}: ${failed[0].detail}`
+          : "Skill installed and spread to every supported engine."
+      );
+      setSkillUrl("");
+      setSkillPath("");
+      setSkillName("");
+    } catch (e: unknown) {
+      setSkillErr(e instanceof Error ? e.message : "Failed installing skill");
+    } finally {
+      setSkillBusy(false);
+    }
+  };
+
+  const onSkillZipFile = (file: File | null) => {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || "");
+      const base64 = result.includes(",") ? result.split(",", 2)[1] : result;
+      void installSkill(base64);
+    };
+    reader.onerror = () => setSkillErr("Could not read the zip file");
+    reader.readAsDataURL(file);
+  };
+
+  const toggleSkill = async (name: string, enabled: boolean) => {
+    setSkillErr("");
+    try {
+      setSkillData(await api.toggleSkill(name, enabled));
+    } catch (e: unknown) {
+      setSkillErr(e instanceof Error ? e.message : "Failed toggling skill");
+    }
+  };
+
+  const deleteSkill = async (name: string) => {
+    setSkillErr("");
+    try {
+      setSkillData(await api.deleteSkill(name));
+      setSkillMsg(`${name} removed from every engine.`);
+    } catch (e: unknown) {
+      setSkillErr(e instanceof Error ? e.message : "Failed deleting skill");
     }
   };
 
@@ -750,6 +945,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             onClick={() => setTab("models")}
           >
             <Layers size={14} /> Models
+          </button>
+          <button
+            className={tab === "mcp" ? "active" : ""}
+            onClick={() => setTab("mcp")}
+          >
+            <Plug size={14} /> MCP
+          </button>
+          <button
+            className={tab === "skills" ? "active" : ""}
+            onClick={() => setTab("skills")}
+          >
+            <Sparkles size={14} /> Skills
           </button>
           <button
             className={tab === "packages" ? "active" : ""}
@@ -1470,6 +1677,385 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           )}
 
+          {tab === "mcp" && (
+            <div className="settings-stack">
+              <p className="modal-desc">
+                Add an MCP server once — it is merged into every supported
+                engine's config (Claude Code, Codex, OpenCode, Kilo, Qwen,
+                OpenClaw, Hermes, AGY), keeping your own entries. Env/header
+                values are stored in AndroidKeyStore and referenced by name in
+                engine configs, never written in plain text where the engine
+                supports references. Engines without a proven MCP config
+                format are listed below as not yet supported.
+              </p>
+              {mcpMsg && <div className="inspector-banner">{mcpMsg}</div>}
+              {mcpErr && <div className="error-banner">{mcpErr}</div>}
+              <div className="settings-group">
+                {(mcpData?.servers || []).map((s) => {
+                  const test = mcpTests[s.id];
+                  return (
+                    <div key={s.id} className="provider-row">
+                      <div className="provider-meta">
+                        <div className="provider-title-line">
+                          <span className="provider-name">{s.name}</span>
+                          <span className={`status-pill ${s.enabled ? "ok" : ""}`}>
+                            {s.enabled ? "Enabled" : "Disabled"}
+                          </span>
+                        </div>
+                        <span className="provider-desc mono">
+                          {s.transport === "http"
+                            ? s.url
+                            : `${s.command} ${s.args.join(" ")}`.trim()}
+                        </span>
+                        {test && test !== "busy" && (
+                          <span className="provider-desc">
+                            {test.ok
+                              ? `Test OK — tools: ${test.tools.join(", ") || "(none)"}`
+                              : `Test failed: ${test.error}`}
+                          </span>
+                        )}
+                      </div>
+                      <div className="secret-input-row">
+                        <button
+                          type="button"
+                          className="btn-sm btn-secondary"
+                          disabled={test === "busy"}
+                          onClick={() => void testMcpServer(s)}
+                        >
+                          {test === "busy" ? "Testing…" : "Test"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-sm btn-secondary"
+                          onClick={() => void toggleMcpServer(s)}
+                        >
+                          {s.enabled ? "Disable" : "Enable"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-sm btn-secondary"
+                          onClick={() => void deleteMcpServer(s)}
+                        >
+                          <Trash2 size={12} /> Delete
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+                {mcpData && mcpData.servers.length === 0 && (
+                  <div className="provider-row">
+                    <span className="provider-desc">No MCP servers yet. Add one below.</span>
+                  </div>
+                )}
+              </div>
+              <div className="section-split-head">
+                <span className="section-label">Add MCP server</span>
+              </div>
+              <div className="settings-group">
+                <div className="provider-row">
+                  <div className="provider-meta">
+                    <span className="provider-name">ID / name</span>
+                    <span className="provider-desc">ID: lowercase letters, digits, - or _</span>
+                  </div>
+                  <div className="secret-input-row">
+                    <input
+                      type="text"
+                      placeholder="my-server"
+                      value={mcpForm.id}
+                      onChange={(e) => setMcpForm((f) => ({ ...f, id: e.target.value }))}
+                    />
+                    <input
+                      type="text"
+                      placeholder="Display name"
+                      value={mcpForm.name}
+                      onChange={(e) => setMcpForm((f) => ({ ...f, name: e.target.value }))}
+                    />
+                  </div>
+                </div>
+                <div className="provider-row">
+                  <div className="provider-meta">
+                    <span className="provider-name">Transport</span>
+                  </div>
+                  <div className="secret-input-row">
+                    <button
+                      type="button"
+                      className={`btn-sm ${mcpForm.transport === "stdio" ? "btn-primary" : "btn-secondary"}`}
+                      onClick={() => setMcpForm((f) => ({ ...f, transport: "stdio" }))}
+                    >
+                      stdio (command)
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn-sm ${mcpForm.transport === "http" ? "btn-primary" : "btn-secondary"}`}
+                      onClick={() => setMcpForm((f) => ({ ...f, transport: "http" }))}
+                    >
+                      HTTP / SSE (URL)
+                    </button>
+                  </div>
+                </div>
+                {mcpForm.transport === "stdio" ? (
+                  <>
+                    <div className="provider-row">
+                      <div className="provider-meta">
+                        <span className="provider-name">Command / args</span>
+                        <span className="provider-desc">e.g. npx with args -y @modelcontextprotocol/server-filesystem /sdcard</span>
+                      </div>
+                      <div className="secret-input-row">
+                        <input
+                          type="text"
+                          placeholder="command"
+                          value={mcpForm.command}
+                          onChange={(e) => setMcpForm((f) => ({ ...f, command: e.target.value }))}
+                        />
+                        <input
+                          type="text"
+                          placeholder="args (space separated)"
+                          value={mcpForm.args}
+                          onChange={(e) => setMcpForm((f) => ({ ...f, args: e.target.value }))}
+                        />
+                      </div>
+                    </div>
+                    <div className="provider-row">
+                      <div className="provider-meta">
+                        <span className="provider-name">Environment</span>
+                        <span className="provider-desc">One NAME=value per line; values go to the vault</span>
+                      </div>
+                      <div className="secret-input-row">
+                        <textarea
+                          placeholder={"MY_API_KEY=…"}
+                          value={mcpForm.env}
+                          onChange={(e) => setMcpForm((f) => ({ ...f, env: e.target.value }))}
+                          rows={3}
+                        />
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="provider-row">
+                      <div className="provider-meta">
+                        <span className="provider-name">URL</span>
+                      </div>
+                      <div className="secret-input-row">
+                        <input
+                          type="text"
+                          placeholder="https://example.com/mcp"
+                          value={mcpForm.url}
+                          onChange={(e) => setMcpForm((f) => ({ ...f, url: e.target.value }))}
+                        />
+                      </div>
+                    </div>
+                    <div className="provider-row">
+                      <div className="provider-meta">
+                        <span className="provider-name">Headers</span>
+                        <span className="provider-desc">One Name=value per line; values go to the vault</span>
+                      </div>
+                      <div className="secret-input-row">
+                        <textarea
+                          placeholder={"Authorization=Bearer …"}
+                          value={mcpForm.headers}
+                          onChange={(e) => setMcpForm((f) => ({ ...f, headers: e.target.value }))}
+                          rows={3}
+                        />
+                      </div>
+                    </div>
+                  </>
+                )}
+                <div className="provider-row">
+                  <div className="secret-input-row">
+                    <button
+                      type="button"
+                      className="btn-sm btn-primary"
+                      disabled={mcpBusy || !mcpForm.id.trim()}
+                      onClick={() => void saveMcpServer()}
+                    >
+                      {mcpBusy ? "Saving…" : "Save & sync to engines"}
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div className="section-split-head">
+                <span className="section-label">Engine support</span>
+              </div>
+              <div className="settings-group">
+                {(mcpData?.engines || []).map((e) => (
+                  <div key={e.id} className="provider-row compact">
+                    <div>
+                      <span className="provider-name">{e.label}</span>{" "}
+                      <span className={`status-pill ${e.mcp ? "ok" : ""}`}>
+                        {e.mcp ? "MCP synced" : "Not yet supported"}
+                      </span>
+                      <div className="preset-desc">{e.note}</div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {tab === "skills" && (
+            <div className="settings-stack">
+              <p className="modal-desc">
+                Install a skill once — it is stored centrally and spread to
+                every supported engine's skills folder (Claude Code, Codex,
+                OpenCode, Qwen, OpenClaw, Hermes). Skill scripts are never
+                executed by SaIsoE Code; engines only read them. Engines
+                without a proven skills folder are listed below as not yet
+                supported.
+              </p>
+              {skillMsg && <div className="inspector-banner">{skillMsg}</div>}
+              {skillErr && <div className="error-banner">{skillErr}</div>}
+              <div className="settings-group">
+                {(skillData?.skills || []).map((s) => (
+                  <div key={s.name} className="provider-row">
+                    <div className="provider-meta">
+                      <div className="provider-title-line">
+                        <span className="provider-name">{s.name}</span>
+                        <span className={`status-pill ${s.enabled ? "ok" : ""}`}>
+                          {s.enabled ? "Enabled" : "Disabled"}
+                        </span>
+                      </div>
+                      {s.description && <span className="provider-desc">{s.description}</span>}
+                      <span className="provider-desc">
+                        {s.engines
+                          .map((e) => `${e.engine}: ${e.detail}`)
+                          .join(" · ")}
+                      </span>
+                      {s.source && <span className="provider-desc mono">{s.source}</span>}
+                    </div>
+                    <div className="secret-input-row">
+                      <button
+                        type="button"
+                        className="btn-sm btn-secondary"
+                        onClick={() => void toggleSkill(s.name, !s.enabled)}
+                      >
+                        {s.enabled ? "Disable" : "Enable"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-sm btn-secondary"
+                        onClick={() => void deleteSkill(s.name)}
+                      >
+                        <Trash2 size={12} /> Delete
+                      </button>
+                    </div>
+                  </div>
+                ))}
+                {skillData && skillData.skills.length === 0 && (
+                  <div className="provider-row">
+                    <span className="provider-desc">No skills yet. Install one below.</span>
+                  </div>
+                )}
+              </div>
+              <div className="section-split-head">
+                <span className="section-label">Install skill</span>
+              </div>
+              <div className="settings-group">
+                <div className="provider-row">
+                  <div className="provider-meta">
+                    <span className="provider-name">Source</span>
+                  </div>
+                  <div className="secret-input-row">
+                    {(["github", "zip", "folder"] as const).map((src) => (
+                      <button
+                        key={src}
+                        type="button"
+                        className={`btn-sm ${skillSource === src ? "btn-primary" : "btn-secondary"}`}
+                        onClick={() => setSkillSource(src)}
+                      >
+                        {src === "github" ? "GitHub URL" : src === "zip" ? "Zip file" : "Folder on phone"}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                {skillSource === "github" && (
+                  <div className="provider-row">
+                    <div className="provider-meta">
+                      <span className="provider-name">GitHub URL</span>
+                      <span className="provider-desc">
+                        Repo, /tree/branch/path, or raw SKILL.md URL
+                      </span>
+                    </div>
+                    <div className="secret-input-row">
+                      <input
+                        type="text"
+                        placeholder="https://github.com/owner/repo/tree/main/my-skill"
+                        value={skillUrl}
+                        onChange={(e) => setSkillUrl(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                )}
+                {skillSource === "folder" && (
+                  <div className="provider-row">
+                    <div className="provider-meta">
+                      <span className="provider-name">Folder path</span>
+                      <span className="provider-desc">Folder containing SKILL.md</span>
+                    </div>
+                    <div className="secret-input-row">
+                      <input
+                        type="text"
+                        placeholder="/storage/emulated/0/my-skill"
+                        value={skillPath}
+                        onChange={(e) => setSkillPath(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                )}
+                <div className="provider-row">
+                  <div className="provider-meta">
+                    <span className="provider-name">Name (optional)</span>
+                    <span className="provider-desc">Defaults to the SKILL.md name</span>
+                  </div>
+                  <div className="secret-input-row">
+                    <input
+                      type="text"
+                      placeholder="my-skill"
+                      value={skillName}
+                      onChange={(e) => setSkillName(e.target.value)}
+                    />
+                    {skillSource === "zip" ? (
+                      <label className="btn-sm btn-primary">
+                        {skillBusy ? "Installing…" : "Choose zip"}
+                        <input
+                          type="file"
+                          accept=".zip"
+                          style={{ display: "none" }}
+                          onChange={(e) => onSkillZipFile(e.target.files?.[0] || null)}
+                        />
+                      </label>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn-sm btn-primary"
+                        disabled={skillBusy}
+                        onClick={() => void installSkill()}
+                      >
+                        {skillBusy ? "Installing…" : "Install & spread"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+              <div className="section-split-head">
+                <span className="section-label">Engine support</span>
+              </div>
+              <div className="settings-group">
+                {(skillData?.engines || []).map((e) => (
+                  <div key={e.id} className="provider-row compact">
+                    <div>
+                      <span className="provider-name">{e.label}</span>{" "}
+                      <span className={`status-pill ${e.skills ? "ok" : ""}`}>
+                        {e.skills ? "Skills spread" : "Not yet supported"}
+                      </span>
+                      <div className="preset-desc">{e.note}</div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {tab === "packages" && (
             <div className="settings-stack">
               <p className="modal-desc">
@@ -1552,7 +2138,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div className="engine-card-title">Diagnostics</div>
                     <div className="engine-card-sub">
                       Daemon v{shellTest?.daemon_version || info?.version || "—"} · Shell
-                      test runs bin/bash -lc 'echo ok; uname -a' the way engines spawn it
+                      test runs bin/bash -lc 'echo ok; uname -a; dirname /a/b' with a clean environment, the way engines spawn it
                     </div>
                   </div>
                   <span className={`status-pill ${shellTest?.ok ? "ok" : ""}`}>

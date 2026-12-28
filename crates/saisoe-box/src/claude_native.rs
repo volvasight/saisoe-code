@@ -135,9 +135,10 @@ pub fn write_claude_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<Pa
         "#!/bin/sh".to_string()
     };
 
+    let prefix_snippet = crate::prefix::prefix_dir_snippet("..");
     let script = format!(
         "{shebang}\n\
-         PREFIX_DIR=\"${{PREFIX:-$(cd \"$(dirname \"$0\")/..\" && pwd)}}\"\n\
+         {prefix_snippet}\
          HOME_DIR=\"${{HOME:-$PREFIX_DIR/home}}\"\n\
          CLAUDE_ELF=\"$HOME_DIR/.local/share/claude/current\"\n\
          if [ ! -x \"$CLAUDE_ELF\" ]; then\n\
@@ -175,7 +176,7 @@ pub fn write_claude_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<Pa
          if [ -x \"$PREFIX_DIR/bin/rg\" ]; then\n\
            export USE_BUILTIN_RIPGREP=\"${{USE_BUILTIN_RIPGREP:-0}}\"\n\
          fi\n\
-         mkdir -p \"$TMPDIR\" 2>/dev/null || true\n\
+         LD_LIBRARY_PATH=\"$PREFIX_DIR/lib\" mkdir -p \"$TMPDIR\" 2>/dev/null || true\n\
          if [ -x \"$PREFIX_DIR/glibc/lib/ld-linux-aarch64.so.1\" ]; then\n\
            exec \"$PREFIX_DIR/glibc/lib/ld-linux-aarch64.so.1\" --library-path \"$PREFIX_DIR/glibc/lib\" \"$CLAUDE_ELF\" \"$@\"\n\
          elif [ -x \"/lib64/ld-linux-x86-64.so.2\" ]; then\n\
@@ -204,9 +205,10 @@ pub fn write_claude_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<Pa
     if let Some(parent) = local_wrapper.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let prefix_snippet = crate::prefix::prefix_dir_snippet("../../..");
     let local_script = format!(
         "{shebang}\n\
-         PREFIX_DIR=\"${{PREFIX:-$(cd \"$(dirname \"$0\")/../../..\" && pwd)}}\"\n\
+         {prefix_snippet}\
          if [ -x \"$PREFIX_DIR/bin/claude\" ]; then\n\
            exec \"$PREFIX_DIR/bin/claude\" \"$@\"\n\
          fi\n\

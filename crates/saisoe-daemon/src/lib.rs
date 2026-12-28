@@ -2,6 +2,7 @@ pub mod api;
 pub mod auth;
 pub mod claude_terminal;
 pub mod github;
+pub mod mcp_skills;
 pub mod model_scan;
 pub mod nine_router;
 pub mod nvidia_proxy;

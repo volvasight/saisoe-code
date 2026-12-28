@@ -160,6 +160,14 @@ async fn main() -> Result<()> {
     for key in KNOWN_SECRET_KEYS {
         std::env::remove_var(key);
     }
+    // Same for MCP env/header values now held in state.
+    for (key, _) in std::env::vars().collect::<Vec<_>>() {
+        if key.starts_with(saisoe_daemon::mcp_skills::ENV_SECRET_PREFIX)
+            || key.starts_with(saisoe_daemon::mcp_skills::HDR_SECRET_PREFIX)
+        {
+            std::env::remove_var(key);
+        }
+    }
 
     // Refresh 9router engine configs from the saved preset (fresh prefix,
     // app update). Results never contain the key.
@@ -168,6 +176,8 @@ async fn main() -> Result<()> {
             tracing::warn!("9router preset: {} config not applied: {}", applied.engine, applied.detail);
         }
     }
+    // Re-sync shared MCP servers + skills into engine configs/folders.
+    saisoe_daemon::api::refresh_mcp_and_skills(&state).await;
 
     // Wire OSC 7501 status updates from PTY sessions back into SQLite + WebSocket feed.
     let state_for_pty = state.clone();

@@ -101,9 +101,10 @@ pub fn write_agy_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<PathB
         "#!/bin/sh".to_string()
     };
 
+    let prefix_snippet = crate::prefix::prefix_dir_snippet("..");
     let script = format!(
         "{shebang}\n\
-         PREFIX_DIR=\"${{PREFIX:-$(cd \"$(dirname \"$0\")/..\" && pwd)}}\"\n\
+         {prefix_snippet}\
          HOME_DIR=\"${{HOME:-$PREFIX_DIR/home}}\"\n\
          AGY_ELF=\"$HOME_DIR/.local/share/agy/current\"\n\
          if [ ! -x \"$AGY_ELF\" ]; then\n\
@@ -126,7 +127,7 @@ pub fn write_agy_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<PathB
          if [ -x \"$PREFIX_DIR/bin/saisoe/bash\" ]; then\n\
            export SHELL=\"$PREFIX_DIR/bin/saisoe/bash\"\n\
          fi\n\
-         mkdir -p \"$TMPDIR\" 2>/dev/null || true\n\
+         LD_LIBRARY_PATH=\"$PREFIX_DIR/lib\" mkdir -p \"$TMPDIR\" 2>/dev/null || true\n\
          exec \"$AGY_ELF\" \"$@\"\n"
     );
 
@@ -140,9 +141,10 @@ pub fn write_agy_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<PathB
     if let Some(parent) = local_wrapper.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let prefix_snippet = crate::prefix::prefix_dir_snippet("../../..");
     let local_script = format!(
         "{shebang}\n\
-         PREFIX_DIR=\"${{PREFIX:-$(cd \"$(dirname \"$0\")/../../..\" && pwd)}}\"\n\
+         {prefix_snippet}\
          if [ -x \"$PREFIX_DIR/bin/agy\" ]; then\n\
            exec \"$PREFIX_DIR/bin/agy\" \"$@\"\n\
          fi\n\

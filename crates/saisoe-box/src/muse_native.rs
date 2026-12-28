@@ -100,9 +100,10 @@ pub fn write_muse_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<Path
     // plus 9router routing (--provider meta --base-url <daemon proxy>/v1)
     // when the daemon set SAISOE_MUSE_BASE_URL. Utility subcommands and
     // explicit user flags are left untouched.
+    let prefix_snippet = crate::prefix::prefix_dir_snippet("..");
     let script = format!(
         "{shebang}\n\
-         PREFIX_DIR=\"${{PREFIX:-$(cd \"$(dirname \"$0\")/..\" && pwd)}}\"\n\
+         {prefix_snippet}\
          HOME_DIR=\"${{HOME:-$PREFIX_DIR/home}}\"\n\
          MUSE_ELF=\"$HOME_DIR/.local/share/muse/current\"\n\
          if [ ! -x \"$MUSE_ELF\" ]; then\n\
@@ -126,7 +127,7 @@ pub fn write_muse_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<Path
            export BASH_ENV=\"${{BASH_ENV:-$PREFIX_DIR/etc/shell-env.sh}}\"\n\
            export ENV=\"${{ENV:-$PREFIX_DIR/etc/shell-env.sh}}\"\n\
          fi\n\
-         mkdir -p \"$TMPDIR\" 2>/dev/null || true\n\
+         LD_LIBRARY_PATH=\"$PREFIX_DIR/lib\" mkdir -p \"$TMPDIR\" 2>/dev/null || true\n\
          case \"${{1:-}}\" in\n\
            login|logout|auth|--version|-V|--help|-h|help|schema|export|sandbox|update|uninstall|version)\n\
              exec \"$MUSE_ELF\" \"$@\" ;;\n\
@@ -158,9 +159,10 @@ pub fn write_muse_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<Path
     let bin_wrapper = prefix.join("bin/muse");
     write_exec_file(&bin_wrapper, &script)?;
     let local_wrapper = prefix.join("home/.local/bin/muse");
+    let prefix_snippet = crate::prefix::prefix_dir_snippet("../../..");
     let local_script = format!(
         "{shebang}\n\
-         PREFIX_DIR=\"${{PREFIX:-$(cd \"$(dirname \"$0\")/../../..\" && pwd)}}\"\n\
+         {prefix_snippet}\
          if [ -x \"$PREFIX_DIR/bin/muse\" ]; then\n\
            exec \"$PREFIX_DIR/bin/muse\" \"$@\"\n\
          fi\n\

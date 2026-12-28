@@ -116,6 +116,25 @@ Messages and OpenAI Responses are translated to Chat Completions and back,
 including streaming and tool calls. NVIDIA keys never reach engine configs
 or environments. AGY is not proxied. Not yet tested on a phone.
 
+### MCP servers & skills (shared by every engine)
+
+**Settings → MCP**: add an MCP server once — stdio (command/args/env) or
+HTTP/SSE (URL/headers) — test it from the daemon (initialize + tools/list),
+and it is merged into Claude Code, Codex, OpenCode, Kilo, Qwen, OpenClaw,
+Hermes and AGY configs, preserving your own entries. Env/header values live
+in AndroidKeyStore and are referenced by name, not written in plain text
+where the engine supports references. Muse Code, Kimi, MiniMax, DeepSeek
+and ZCode have no proven MCP config format yet and are shown as not yet
+supported; AGY's format is not yet proven on a phone.
+
+**Settings → Skills**: install a skill once from a GitHub URL, a zip file,
+or a folder on the phone. It is stored centrally (`~/.saisoe/skills`),
+validated (SKILL.md required; symlinks, path traversal and oversized trees
+refused; scripts never executed), and spread to the Claude Code, Codex,
+OpenCode, Qwen, OpenClaw and Hermes skills folders. Kilo and AGY skills
+folders are not yet proven. Disable/delete updates every engine, and a
+folder you placed yourself is never overwritten.
+
 ### Muse Code
 
 Meta's `muse` CLI is available as a native engine. Installing it downloads

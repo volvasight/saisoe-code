@@ -32,6 +32,29 @@ pub const SHELL_ENV_SCRIPT: &str = concat!(
     "if [ -n \"${PREFIX:-}\" ] && [ -d \"$PREFIX/lib\" ]; then\n  case \":${LD_LIBRARY_PATH:-}:\" in\n    *\":$PREFIX/lib:\"*) ;;\n    *) export LD_LIBRARY_PATH=\"$PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\" ;;\n  esac\nfi\n"
 );
 
+
+/// Shell snippet resolving `PREFIX_DIR` for a wrapper script living
+/// `rel` below the prefix (e.g. `..` for `bin/<engine>`, `../../..` for
+/// `home/.local/bin/<engine>`), using ONLY shell builtins and parameter
+/// expansion. It must never call an external command (`dirname`,
+/// `basename`, ...): these scripts run before `LD_LIBRARY_PATH` is
+/// restored, so any prefix binary they spawn dies at load time with
+/// `CANNOT LINK EXECUTABLE ... libandroid-support.so not found` — the
+/// v1.4.4 shim bug, where `dirname` itself failed and the prefix
+/// resolved wrong. `cd`/`pwd` are mksh builtins and are safe. A valid
+/// `$PREFIX` from the environment wins; otherwise the script's own
+/// location (`$0`, absolute or relative) is used.
+pub fn prefix_dir_snippet(rel: &str) -> String {
+    format!(
+        "PREFIX_DIR=\"${{PREFIX:-}}\"\n\
+         if [ -z \"$PREFIX_DIR\" ] || [ ! -d \"$PREFIX_DIR/bin\" ]; then\n\
+         \x20 case \"$0\" in */*) _sd=${{0%/*}};; *) _sd=.;; esac\n\
+         \x20 [ -n \"$_sd\" ] || _sd=/\n\
+         \x20 PREFIX_DIR=$(cd \"$_sd/{rel}\" 2>/dev/null && pwd)\n\
+         fi\n"
+    )
+}
+
 /// Writes `etc/shell-env.sh` under the prefix, creating `etc/` if needed.
 pub fn write_shell_env_script(prefix: &Path) -> Result<PathBuf> {
     let path = prefix.join("etc/shell-env.sh");
@@ -64,11 +87,17 @@ pub const SAISOE_SHELL_SCRIPT: &str = concat!(
     "# [SaIsoE Code] Shell launcher for engine Bash tools: restores the\n",
     "# prefix libraries the glibc engine wrappers had to unset, then execs\n",
     "# the real bash. Do not edit; refreshed on every daemon start.\n",
+    "# Resolve the prefix with builtins only: external commands such as\n",
+    "# helpers are prefix binaries that cannot load before LD_LIBRARY_PATH\n",
+    "# is restored (the v1.4.4 shim bug). cd/pwd are mksh builtins.\n",
     "PREFIX_DIR=\"${PREFIX:-}\"\n",
-    "if [ -z \"$PREFIX_DIR\" ] || [ ! -x \"$PREFIX_DIR/bin/bash\" ]; then\n",
-    "  _d=$(cd \"$(dirname \"$0\")\" && pwd)\n",
+    "if [ -z \"$PREFIX_DIR\" ] || { [ ! -x \"$PREFIX_DIR/bin/bash.real\" ] && [ ! -x \"$PREFIX_DIR/bin/bash\" ]; }; then\n",
+    "  case \"$0\" in */*) _sd=${0%/*};; *) _sd=.;; esac\n",
+    "  [ -n \"$_sd\" ] || _sd=/\n",
+    "  _d=$(cd \"$_sd\" 2>/dev/null && pwd)\n",
+    "  PREFIX_DIR=\"\"\n",
     "  for _c in \"$_d/../..\" \"$_d/..\"; do\n",
-    "    if [ -x \"$_c/bin/bash\" ]; then PREFIX_DIR=$(cd \"$_c\" && pwd); break; fi\n",
+    "    if [ -x \"$_c/bin/bash.real\" ] || [ -d \"$_c/lib\" ]; then PREFIX_DIR=$(cd \"$_c\" 2>/dev/null && pwd); break; fi\n",
     "  done\n",
     "fi\n",
     "export PREFIX=\"$PREFIX_DIR\"\n",
@@ -130,7 +159,19 @@ pub const BASH_SHIM_SCRIPT: &str = concat!(
     "# [SaIsoE Code] bin/bash shim: restores prefix libraries, then execs\n",
     "# bin/bash.real. Do not edit; refreshed on daemon start and after\n",
     "# package installs. The real bash ELF lives at bin/bash.real.\n",
-    "PREFIX_DIR=$(cd \"$(dirname \"$0\")/..\" && pwd)\n",
+    "# Resolve the prefix with builtins only: external path helpers are\n",
+    "# prefix binaries that cannot load before LD_LIBRARY_PATH is set; in\n",
+    "# v1.4.4 it failed, the prefix resolved wrong, and the shim fell back\n",
+    "# to /system/bin/sh where prefix binaries still could not load.\n",
+    "case \"$0\" in */*) _sd=${0%/*};; *) _sd=\"\";; esac\n",
+    "[ -n \"$_sd\" ] || _sd=/\n",
+    "PREFIX_DIR=\"\"\n",
+    "if [ \"$0\" != \"${0##*/}\" ]; then\n",
+    "  PREFIX_DIR=$(cd \"$_sd/..\" 2>/dev/null && pwd)\n",
+    "fi\n",
+    "if [ -z \"$PREFIX_DIR\" ] || [ ! -x \"$PREFIX_DIR/bin/bash.real\" ]; then\n",
+    "  if [ -n \"${PREFIX:-}\" ] && [ -x \"$PREFIX/bin/bash.real\" ]; then PREFIX_DIR=\"$PREFIX\"; fi\n",
+    "fi\n",
     "export PREFIX=\"$PREFIX_DIR\"\n",
     "if [ -d \"$PREFIX_DIR/lib\" ]; then\n",
     "  case \":${LD_LIBRARY_PATH:-}:\" in\n",
@@ -512,6 +553,98 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o755);
         }
+    }
+
+    #[test]
+    fn launcher_scripts_use_no_external_commands_before_ld_is_set() {
+        // Regression (v1.4.4 on a real phone): the shim resolved its prefix
+        // with `dirname`, itself a prefix binary that cannot load before
+        // LD_LIBRARY_PATH is restored, so the prefix resolved wrong and
+        // the shim fell back to /system/bin/sh. No generated launcher,
+        // shim, wrapper snippet, or env script may call external path
+        // helpers; resolution is parameter expansion + cd/pwd builtins.
+        for script in [
+            BASH_SHIM_SCRIPT,
+            SAISOE_SHELL_SCRIPT,
+            SHELL_ENV_SCRIPT,
+            LD_LIBRARY_PATH_SNIPPET,
+        ] {
+            assert!(!script.contains("dirname"), "{script}");
+            assert!(!script.contains("basename"), "{script}");
+        }
+        for rel in ["..", "../../.."] {
+            let snippet = prefix_dir_snippet(rel);
+            assert!(!snippet.contains("dirname"), "{snippet}");
+            assert!(!snippet.contains("basename"), "{snippet}");
+            assert!(snippet.contains("${0%/*}"), "{snippet}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shim_resolves_prefix_even_when_dirname_cannot_load() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path();
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        std::fs::create_dir_all(prefix.join("lib")).unwrap();
+        // Fake real bash: reports what the shim handed it.
+        let real = prefix.join("bin/bash.real");
+        std::fs::write(
+            &real,
+            "#!/bin/sh\necho \"PREFIX=$PREFIX\"\necho \"LD=$LD_LIBRARY_PATH\"\necho \"ARGS=$*\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A dirname that fails the way an unloadable prefix binary does,
+        // first on PATH — the shim must not depend on it.
+        let fakebin = prefix.join("fakebin");
+        std::fs::create_dir_all(&fakebin).unwrap();
+        let bad = fakebin.join("dirname");
+        std::fs::write(&bad, "#!/bin/sh\necho CANNOT LINK >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_saisoe_shell_launcher(prefix).unwrap();
+        ensure_bash_shim(prefix).unwrap();
+
+        let path_env = format!("{}:{}/bin:/usr/bin:/bin", fakebin.display(), prefix.display());
+        for (label, script) in [
+            ("shim absolute", prefix.join("bin/bash")),
+            ("launcher saisoe/bash", prefix.join("bin/saisoe/bash")),
+            ("launcher saisoe-shell", prefix.join("bin/saisoe-shell")),
+        ] {
+            let out = std::process::Command::new("/bin/sh")
+                .arg(&script)
+                .args(["-lc", "echo ok"])
+                .env_clear()
+                .env("PATH", &path_env)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{label}: {stdout}");
+            assert!(
+                stdout.contains(&format!("PREFIX={}", prefix.display())),
+                "{label}: {stdout}"
+            );
+            assert!(
+                stdout.contains(&format!("LD={}/lib", prefix.display())),
+                "{label}: {stdout}"
+            );
+            assert!(stdout.contains("ARGS=-lc echo ok"), "{label}: {stdout}");
+        }
+        // Relative $0, the way a shell in the prefix spawns bin/bash.
+        let out = std::process::Command::new("/bin/sh")
+            .args(["bin/bash", "-lc", "echo ok"])
+            .current_dir(prefix)
+            .env_clear()
+            .env("PATH", &path_env)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "relative: {stdout}");
+        assert!(
+            stdout.contains(&format!("LD={}/lib", prefix.display())),
+            "relative: {stdout}"
+        );
     }
 
     fn fake_bash_elf(tag: u8) -> Vec<u8> {

@@ -247,11 +247,12 @@ pub fn ensure_open_url_wrapper(prefix: &Path, target_pkg: &str) -> Result<()> {
         } else {
             "#!/bin/sh".to_string()
         };
+        let prefix_snippet = crate::prefix::prefix_dir_snippet("..");
         let script = format!(
             "{shebang}\n\
              URL=\"${{1:-}}\"\n\
              [ -n \"$URL\" ] || exit 0\n\
-             PREFIX_DIR=\"${{PREFIX:-$(cd \"$(dirname \"$0\")/..\" && pwd)}}\"\n\
+             {prefix_snippet}\
              if [ -x \"$PREFIX_DIR/bin/saisoe-box\" ]; then\n\
                exec \"$PREFIX_DIR/bin/saisoe-box\" open-url \"$URL\"\n\
              fi\n\

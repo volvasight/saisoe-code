@@ -107,9 +107,10 @@ pub fn write_codex_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<Pat
         "#!/bin/sh".to_string()
     };
 
+    let prefix_snippet = crate::prefix::prefix_dir_snippet("..");
     let script = format!(
         "{shebang}\n\
-         PREFIX_DIR=\"${{PREFIX:-$(cd \"$(dirname \"$0\")/..\" && pwd)}}\"\n\
+         {prefix_snippet}\
          HOME_DIR=\"${{HOME:-$PREFIX_DIR/home}}\"\n\
          CODEX_ELF=\"$HOME_DIR/.local/share/codex/current\"\n\
          if [ ! -x \"$CODEX_ELF\" ]; then\n\
@@ -138,7 +139,7 @@ pub fn write_codex_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<Pat
            export BASH_ENV=\"${{BASH_ENV:-$PREFIX_DIR/etc/shell-env.sh}}\"\n\
            export ENV=\"${{ENV:-$PREFIX_DIR/etc/shell-env.sh}}\"\n\
          fi\n\
-         mkdir -p \"$TMPDIR\" \"$CODEX_HOME\" 2>/dev/null || true\n\
+         LD_LIBRARY_PATH=\"$PREFIX_DIR/lib\" mkdir -p \"$TMPDIR\" \"$CODEX_HOME\" 2>/dev/null || true\n\
          exec \"$CODEX_ELF\" \"$@\"\n"
     );
 
@@ -154,9 +155,10 @@ pub fn write_codex_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<Pat
     if let Some(parent) = local_wrapper.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let prefix_snippet = crate::prefix::prefix_dir_snippet("../../..");
     let local_script = format!(
         "{shebang}\n\
-         PREFIX_DIR=\"${{PREFIX:-$(cd \"$(dirname \"$0\")/../../..\" && pwd)}}\"\n\
+         {prefix_snippet}\
          if [ -x \"$PREFIX_DIR/bin/codex\" ]; then\n\
            exec \"$PREFIX_DIR/bin/codex\" \"$@\"\n\
          fi\n\

@@ -513,6 +513,60 @@ export interface ShellTestResult {
   stderr: string;
 }
 
+export interface EngineSupport {
+  id: string;
+  label: string;
+  mcp: boolean;
+  skills: boolean;
+  note: string;
+}
+
+export interface SyncResult {
+  engine: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface McpServerInfo {
+  id: string;
+  name: string;
+  transport: "stdio" | "http";
+  command: string;
+  args: string[];
+  env_names: string[];
+  env_configured: string[];
+  url: string;
+  header_names: string[];
+  headers_configured: string[];
+  enabled: boolean;
+}
+
+export interface McpListResult {
+  servers: McpServerInfo[];
+  engines: EngineSupport[];
+  sync?: SyncResult[];
+}
+
+export interface McpTestResult {
+  ok: boolean;
+  tools: string[];
+  error: string;
+}
+
+export interface SkillInfo {
+  name: string;
+  description: string;
+  source: string;
+  enabled: boolean;
+  engines: SyncResult[];
+}
+
+export interface SkillListResult {
+  skills: SkillInfo[];
+  engines: EngineSupport[];
+  spread?: SyncResult[];
+}
+
 export const api = {
   exchangeAuth: (token: string) =>
     req<{ ok: boolean }>("/api/auth/session", {
@@ -785,6 +839,39 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  listMcp: () => req<McpListResult>("/api/mcp"),
+  upsertMcp: (body: {
+    id: string;
+    name: string;
+    transport: "stdio" | "http";
+    command?: string;
+    args?: string[];
+    env?: Record<string, string | null>;
+    url?: string;
+    headers?: Record<string, string | null>;
+    enabled?: boolean;
+  }) =>
+    req<McpListResult>("/api/mcp", { method: "POST", body: JSON.stringify(body) }),
+  deleteMcp: (id: string) =>
+    req<McpListResult>(`/api/mcp/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  testMcp: (id: string) =>
+    req<McpTestResult>(`/api/mcp/${encodeURIComponent(id)}/test`, { method: "POST" }),
+  listSkills: () => req<SkillListResult>("/api/skills"),
+  installSkill: (body: {
+    source_type: "github" | "zip" | "folder";
+    url?: string;
+    path?: string;
+    zip_base64?: string;
+    name?: string;
+  }) =>
+    req<SkillListResult>("/api/skills", { method: "POST", body: JSON.stringify(body) }),
+  toggleSkill: (name: string, enabled: boolean) =>
+    req<SkillListResult>(`/api/skills/${encodeURIComponent(name)}/toggle`, {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    }),
+  deleteSkill: (name: string) =>
+    req<SkillListResult>(`/api/skills/${encodeURIComponent(name)}`, { method: "DELETE" }),
   updateNvidiaBackup: (body: {
     api_keys?: string;
     model?: string;

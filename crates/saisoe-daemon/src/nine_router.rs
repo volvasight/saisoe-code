@@ -188,7 +188,7 @@ pub fn apply_preset_configs(home: &Path, preset: Option<&NineRouterPreset>) -> V
 
 // ---- shared helpers ----
 
-fn write_private_file(path: &Path, content: &str) -> Result<(), String> {
+pub(crate) fn write_private_file(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
@@ -275,7 +275,7 @@ fn strip_jsonc(input: &str) -> String {
 
 /// Reads a JSON/JSONC config file as an object. A missing or empty file is an
 /// empty object; an unparseable file is an error so callers never overwrite it.
-fn read_json_object(path: &Path) -> Result<Map<String, Value>, String> {
+pub(crate) fn read_json_object(path: &Path) -> Result<Map<String, Value>, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
@@ -299,14 +299,14 @@ fn read_json_object(path: &Path) -> Result<Map<String, Value>, String> {
     }
 }
 
-fn write_json_object(path: &Path, map: &Map<String, Value>) -> Result<String, String> {
+pub(crate) fn write_json_object(path: &Path, map: &Map<String, Value>) -> Result<String, String> {
     let text =
         serde_json::to_string_pretty(&Value::Object(map.clone())).map_err(|e| e.to_string())?;
     write_private_file(path, &format!("{text}\n"))?;
     Ok(format!("written {}", path.display()))
 }
 
-fn object_entry<'a>(map: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
+pub(crate) fn object_entry<'a>(map: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
     let entry = map.entry(key.to_string()).or_insert_with(|| json!({}));
     if !entry.is_object() {
         *entry = json!({});
@@ -539,7 +539,7 @@ fn apply_agy(home: &Path, preset: Option<&NineRouterPreset>) -> Result<String, S
 
 // ---- Codex (TOML, section-level merge) ----
 
-fn toml_string(value: &str) -> String {
+pub(crate) fn toml_string(value: &str) -> String {
     let mut out = String::from("\"");
     for c in value.chars() {
         match c {
@@ -560,14 +560,14 @@ fn is_section_header(line: &str) -> bool {
     line.trim_start().starts_with('[')
 }
 
-fn normalized_header(line: &str) -> String {
+pub(crate) fn normalized_header(line: &str) -> String {
     line.trim()
         .trim_matches(['[', ']'])
         .replace([' ', '"', '\''], "")
 }
 
 /// Splits TOML text into the top-level region and (header, body) sections.
-fn split_toml(text: &str) -> (Vec<String>, Vec<(String, Vec<String>)>) {
+pub(crate) fn split_toml(text: &str) -> (Vec<String>, Vec<(String, Vec<String>)>) {
     let mut top: Vec<String> = Vec::new();
     let mut sections: Vec<(String, Vec<String>)> = Vec::new();
     for line in text.lines() {
@@ -582,7 +582,7 @@ fn split_toml(text: &str) -> (Vec<String>, Vec<(String, Vec<String>)>) {
     (top, sections)
 }
 
-fn join_toml(top: &[String], sections: &[(String, Vec<String>)]) -> String {
+pub(crate) fn join_toml(top: &[String], sections: &[(String, Vec<String>)]) -> String {
     let mut out = String::new();
     for line in top {
         out.push_str(line);
@@ -677,7 +677,7 @@ fn apply_codex(home: &Path, preset: Option<&NineRouterPreset>) -> Result<String,
 
 // ---- Hermes (YAML, model-block merge) ----
 
-fn yaml_string(value: &str) -> String {
+pub(crate) fn yaml_string(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 

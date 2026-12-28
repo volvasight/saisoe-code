@@ -266,9 +266,10 @@ pub fn refresh_kilo_wrapper(prefix: &Path, target_pkg: &str) -> Result<bool> {
 pub fn write_kilo_wrapper(prefix: &Path, target_pkg: &str) -> Result<PathBuf> {
     let shebang = shell_shebang(prefix, target_pkg);
     let make_script = |rel: &str| {
+        let prefix_snippet = crate::prefix::prefix_dir_snippet(rel);
         format!(
             "{shebang}\n\
-             PREFIX_DIR=\"${{PREFIX:-$(cd \"$(dirname \"$0\")/{rel}\" && pwd)}}\"\n\
+             {prefix_snippet}\
              HOME_DIR=\"${{HOME:-$PREFIX_DIR/home}}\"\n\
              KILO_ELF=\"$HOME_DIR/.local/share/kilo/current\"\n\
              if [ ! -x \"$KILO_ELF\" ]; then\n\
@@ -296,7 +297,7 @@ pub fn write_kilo_wrapper(prefix: &Path, target_pkg: &str) -> Result<PathBuf> {
                export BASH_ENV=\"${{BASH_ENV:-$PREFIX_DIR/etc/shell-env.sh}}\"\n\
                export ENV=\"${{ENV:-$PREFIX_DIR/etc/shell-env.sh}}\"\n\
              fi\n\
-             mkdir -p \"$TMPDIR\" 2>/dev/null || true\n\
+             LD_LIBRARY_PATH=\"$PREFIX_DIR/lib\" mkdir -p \"$TMPDIR\" 2>/dev/null || true\n\
              exec \"$KILO_ELF\" \"$@\"\n"
         )
     };
@@ -317,9 +318,10 @@ pub fn write_npm_engine_wrapper(
 ) -> Result<PathBuf> {
     let shebang = shell_shebang(prefix, target_pkg);
     let make_script = |rel: &str| {
+        let prefix_snippet = crate::prefix::prefix_dir_snippet(rel);
         format!(
             "{shebang}\n\
-             PREFIX_DIR=\"${{PREFIX:-$(cd \"$(dirname \"$0\")/{rel}\" && pwd)}}\"\n\
+             {prefix_snippet}\
              HOME_DIR=\"${{HOME:-$PREFIX_DIR/home}}\"\n\
              ENTRY_JS=\"$HOME_DIR/.local/share/{id}/{entry_rel_from_root}\"\n\
              if [ ! -f \"$ENTRY_JS\" ]; then\n\
@@ -357,7 +359,7 @@ pub fn write_npm_engine_wrapper(
                export BASH_ENV=\"${{BASH_ENV:-$PREFIX_DIR/etc/shell-env.sh}}\"\n\
                export ENV=\"${{ENV:-$PREFIX_DIR/etc/shell-env.sh}}\"\n\
              fi\n\
-             mkdir -p \"$TMPDIR\" 2>/dev/null || true\n\
+             LD_LIBRARY_PATH=\"$PREFIX_DIR/lib\" mkdir -p \"$TMPDIR\" 2>/dev/null || true\n\
              exec \"$NODE_BIN\" \"$ENTRY_JS\" \"$@\"\n"
         )
     };
@@ -372,9 +374,10 @@ pub fn write_npm_engine_wrapper(
 pub fn write_hermes_wrapper(prefix: &Path, target_pkg: &str) -> Result<PathBuf> {
     let shebang = shell_shebang(prefix, target_pkg);
     let make_script = |rel: &str| {
+        let prefix_snippet = crate::prefix::prefix_dir_snippet(rel);
         format!(
             "{shebang}\n\
-             PREFIX_DIR=\"${{PREFIX:-$(cd \"$(dirname \"$0\")/{rel}\" && pwd)}}\"\n\
+             {prefix_snippet}\
              HOME_DIR=\"${{HOME:-$PREFIX_DIR/home}}\"\n\
              HERMES_BIN=\"$HOME_DIR/.local/share/hermes/venv/bin/hermes\"\n\
              if [ ! -x \"$HERMES_BIN\" ]; then\n\
@@ -404,7 +407,7 @@ pub fn write_hermes_wrapper(prefix: &Path, target_pkg: &str) -> Result<PathBuf> 
                export BASH_ENV=\"${{BASH_ENV:-$PREFIX_DIR/etc/shell-env.sh}}\"\n\
                export ENV=\"${{ENV:-$PREFIX_DIR/etc/shell-env.sh}}\"\n\
              fi\n\
-             mkdir -p \"$TMPDIR\" \"$HERMES_HOME\" 2>/dev/null || true\n\
+             LD_LIBRARY_PATH=\"$PREFIX_DIR/lib\" mkdir -p \"$TMPDIR\" \"$HERMES_HOME\" 2>/dev/null || true\n\
              exec \"$HERMES_BIN\" \"$@\"\n"
         )
     };
