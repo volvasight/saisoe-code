@@ -20,8 +20,8 @@ keys/
 *.tar.gz
 
 # Local runtime state
-prabu-data/
-.prabu/
+saisoe-data/
+.saisoe/
 
 # OS & logs
 *.log

@@ -16,15 +16,15 @@ print(m.group(1))
 ')"
 
 DEV_MODE=0
-PKG_ID="com.prb.cc"
-APK_NAME="PrabuCode-v${VERSION}-arm64.apk"
+PKG_ID="id.volvasight.saisoecode"
+APK_NAME="SaIsoECode-v${VERSION}-arm64.apk"
 if [[ "${1:-}" == "--dev" ]]; then
   DEV_MODE=1
-  PKG_ID="com.prb.dv"
-  APK_NAME="PrabuCode-v${VERSION}-dev-arm64.apk"
+  PKG_ID="id.volvasight.saisoecode.dev"
+  APK_NAME="SaIsoECode-v${VERSION}-dev-arm64.apk"
 fi
 
-echo "==> Building Prabu Code APK ($PKG_ID)"
+echo "==> Building SaIsoE Code APK ($PKG_ID)"
 bash "$ROOT/scripts/build-web.sh"
 bash "$ROOT/scripts/build-rust-android.sh"
 
@@ -35,12 +35,12 @@ mkdir -p "$BUILD_DIR"/{compiled-res,gen,classes,dex,stage/lib/arm64-v8a,stage/as
 # 1. Compile Android resources with aapt2
 "$BUILD_TOOLS/aapt2" compile --dir "$ROOT/android/res" -o "$BUILD_DIR/compiled-res/res.zip"
 
-# 2. Link resources + AndroidManifest.xml (support --dev 10-byte rename and distinct provider authority)
+# 2. Link resources + AndroidManifest.xml (support --dev package rename and distinct provider authority)
 MANIFEST_PATH="$ROOT/android/AndroidManifest.xml"
 AAPT_EXTRA=()
 if [[ "$DEV_MODE" -eq 1 ]]; then
   MANIFEST_PATH="$BUILD_DIR/AndroidManifest.xml"
-  sed "s/com\.prb\.cc\.apkprovider/${PKG_ID}.apkprovider/g" "$ROOT/android/AndroidManifest.xml" > "$MANIFEST_PATH"
+  sed "s/id\.volvasight\.saisoecode\.apkprovider/${PKG_ID}.apkprovider/g" "$ROOT/android/AndroidManifest.xml" > "$MANIFEST_PATH"
   AAPT_EXTRA+=(--rename-manifest-package "$PKG_ID")
 fi
 
@@ -54,7 +54,7 @@ fi
 
 # 3. Compile Java sources (including generated R.java)
 JAVA_FILES=$(find "$ROOT/android/src" "$BUILD_DIR/gen" -name '*.java')
-javac --release 11 -classpath "$PLATFORM_JAR" -d "$BUILD_DIR/classes" $JAVA_FILES
+javac --release 11 -encoding UTF-8 -classpath "$PLATFORM_JAR" -d "$BUILD_DIR/classes" $JAVA_FILES
 
 # 4. Dex bytecode targeting API 28+
 CLASS_FILES=$(find "$BUILD_DIR/classes" -name '*.class')
@@ -63,9 +63,9 @@ CLASS_FILES=$(find "$BUILD_DIR/classes" -name '*.class')
 # 5. Stage DEX, ARM64 native ELF executables (named lib*.so for extractNativeLibs), and web assets
 cp "$BUILD_DIR/base.apk" "$BUILD_DIR/unsigned.apk"
 cp "$BUILD_DIR/dex/classes.dex" "$BUILD_DIR/stage/classes.dex"
-cp "$ROOT/target/aarch64-linux-android/release/prabu-daemon" "$BUILD_DIR/stage/lib/arm64-v8a/libprabu_daemon.so"
-cp "$ROOT/target/aarch64-linux-android/release/prabu-box" "$BUILD_DIR/stage/lib/arm64-v8a/libprabu_box.so"
-cp "$ROOT/target/aarch64-linux-android/release/prabu-ctl" "$BUILD_DIR/stage/lib/arm64-v8a/libprabu_ctl.so"
+cp "$ROOT/target/aarch64-linux-android/release/saisoe-daemon" "$BUILD_DIR/stage/lib/arm64-v8a/libsaisoe_daemon.so"
+cp "$ROOT/target/aarch64-linux-android/release/saisoe-box" "$BUILD_DIR/stage/lib/arm64-v8a/libsaisoe_box.so"
+cp "$ROOT/target/aarch64-linux-android/release/saisoe-ctl" "$BUILD_DIR/stage/lib/arm64-v8a/libsaisoe_ctl.so"
 cp -r "$ROOT/web/dist/"* "$BUILD_DIR/stage/assets/web/"
 
 # Add classes.dex and web assets compressed, and native .so stored uncompressed for page alignment.
@@ -79,14 +79,30 @@ cp -r "$ROOT/web/dist/"* "$BUILD_DIR/stage/assets/web/"
 # 6. Page-align APK for Android 15/16 (16 KB compatible zipalign)
 "$BUILD_TOOLS/zipalign" -p -f 4 "$BUILD_DIR/unsigned.apk" "$BUILD_DIR/aligned.apk"
 
-# 7. Sign with local RSA-4096 dev keystore (or CI-provided keystore env vars)
-KEYSTORE="${PRABU_KEYSTORE:-$ROOT/keys/prabu-dev.jks}"
-KEY_ALIAS="${PRABU_KEY_ALIAS:-prabu-dev}"
-KEYSTORE_PASS="${PRABU_KEYSTORE_PASS:-prabucode}"
-KEY_PASS="${PRABU_KEY_PASS:-prabucode}"
+# 7. Sign with CI-provided keystore env vars, or a local dev keystore whose
+# random passwords live only in keys/dev-signing.env (never hardcoded).
+KEYSTORE="${SAISOE_KEYSTORE:-$ROOT/keys/saisoe-dev.jks}"
+KEY_ALIAS="${SAISOE_KEY_ALIAS:-saisoe-dev}"
+KEYSTORE_PASS="${SAISOE_KEYSTORE_PASS:-}"
+KEY_PASS="${SAISOE_KEY_PASS:-}"
+if [[ -z "$KEYSTORE_PASS" || -z "$KEY_PASS" ]]; then
+  DEV_ENV="$ROOT/keys/dev-signing.env"
+  if [[ -f "$DEV_ENV" ]]; then
+    # shellcheck disable=SC1090
+    source "$DEV_ENV"
+    KEYSTORE_PASS="${KEYSTORE_PASS:-$DEV_KEYSTORE_PASS}"
+    KEY_PASS="${KEY_PASS:-$DEV_KEY_PASS}"
+  else
+    DEV_KEYSTORE_PASS="$(head -c 32 /dev/urandom | base64 | tr -d '\n')"
+    DEV_KEY_PASS="$(head -c 32 /dev/urandom | base64 | tr -d '\n')"
+    (umask 077; printf 'DEV_KEYSTORE_PASS=%q\nDEV_KEY_PASS=%q\n' "$DEV_KEYSTORE_PASS" "$DEV_KEY_PASS" > "$DEV_ENV")
+    KEYSTORE_PASS="${KEYSTORE_PASS:-$DEV_KEYSTORE_PASS}"
+    KEY_PASS="${KEY_PASS:-$DEV_KEY_PASS}"
+  fi
+fi
 if [[ ! -f "$KEYSTORE" ]]; then
-  if [[ "${PRABU_REQUIRE_KEYSTORE:-0}" == "1" ]]; then
-    echo "ERROR: Required signing keystore not found at $KEYSTORE. Configure PRABU_KEYSTORE_BASE64 secret so in-place OTA updates remain compatible." >&2
+  if [[ "${SAISOE_REQUIRE_KEYSTORE:-0}" == "1" ]]; then
+    echo "ERROR: Required signing keystore not found at $KEYSTORE. Configure SAISOE_KEYSTORE_BASE64 secret so in-place OTA updates remain compatible." >&2
     exit 1
   fi
   keytool -genkeypair -v \
@@ -94,7 +110,7 @@ if [[ ! -f "$KEYSTORE" ]]; then
     -alias "$KEY_ALIAS" \
     -keyalg RSA -keysize 4096 -validity 10000 \
     -storepass "$KEYSTORE_PASS" -keypass "$KEY_PASS" \
-    -dname "CN=Prabu Code Dev, O=Prabu Code, C=ID"
+    -dname "CN=SaIsoE Code Dev, O=SaIsoE Code, C=ID"
 fi
 
 OUT_APK="$ROOT/dist/$APK_NAME"

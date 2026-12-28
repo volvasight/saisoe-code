@@ -1,6 +1,6 @@
-# Contributing to Prabu Code
+# Contributing to SaIsoE Code
 
-Thank you for helping improve Prabu Code! All bug reports, documentation improvements, and pull requests are welcome.
+Thank you for helping improve SaIsoE Code! All bug reports, documentation improvements, and pull requests are welcome.
 
 ## Development Workflow
 
@@ -30,7 +30,7 @@ Thank you for helping improve Prabu Code! All bug reports, documentation improve
 - **No Bundled Proprietary Binaries**: Official third-party CLIs (`claude`, `opencode`, `agy`, `codex`) must be downloaded at runtime from official upstream sources with checksum verification.
 - **Vanilla CSS Only**: Style the web workbench in `web/src/styles.css` using CSS custom properties for both `dark` and `light` themes — do not add TailwindCSS.
 - **Pure Platform Android Java**: Keep `android/src/` free of AndroidX/Gradle dependencies so the Gradle-free `aapt2` + `javac --release 11` + `d8` pipeline stays fast and reproducible.
-- **Mobile-First Ergonomics**: Maintain comfortable touch targets (`>= 36–44px`), single-row headers, bottom sheets on `< 960px`, and support for `window.__prabuHandleBack()`.
+- **Mobile-First Ergonomics**: Maintain comfortable touch targets (`>= 36–44px`), single-row headers, bottom sheets on `< 960px`, and support for `window.__saisoeHandleBack()`.
 - **Never Commit Secrets or Artifacts**: Never commit `keys/`, `*.jks`, `*.apk`, `dist/`, `build/`, or API tokens.
 
 ## Reporting Bugs & Requesting Features

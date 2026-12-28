@@ -36,7 +36,7 @@ interface TerminalPaneProps {
   visible: boolean;
 }
 
-const FONT_SIZE_KEY = "prabu_term_font_size";
+const FONT_SIZE_KEY = "saisoe_term_font_size";
 
 const DARK_TERM_THEME = {
   background: "#111112",

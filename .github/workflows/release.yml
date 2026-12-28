@@ -51,25 +51,30 @@ jobs:
 
       # Configure these 4 repository secrets so APK releases keep the same signature
       # for seamless in-place OTA updates:
-      #   PRABU_KEYSTORE_BASE64, PRABU_KEY_ALIAS, PRABU_KEYSTORE_PASS, PRABU_KEY_PASS
+      #   SAISOE_KEYSTORE_BASE64, SAISOE_KEY_ALIAS, SAISOE_KEYSTORE_PASS, SAISOE_KEY_PASS
       - name: Decode signing keystore
         if: ${{ inputs.skip_apk != true }}
         env:
-          PRABU_KEYSTORE_BASE64: ${{ secrets.PRABU_KEYSTORE_BASE64 }}
+          SAISOE_KEYSTORE_BASE64: ${{ secrets.SAISOE_KEYSTORE_BASE64 }}
+          SAISOE_KEY_ALIAS: ${{ secrets.SAISOE_KEY_ALIAS }}
+          SAISOE_KEYSTORE_PASS: ${{ secrets.SAISOE_KEYSTORE_PASS }}
+          SAISOE_KEY_PASS: ${{ secrets.SAISOE_KEY_PASS }}
         run: |
-          if [ -z "$PRABU_KEYSTORE_BASE64" ]; then
-            echo "ERROR: Missing PRABU_KEYSTORE_BASE64 secret. Refusing to sign public release with a random key." >&2
-            exit 1
-          fi
+          for v in SAISOE_KEYSTORE_BASE64 SAISOE_KEY_ALIAS SAISOE_KEYSTORE_PASS SAISOE_KEY_PASS; do
+            if [ -z "${!v}" ]; then
+              echo "ERROR: Missing $v secret. Refusing to sign public release with a random key." >&2
+              exit 1
+            fi
+          done
           mkdir -p keys
-          echo "$PRABU_KEYSTORE_BASE64" | base64 -d > keys/prabu-dev.jks
+          echo "$SAISOE_KEYSTORE_BASE64" | base64 -d > keys/saisoe-dev.jks
 
       - name: Build OTA artifacts
         env:
-          PRABU_REQUIRE_KEYSTORE: ${{ inputs.skip_apk != true && '1' || '0' }}
-          PRABU_KEY_ALIAS: ${{ secrets.PRABU_KEY_ALIAS }}
-          PRABU_KEYSTORE_PASS: ${{ secrets.PRABU_KEYSTORE_PASS }}
-          PRABU_KEY_PASS: ${{ secrets.PRABU_KEY_PASS }}
+          SAISOE_REQUIRE_KEYSTORE: ${{ inputs.skip_apk != true && '1' || '0' }}
+          SAISOE_KEY_ALIAS: ${{ secrets.SAISOE_KEY_ALIAS }}
+          SAISOE_KEYSTORE_PASS: ${{ secrets.SAISOE_KEYSTORE_PASS }}
+          SAISOE_KEY_PASS: ${{ secrets.SAISOE_KEY_PASS }}
         run: |
           ARGS=(--repo "$GITHUB_REPOSITORY")
           if [ -n "${{ inputs.notes }}" ]; then
@@ -101,6 +106,6 @@ jobs:
           tag_name: ${{ steps.tag.outputs.tag_name }}
           generate_release_notes: true
           files: |
-            dist/PrabuCode-v*-arm64.apk
-            dist/prabu-web-v*.tar.gz
+            dist/SaIsoECode-v*-arm64.apk
+            dist/saisoe-web-v*.tar.gz
             dist/manifest.json

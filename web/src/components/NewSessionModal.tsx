@@ -99,7 +99,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
 
   const agentCards: Array<{ kind: AgentKind; label: string; meta: string; ready: boolean }> = [
     ...nativeCards,
-    { kind: "direct_llm", label: "Direct API", meta: "BYO key / Ollama", ready: true },
+    { kind: "direct_llm", label: "Direct API", meta: "BYO key / Ollama / 9router", ready: true },
     { kind: "pty_terminal", label: "Terminal", meta: "Shell session", ready: true },
   ];
 
@@ -237,6 +237,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                       <option value="openai">OpenAI</option>
                       <option value="openrouter">OpenRouter</option>
                       <option value="ollama">Ollama (Local)</option>
+                      <option value="9router">9router (preset)</option>
                       <option value="mock">Mock</option>
                     </select>
                   </label>

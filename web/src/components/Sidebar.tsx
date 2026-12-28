@@ -164,7 +164,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   return (
     <aside className="sidebar">
       <div className="sidebar-brand">
-        <span className="brand-wordmark">Prabu Code</span>
+        <span className="brand-wordmark">SaIsoE Code</span>
         <button
           type="button"
           className="icon-btn"

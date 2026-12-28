@@ -51,5 +51,5 @@ jobs:
           mkdir -p build/ci/{res,gen,classes,dex}
           "$BUILD_TOOLS/aapt2" compile --dir android/res -o build/ci/res/res.zip
           "$BUILD_TOOLS/aapt2" link -I "$PLATFORM_JAR" --manifest android/AndroidManifest.xml --java build/ci/gen -o build/ci/base.apk build/ci/res/res.zip
-          javac --release 11 -classpath "$PLATFORM_JAR" -d build/ci/classes $(find android/src build/ci/gen -name '*.java')
+          javac --release 11 -encoding UTF-8 -classpath "$PLATFORM_JAR" -d build/ci/classes $(find android/src build/ci/gen -name '*.java')
           "$BUILD_TOOLS/d8" --min-api 28 --lib "$PLATFORM_JAR" --output build/ci/dex $(find build/ci/classes -name '*.class')

@@ -69,6 +69,7 @@ const DIRECT_MODEL_PRESETS: Record<string, string[]> = {
   openai: ["gpt-4.1", "gpt-4o", "o3-mini"],
   openrouter: ["anthropic/claude-sonnet-4", "google/gemini-2.5-pro", "openai/gpt-4.1"],
   ollama: ["qwen2.5-coder:7b", "llama3.2", "deepseek-r1:7b"],
+  "9router": [],
   mock: ["mock-v1"],
 };
 
@@ -78,6 +79,7 @@ const DIRECT_PROVIDERS = [
   { id: "openai", label: "OpenAI", desc: "GPT & o-series API" },
   { id: "openrouter", label: "OpenRouter", desc: "Multi-provider API" },
   { id: "ollama", label: "Ollama", desc: "Local model server" },
+  { id: "9router", label: "9router", desc: "Preset from Settings" },
   { id: "mock", label: "Mock", desc: "Offline test engine" },
 ];
 
@@ -326,7 +328,7 @@ function humanizeTool(step: ToolTimelineItem): {
     activeVerb = "Searching files";
     category = "search";
   } else if (
-    low.startsWith("prabu_") ||
+    low.startsWith("saisoe_") ||
     low.includes("handoff") ||
     low.includes("spawn") ||
     low.includes("board")
@@ -678,9 +680,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   }, [composerDraft]);
 
   const hasNativeVoice = useMemo(() => {
-    const cap = window.__PRABU_CAP__ || window.PrabuHost?.getCapabilityToken?.() || "";
+    const cap = window.__SAISOE_CAP__ || window.SaisoeHost?.getCapabilityToken?.() || "";
     try {
-      return !!(cap && window.PrabuHost?.hasVoiceDictation?.(cap));
+      return !!(cap && window.SaisoeHost?.hasVoiceDictation?.(cap));
     } catch {
       return false;
     }
@@ -702,15 +704,15 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       onComposerDraftChange(next);
       setVoiceListening(false);
     };
-    window.addEventListener("prabu:voice-result", onVoice);
-    return () => window.removeEventListener("prabu:voice-result", onVoice);
+    window.addEventListener("saisoe:voice-result", onVoice);
+    return () => window.removeEventListener("saisoe:voice-result", onVoice);
   }, [onComposerDraftChange]);
 
   const handleStartVoice = () => {
     if (!voiceSupported) return;
     if (hasNativeVoice) {
-      const cap = window.__PRABU_CAP__ || window.PrabuHost?.getCapabilityToken?.() || "";
-      if (cap && window.PrabuHost?.startVoiceDictation?.(cap, "")) {
+      const cap = window.__SAISOE_CAP__ || window.SaisoeHost?.getCapabilityToken?.() || "";
+      if (cap && window.SaisoeHost?.startVoiceDictation?.(cap, "")) {
         setVoiceListening(true);
         window.setTimeout(() => setVoiceListening(false), 15000);
       }
@@ -970,7 +972,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     {
       kind: "direct_llm",
       label: "Direct API",
-      desc: "Anthropic, Gemini, OpenAI, OpenRouter, Ollama",
+      desc: "Anthropic, Gemini, OpenAI, OpenRouter, Ollama, 9router",
       ready: true,
     },
   ];

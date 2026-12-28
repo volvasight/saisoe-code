@@ -945,116 +945,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "prabu-agents"
-version = "1.3.1"
-dependencies = [
- "anyhow",
- "async-trait",
- "chrono",
- "libc",
- "prabu-core",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "prabu-box"
-version = "1.3.1"
-dependencies = [
- "anyhow",
- "ar",
- "flate2",
- "hex",
- "lzma-rs",
- "reqwest",
- "ruzstd",
- "serde",
- "serde_json",
- "sha2",
- "tar",
- "tempfile",
- "tokio",
- "walkdir",
-]
-
-[[package]]
-name = "prabu-core"
-version = "1.3.1"
-dependencies = [
- "anyhow",
- "chrono",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "uuid",
- "walkdir",
-]
-
-[[package]]
-name = "prabu-daemon"
-version = "1.3.1"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "bytes",
- "chrono",
- "flate2",
- "futures-util",
- "hex",
- "libc",
- "prabu-agents",
- "prabu-box",
- "prabu-core",
- "prabu-pty",
- "rand 0.8.8",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "tar",
- "tempfile",
- "tokio",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "walkdir",
-]
-
-[[package]]
-name = "prabu-mcp"
-version = "1.3.1"
-dependencies = [
- "anyhow",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "prabu-pty"
-version = "1.3.1"
-dependencies = [
- "anyhow",
- "libc",
- "prabu-core",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1362,6 +1252,116 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
+name = "saisoe-agents"
+version = "1.4.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "libc",
+ "reqwest",
+ "saisoe-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "saisoe-box"
+version = "1.4.0"
+dependencies = [
+ "anyhow",
+ "ar",
+ "flate2",
+ "hex",
+ "lzma-rs",
+ "reqwest",
+ "ruzstd",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "tokio",
+ "walkdir",
+]
+
+[[package]]
+name = "saisoe-core"
+version = "1.4.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+ "walkdir",
+]
+
+[[package]]
+name = "saisoe-daemon"
+version = "1.4.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "bytes",
+ "chrono",
+ "flate2",
+ "futures-util",
+ "hex",
+ "libc",
+ "rand 0.8.8",
+ "regex",
+ "reqwest",
+ "saisoe-agents",
+ "saisoe-box",
+ "saisoe-core",
+ "saisoe-pty",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "walkdir",
+]
+
+[[package]]
+name = "saisoe-mcp"
+version = "1.4.0"
+dependencies = [
+ "anyhow",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "saisoe-pty"
+version = "1.4.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "saisoe-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "same-file"

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Prabu Code</string>
-    <string name="notif_channel_daemon">Prabu Code Engine</string>
+    <string name="app_name">SaIsoE Code</string>
+    <string name="notif_channel_daemon">SaIsoE Code Engine</string>
     <string name="notif_channel_attention">Agent Attention</string>
 </resources>

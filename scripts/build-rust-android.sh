@@ -32,12 +32,12 @@ export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TARGET_CC"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
 
 cd "$ROOT"
-echo "Cross-compiling prabu-daemon, prabu-box, and prabu-ctl for aarch64-linux-android..."
+echo "Cross-compiling saisoe-daemon, saisoe-box, and saisoe-ctl for aarch64-linux-android..."
 cargo build --release --target aarch64-linux-android \
-  -p prabu-daemon \
-  -p prabu-box \
-  -p prabu-mcp
+  -p saisoe-daemon \
+  -p saisoe-box \
+  -p saisoe-mcp
 
-ls -lh "$ROOT/target/aarch64-linux-android/release/prabu-daemon" \
-       "$ROOT/target/aarch64-linux-android/release/prabu-box" \
-       "$ROOT/target/aarch64-linux-android/release/prabu-ctl"
+ls -lh "$ROOT/target/aarch64-linux-android/release/saisoe-daemon" \
+       "$ROOT/target/aarch64-linux-android/release/saisoe-box" \
+       "$ROOT/target/aarch64-linux-android/release/saisoe-ctl"

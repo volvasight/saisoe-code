@@ -242,7 +242,7 @@ export interface DaemonInfo {
   sh_available: boolean;
   dash_installed: boolean;
   git_available: boolean;
-  prabu_ctl_available: boolean;
+  saisoe_ctl_available: boolean;
   opencode_available: boolean;
   ssh_available: boolean;
   claude_native?: NativeClaudeStatus;
@@ -353,7 +353,7 @@ export type WsMessage =
 
 declare global {
   interface Window {
-    PrabuHost?: {
+    SaisoeHost?: {
       pickFolder?: (cap: string) => void;
       requestAllFilesAccess?: (cap: string) => void;
       openExternalUrl?: (cap: string, url: string) => void;
@@ -368,9 +368,9 @@ declare global {
       startVoiceDictation?: (cap: string, languageTag: string) => boolean;
       getCapabilityToken?: () => string;
     };
-    __PRABU_TOKEN__?: string;
-    __PRABU_CAP__?: string;
-    __prabuHandleBack?: () => boolean;
+    __SAISOE_TOKEN__?: string;
+    __SAISOE_CAP__?: string;
+    __saisoeHandleBack?: () => boolean;
   }
 }
 
@@ -412,11 +412,11 @@ export interface PreviewServer {
 }
 
 export function getHostToken(): string | null {
-  if (window.__PRABU_TOKEN__) return window.__PRABU_TOKEN__;
+  if (window.__SAISOE_TOKEN__) return window.__SAISOE_TOKEN__;
   const url = new URL(window.location.href);
   const fromUrl = url.searchParams.get("token");
   if (fromUrl) {
-    sessionStorage.setItem("prabu_token", fromUrl);
+    sessionStorage.setItem("saisoe_token", fromUrl);
     if (window.history && typeof window.history.replaceState === "function") {
       url.searchParams.delete("token");
       const next = `${url.pathname}${url.search}${url.hash}`;
@@ -424,7 +424,7 @@ export function getHostToken(): string | null {
     }
     return fromUrl;
   }
-  return sessionStorage.getItem("prabu_token");
+  return sessionStorage.getItem("saisoe_token");
 }
 
 function buildHeaders(extra?: HeadersInit): Headers {
@@ -464,6 +464,22 @@ export function wsUrl(path: string): string {
   const sep = path.includes("?") ? "&" : "?";
   const query = tok ? `${sep}token=${encodeURIComponent(tok)}` : "";
   return `${proto}//${window.location.host}${path}${query}`;
+}
+
+export interface NineRouterApplyResult {
+  engine: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface NineRouterStatus {
+  configured: boolean;
+  base_url: string;
+  model: string;
+  key_configured: boolean;
+  key_hint: string;
+  error: string | null;
+  applied?: NineRouterApplyResult[];
 }
 
 export const api = {
@@ -714,6 +730,17 @@ export const api = {
       method: "POST",
       body: JSON.stringify(updates),
     }),
+  getNineRouter: () => req<NineRouterStatus>("/api/nine-router"),
+  updateNineRouter: (body: {
+    base_url?: string;
+    api_key?: string;
+    model?: string;
+    clear?: boolean;
+  }) =>
+    req<NineRouterStatus>("/api/nine-router", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   getSettings: () =>
     req<{
       max_workers: number;
@@ -805,10 +832,10 @@ export function agentLabel(kind: AgentKind): string {
 }
 
 export function syncHostTheme(resolved: ResolvedTheme): void {
-  const cap = window.__PRABU_CAP__ || window.PrabuHost?.getCapabilityToken?.() || "";
-  if (window.PrabuHost?.setTheme && cap) {
+  const cap = window.__SAISOE_CAP__ || window.SaisoeHost?.getCapabilityToken?.() || "";
+  if (window.SaisoeHost?.setTheme && cap) {
     try {
-      window.PrabuHost.setTheme(cap, resolved);
+      window.SaisoeHost.setTheme(cap, resolved);
     } catch {
       // ignore host bridge errors in browser preview
     }
@@ -816,10 +843,10 @@ export function syncHostTheme(resolved: ResolvedTheme): void {
 }
 
 export function reloadHostWebApp(): void {
-  const cap = window.__PRABU_CAP__ || window.PrabuHost?.getCapabilityToken?.() || "";
-  if (window.PrabuHost?.reloadWebApp && cap) {
+  const cap = window.__SAISOE_CAP__ || window.SaisoeHost?.getCapabilityToken?.() || "";
+  if (window.SaisoeHost?.reloadWebApp && cap) {
     try {
-      window.PrabuHost.reloadWebApp(cap);
+      window.SaisoeHost.reloadWebApp(cap);
       return;
     } catch {
       // fallback to browser reload
@@ -833,10 +860,10 @@ export function reloadHostWebApp(): void {
 export function installHostApk(
   fileName: string
 ): "started" | "needs_permission" | "not_found" | "unsupported" {
-  const cap = window.__PRABU_CAP__ || window.PrabuHost?.getCapabilityToken?.() || "";
-  if (window.PrabuHost?.installApk && cap) {
+  const cap = window.__SAISOE_CAP__ || window.SaisoeHost?.getCapabilityToken?.() || "";
+  if (window.SaisoeHost?.installApk && cap) {
     try {
-      const res = window.PrabuHost.installApk(cap, fileName);
+      const res = window.SaisoeHost.installApk(cap, fileName);
       if (res === "started" || res === "needs_permission" || res === "not_found") {
         return res;
       }
@@ -848,17 +875,17 @@ export function installHostApk(
 }
 
 export function saveHostSecret(key: string, value: string): boolean {
-  const cap = window.__PRABU_CAP__ || window.PrabuHost?.getCapabilityToken?.() || "";
-  if (window.PrabuHost?.saveSecret && cap) {
-    return window.PrabuHost.saveSecret(cap, key, value);
+  const cap = window.__SAISOE_CAP__ || window.SaisoeHost?.getCapabilityToken?.() || "";
+  if (window.SaisoeHost?.saveSecret && cap) {
+    return window.SaisoeHost.saveSecret(cap, key, value);
   }
   return false;
 }
 
 export function deleteHostSecret(key: string): boolean {
-  const cap = window.__PRABU_CAP__ || window.PrabuHost?.getCapabilityToken?.() || "";
-  if (window.PrabuHost?.deleteSecret && cap) {
-    return window.PrabuHost.deleteSecret(cap, key);
+  const cap = window.__SAISOE_CAP__ || window.SaisoeHost?.getCapabilityToken?.() || "";
+  if (window.SaisoeHost?.deleteSecret && cap) {
+    return window.SaisoeHost.deleteSecret(cap, key);
   }
   return false;
 }

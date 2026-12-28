@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REPO=""
 BASE_URL=""
-NOTES="Prabu Code OTA release"
+NOTES="SaIsoE Code OTA release"
 SKIP_APK=0
 
 while [[ $# -gt 0 ]]; do
@@ -58,11 +58,11 @@ else
   bash "$ROOT/scripts/build-web.sh"
 fi
 
-WEB_ARCHIVE="prabu-web-v${VERSION}.tar.gz"
+WEB_ARCHIVE="saisoe-web-v${VERSION}.tar.gz"
 WEB_ARCHIVE_PATH="$ROOT/dist/$WEB_ARCHIVE"
 tar -czf "$WEB_ARCHIVE_PATH" -C "$ROOT/web/dist" .
 
-APK_NAME="PrabuCode-v${VERSION}-arm64.apk"
+APK_NAME="SaIsoECode-v${VERSION}-arm64.apk"
 APK_PATH="$ROOT/dist/$APK_NAME"
 
 if [[ -n "$BASE_URL" ]]; then

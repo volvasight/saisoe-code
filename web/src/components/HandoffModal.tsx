@@ -245,7 +245,7 @@ export const HandoffModal: React.FC<HandoffModalProps> = ({
                     <input
                       value={branch}
                       onChange={(e) => setBranch(e.target.value)}
-                      placeholder="auto: prabu/<slug>"
+                      placeholder="auto: saisoe/<slug>"
                     />
                   </label>
                 ) : (

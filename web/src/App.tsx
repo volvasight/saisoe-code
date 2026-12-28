@@ -89,7 +89,7 @@ function slugifyName(name: string): string {
 
 function readInitialThemePref(): ThemePreference {
   try {
-    const raw = localStorage.getItem("prabu_theme");
+    const raw = localStorage.getItem("saisoe_theme");
     if (raw === "light" || raw === "dark" || raw === "system") return raw;
   } catch {
     // ignore storage errors
@@ -300,7 +300,7 @@ export const App: React.FC = () => {
   // Persist preference, apply data-theme, update theme-color meta, and sync Android chrome
   useEffect(() => {
     try {
-      localStorage.setItem("prabu_theme", themePref);
+      localStorage.setItem("saisoe_theme", themePref);
     } catch {
       // ignore storage errors
     }
@@ -340,7 +340,7 @@ export const App: React.FC = () => {
 
   // Native Android back button handler (strict top-down dismissal).
   useEffect(() => {
-    window.__prabuHandleBack = () => {
+    window.__saisoeHandleBack = () => {
       if (showPalette) {
         setShowPalette(false);
         return true;
@@ -382,7 +382,7 @@ export const App: React.FC = () => {
       return false;
     };
     return () => {
-      delete window.__prabuHandleBack;
+      delete window.__saisoeHandleBack;
     };
   }, [
     showPalette,
@@ -408,7 +408,7 @@ export const App: React.FC = () => {
   }, []);
 
   const defaultProjectBase =
-    daemonInfo?.default_project_base || "/data/data/com.prb.cc/files/usr/home";
+    daemonInfo?.default_project_base || "/data/data/id.volvasight.saisoecode/files/usr/home";
 
   const openNewProjectModal = () => {
     setPathEditedManually(false);
@@ -463,7 +463,7 @@ export const App: React.FC = () => {
         }
       } catch (e: unknown) {
         if (e instanceof Error && e.message.includes("401")) {
-          notify("Unauthorized — open via Prabu Code Android app or pass ?token=...");
+          notify("Unauthorized — open via SaIsoE Code Android app or pass ?token=...");
         }
       }
     },
@@ -808,11 +808,11 @@ export const App: React.FC = () => {
               break;
             case "open_external_url": {
               const cap =
-                window.__PRABU_CAP__ ||
-                window.PrabuHost?.getCapabilityToken?.() ||
+                window.__SAISOE_CAP__ ||
+                window.SaisoeHost?.getCapabilityToken?.() ||
                 "";
-              if (cap && window.PrabuHost?.openExternalUrl) {
-                window.PrabuHost.openExternalUrl(cap, msg.url);
+              if (cap && window.SaisoeHost?.openExternalUrl) {
+                window.SaisoeHost.openExternalUrl(cap, msg.url);
               }
               notify(`Opening browser: ${msg.url}`);
               break;
@@ -864,10 +864,10 @@ export const App: React.FC = () => {
     const onVis = () => {
       if (document.visibilityState === "visible") resync();
     };
-    window.addEventListener("prabu:host-resume", resync);
+    window.addEventListener("saisoe:host-resume", resync);
     document.addEventListener("visibilitychange", onVis);
     return () => {
-      window.removeEventListener("prabu:host-resume", resync);
+      window.removeEventListener("saisoe:host-resume", resync);
       document.removeEventListener("visibilitychange", onVis);
     };
   }, [activeProjectId, activeSessionId, loadWorkspace]);
@@ -1605,7 +1605,7 @@ export const App: React.FC = () => {
                   <span className="session-heading">{activeSession.title}</span>
                 </button>
               ) : !showSidebar || isCompact ? (
-                <span className="header-brand-wordmark">Prabu Code</span>
+                <span className="header-brand-wordmark">SaIsoE Code</span>
               ) : null}
             </div>
           </div>
@@ -1710,7 +1710,7 @@ export const App: React.FC = () => {
                 <span className="ota-banner-text truncate">
                   {otaCheck.web_update_available && otaCheck.manifest.web
                     ? `Web UI v${otaCheck.manifest.web.version} available`
-                    : `Prabu Code v${otaCheck.manifest.app?.version} available`}
+                    : `SaIsoE Code v${otaCheck.manifest.app?.version} available`}
                 </span>
                 <div className="ota-banner-actions">
                   <button

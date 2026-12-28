@@ -1,0 +1,804 @@
+use crate::prefix::{rewrite_file_bytes, rewrite_symlink_target};
+use anyhow::{anyhow, Context, Result};
+use flate2::read::GzDecoder;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::io::{Cursor, Read};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::Semaphore;
+
+pub const DEFAULT_TERMUX_REPO: &str = "https://packages.termux.dev/apt/termux-main";
+pub const DEFAULT_GLIBC_REPO: &str = "https://packages.termux.dev/apt/termux-glibc";
+pub const PRESETS: &[(&str, &str)] = &[
+    ("dash", "POSIX /bin/sh shell required by Termux wrapper scripts (opencode, git)"),
+    ("ca-certificates", "Mozilla TLS root CA bundle for HTTPS/git/curl"),
+    ("git", "Distributed version control for parallel worktrees"),
+    ("ripgrep", "Fast regex code search engine (rg)"),
+    ("bash", "GNU Bourne-Again shell"),
+    ("opencode", "OpenCode CLI & ACP v1 coding agent (Bun + ripgrep)"),
+    ("glibc", "GNU C Library + ld-linux-aarch64.so.1 for Native Claude Code"),
+    ("nodejs", "Node.js JavaScript runtime for MCP/tooling"),
+    ("nodejs-lts", "Node.js 24 LTS native Bionic runtime (Qwen, Kimi, MiniMax, DeepSeek, OpenClaw, ZCode)"),
+    ("python", "Python 3 interpreter"),
+    ("uv", "Fast Rust Python package installer for Hermes Agent"),
+    ("bun", "Fast JavaScript/TypeScript runtime"),
+    ("openssh", "SSH client for optional remote host sessions"),
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackageRecord {
+    pub package: String,
+    pub version: String,
+    pub depends: Vec<String>,
+    pub recommends: Vec<String>,
+    pub filename: String,
+    pub sha256: String,
+    pub size: u64,
+    pub description: String,
+    #[serde(default)]
+    pub repo_base: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstalledPackage {
+    pub package: String,
+    pub version: String,
+    pub files_count: usize,
+    pub installed_at: String,
+}
+
+/// Parses a Termux/Debian `Packages` index text into structured records.
+pub fn parse_packages_index(text: &str) -> Vec<PackageRecord> {
+    let mut records = Vec::new();
+    for stanza in text.split("\n\n") {
+        let trimmed = stanza.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut package = String::new();
+        let mut version = String::new();
+        let mut depends = Vec::new();
+        let mut recommends = Vec::new();
+        let mut filename = String::new();
+        let mut sha256 = String::new();
+        let mut size = 0u64;
+        let mut description = String::new();
+        let mut current_key = String::new();
+
+        for line in trimmed.lines() {
+            if line.starts_with(' ') || line.starts_with('\t') {
+                if current_key == "Description" {
+                    let cont = line.trim();
+                    if cont != "." && description.len() < 400 {
+                        if !description.is_empty() {
+                            description.push(' ');
+                        }
+                        description.push_str(cont);
+                    }
+                }
+                continue;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim();
+                let val = v.trim();
+                current_key = key.to_string();
+                match key {
+                    "Package" => package = val.to_string(),
+                    "Version" => version = val.to_string(),
+                    "Depends" | "Pre-Depends" => {
+                        depends.extend(parse_dep_list(val));
+                    }
+                    "Recommends" => {
+                        recommends.extend(parse_dep_list(val));
+                    }
+                    "Filename" => filename = val.to_string(),
+                    "SHA256" => sha256 = val.to_ascii_lowercase(),
+                    "Size" => size = val.parse().unwrap_or(0),
+                    "Description" => {
+                        description = val.to_string();
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !package.is_empty() && !filename.is_empty() {
+            records.push(PackageRecord {
+                package,
+                version,
+                depends,
+                recommends,
+                filename,
+                sha256,
+                size,
+                description,
+                repo_base: None,
+            });
+        }
+    }
+    records
+}
+
+fn parse_dep_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .filter_map(|item| {
+            // Take the first alternative in `foo | bar`
+            let first = item.split('|').next()?.trim();
+            // Strip version constraints like `libc++ (>= 26)`
+            let name = first.split_whitespace().next()?.trim();
+            // Strip `:any` multiarch suffix if present
+            let name = name.split(':').next()?.trim();
+            if name.is_empty() {
+                None
+            } else {
+                Some(name.to_string())
+            }
+        })
+        .collect()
+}
+
+/// Resolves transitive dependencies in post-order (dependencies before dependents),
+/// skipping cycles and already-installed packages.
+pub fn resolve_dependencies(
+    index: &HashMap<String, PackageRecord>,
+    requested: &[String],
+    installed: &HashSet<String>,
+) -> Result<Vec<PackageRecord>> {
+    let mut visiting = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut order = Vec::new();
+
+    fn dfs(
+        name: &str,
+        index: &HashMap<String, PackageRecord>,
+        installed: &HashSet<String>,
+        visiting: &mut HashSet<String>,
+        visited: &mut HashSet<String>,
+        order: &mut Vec<PackageRecord>,
+        is_root: bool,
+    ) -> Result<()> {
+        if visited.contains(name) || installed.contains(name) {
+            return Ok(());
+        }
+        if visiting.contains(name) {
+            return Ok(()); // Cycle-safe
+        }
+        let Some(rec) = index.get(name) else {
+            if is_root {
+                return Err(anyhow!("package `{name}` not found in index (try `pkg update`)"));
+            }
+            return Ok(()); // Skip missing virtual/optional transitive deps
+        };
+        visiting.insert(name.to_string());
+        for dep in &rec.depends {
+            dfs(dep, index, installed, visiting, visited, order, false)?;
+        }
+        visiting.remove(name);
+        visited.insert(name.to_string());
+        order.push(rec.clone());
+        Ok(())
+    }
+
+    for name in requested {
+        dfs(name, index, installed, &mut visiting, &mut visited, &mut order, true)?;
+    }
+
+    Ok(order)
+}
+
+pub fn ensure_dns_files(prefix: &Path) -> Result<()> {
+    for rel in ["etc", "glibc/etc"] {
+        let dir = prefix.join(rel);
+        std::fs::create_dir_all(&dir)?;
+        let resolv = dir.join("resolv.conf");
+        let resolv_empty = std::fs::metadata(&resolv)
+            .map(|m| m.len() == 0)
+            .unwrap_or(true);
+        if resolv_empty {
+            std::fs::write(&resolv, "nameserver 1.1.1.1\nnameserver 8.8.8.8\n")?;
+        }
+        let hosts = dir.join("hosts");
+        let hosts_empty = std::fs::metadata(&hosts)
+            .map(|m| m.len() == 0)
+            .unwrap_or(true);
+        if hosts_empty {
+            std::fs::write(&hosts, "127.0.0.1 localhost\n::1 ip6-localhost\n")?;
+        }
+        let nss = dir.join("nsswitch.conf");
+        let nss_empty = std::fs::metadata(&nss)
+            .map(|m| m.len() == 0)
+            .unwrap_or(true);
+        if nss_empty {
+            std::fs::write(&nss, "hosts: files dns\n")?;
+        }
+    }
+    Ok(())
+}
+
+pub fn ensure_open_url_wrapper(prefix: &Path, target_pkg: &str) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let pkg_str = target_pkg;
+        let shebang = if prefix.to_string_lossy().starts_with("/data/") {
+            format!("#!/data/data/{pkg_str}/files/usr/bin/sh")
+        } else {
+            "#!/bin/sh".to_string()
+        };
+        let script = format!(
+            "{shebang}\n\
+             URL=\"${{1:-}}\"\n\
+             [ -n \"$URL\" ] || exit 0\n\
+             PREFIX_DIR=\"${{PREFIX:-$(cd \"$(dirname \"$0\")/..\" && pwd)}}\"\n\
+             if [ -x \"$PREFIX_DIR/bin/saisoe-box\" ]; then\n\
+               exec \"$PREFIX_DIR/bin/saisoe-box\" open-url \"$URL\"\n\
+             fi\n\
+             echo \"$URL\"\n"
+        );
+        let bin_dir = prefix.join("bin");
+        std::fs::create_dir_all(&bin_dir)?;
+        for name in ["saisoe-open-url", "xdg-open"] {
+            let p = bin_dir.join(name);
+            if p.symlink_metadata().is_ok() {
+                let _ = std::fs::remove_file(&p);
+            }
+            std::fs::write(&p, &script)?;
+            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    Ok(())
+}
+
+pub fn bootstrap_prefix(prefix: &Path, target_pkg: &str) -> Result<()> {
+    let dirs = [
+        "bin",
+        "lib",
+        "etc",
+        "glibc/etc",
+        "share",
+        "tmp",
+        "home",
+        "var/lib/saisoe-pkg",
+        "var/cache/saisoe-pkg",
+    ];
+    for d in dirs {
+        std::fs::create_dir_all(prefix.join(d))?;
+    }
+    let pkg_str = target_pkg;
+    let profile = prefix.join("etc/profile");
+    if !profile.exists() {
+        std::fs::write(
+            &profile,
+            format!(
+                "export PREFIX=\"/data/data/{pkg_str}/files/usr\"\n\
+                 export PATH=\"$PREFIX/bin:$PATH\"\n\
+                 export TMPDIR=\"$PREFIX/tmp\"\n"
+            ),
+        )?;
+    }
+    ensure_dns_files(prefix)?;
+    #[cfg(unix)]
+    {
+        let sh_link = prefix.join("bin/sh");
+        if sh_link.symlink_metadata().is_err() && Path::new("/system/bin/sh").exists() {
+            let _ = std::os::unix::fs::symlink("/system/bin/sh", &sh_link);
+        }
+    }
+    ensure_open_url_wrapper(prefix, target_pkg)?;
+    Ok(())
+}
+
+/// Extracts a `.deb` archive (`ar` -> `data.tar.{xz,gz,zst}`) into `prefix` with
+/// path remapping (`./data/data/com.termux/files/usr/...` -> `$PREFIX/...`) and
+/// on-the-fly prefix rewriting (see `prefix::rewrite_file_bytes`).
+pub fn extract_deb_bytes(
+    deb_bytes: &[u8],
+    prefix: &Path,
+    target_pkg: &str,
+) -> Result<usize> {
+    let mut archive = ar::Archive::new(Cursor::new(deb_bytes));
+    let mut data_entry_name = String::new();
+    let mut data_bytes = Vec::new();
+
+    while let Some(entry_res) = archive.next_entry() {
+        let mut entry = entry_res.context("read ar entry in .deb")?;
+        let name = String::from_utf8_lossy(entry.header().identifier()).trim().to_string();
+        if name.starts_with("data.tar") {
+            data_entry_name = name;
+            entry.read_to_end(&mut data_bytes)?;
+            break;
+        }
+    }
+
+    if data_entry_name.is_empty() {
+        return Err(anyhow!(".deb archive missing data.tar.* member"));
+    }
+
+    let tar_bytes: Vec<u8> = if data_entry_name.ends_with(".gz") {
+        let mut dec = GzDecoder::new(Cursor::new(&data_bytes));
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out).context("decompress data.tar.gz")?;
+        out
+    } else if data_entry_name.ends_with(".xz") {
+        let mut out = Vec::new();
+        lzma_rs::xz_decompress(&mut Cursor::new(&data_bytes), &mut out)
+            .map_err(|e| anyhow!("decompress data.tar.xz: {e}"))?;
+        out
+    } else if data_entry_name.ends_with(".zst") {
+        let mut dec = ruzstd::StreamingDecoder::new(Cursor::new(&data_bytes))
+            .map_err(|e| anyhow!("init zstd decoder: {e}"))?;
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out).context("decompress data.tar.zst")?;
+        out
+    } else if data_entry_name.ends_with(".tar") {
+        data_bytes
+    } else {
+        return Err(anyhow!("unsupported .deb data archive format: {data_entry_name}"));
+    };
+
+    let mut tar_archive = tar::Archive::new(Cursor::new(&tar_bytes));
+    let mut extracted_files = 0usize;
+
+    for item in tar_archive.entries().context("iterate tar entries")? {
+        let mut entry = item.context("read tar entry")?;
+        let raw_path = entry.path()?.to_string_lossy().to_string();
+        let Some(rel_path) = remap_termux_usr_path(&raw_path) else {
+            continue;
+        };
+        if rel_path.is_empty() {
+            continue;
+        }
+        let dest = safe_join_rel(prefix, &rel_path)?;
+        let entry_type = entry.header().entry_type();
+        let mode = entry.header().mode().unwrap_or(0o644);
+
+        if entry_type.is_dir() {
+            std::fs::create_dir_all(&dest)?;
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        if entry_type.is_symlink() {
+            let link_name = entry
+                .link_name()?
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let (patched_link, _) = rewrite_symlink_target(&link_name, target_pkg);
+            if dest.exists() || dest.symlink_metadata().is_ok() {
+                let _ = std::fs::remove_file(&dest);
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&patched_link, &dest)?;
+            extracted_files += 1;
+            continue;
+        }
+
+        if entry_type.is_hard_link() {
+            if let Some(link_target) = entry.link_name()? {
+                let lt = link_target.to_string_lossy().to_string();
+                if let Some(lt_rel) = remap_termux_usr_path(&lt) {
+                    let lt_dest = safe_join_rel(prefix, &lt_rel)?;
+                    if dest.exists() {
+                        let _ = std::fs::remove_file(&dest);
+                    }
+                    if lt_dest.exists() {
+                        let _ = std::fs::hard_link(&lt_dest, &dest);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if entry_type.is_file() {
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf)?;
+            let (buf, _) = rewrite_file_bytes(&buf, target_pkg);
+            if dest.exists() || dest.symlink_metadata().is_ok() {
+                let _ = std::fs::remove_file(&dest);
+            }
+            std::fs::write(&dest, &buf)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode & 0o7777));
+            }
+            extracted_files += 1;
+        }
+    }
+
+    Ok(extracted_files)
+}
+
+fn remap_termux_usr_path(raw: &str) -> Option<String> {
+    let normalized = raw.trim_start_matches("./").trim_start_matches('/');
+    const PREFIX_MARKER: &str = "data/data/com.termux/files/usr";
+    if normalized == PREFIX_MARKER {
+        return Some(String::new());
+    }
+    if let Some(rest) = normalized.strip_prefix("data/data/com.termux/files/usr/") {
+        return Some(rest.to_string());
+    }
+    None
+}
+
+fn safe_join_rel(root: &Path, rel: &str) -> Result<PathBuf> {
+    let p = Path::new(rel);
+    for c in p.components() {
+        if matches!(c, Component::ParentDir | Component::RootDir) {
+            return Err(anyhow!("unsafe tar entry path: {rel}"));
+        }
+    }
+    Ok(root.join(p))
+}
+
+#[derive(Clone)]
+pub struct PkgManager {
+    pub prefix: PathBuf,
+    pub target_pkg: String,
+    pub repo_url: String,
+    pub glibc_repo_url: String,
+    http: reqwest::Client,
+}
+
+impl PkgManager {
+    pub fn new(prefix: PathBuf, target_pkg: String, repo_url: Option<String>) -> Self {
+        let http = reqwest::Client::builder()
+            .user_agent("saisoe-box/0.4.0 (Android ARM64)")
+            .build()
+            .unwrap_or_default();
+        let glibc_repo_url = std::env::var("SAISOE_GLIBC_REPO")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_GLIBC_REPO.to_string())
+            .trim_end_matches('/')
+            .to_string();
+        Self {
+            prefix,
+            target_pkg,
+            repo_url: repo_url
+                .unwrap_or_else(|| DEFAULT_TERMUX_REPO.to_string())
+                .trim_end_matches('/')
+                .to_string(),
+            glibc_repo_url,
+            http,
+        }
+    }
+
+    fn state_dir(&self) -> PathBuf {
+        self.prefix.join("var/lib/saisoe-pkg")
+    }
+
+    fn index_path(&self) -> PathBuf {
+        self.state_dir().join("Packages")
+    }
+
+    fn glibc_index_path(&self) -> PathBuf {
+        self.state_dir().join("Packages.glibc")
+    }
+
+    fn installed_path(&self) -> PathBuf {
+        self.state_dir().join("installed.json")
+    }
+
+    pub async fn update(&self) -> Result<usize> {
+        bootstrap_prefix(&self.prefix, &self.target_pkg)?;
+        let url = format!(
+            "{}/dists/stable/main/binary-aarch64/Packages.gz",
+            self.repo_url
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .with_context(|| format!("fetch {url}"))?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("APT index returned HTTP {} for {url}", resp.status()));
+        }
+        let gz_bytes = resp.bytes().await?;
+        let mut decoder = GzDecoder::new(Cursor::new(&gz_bytes));
+        let mut text = String::new();
+        decoder.read_to_string(&mut text).context("gunzip Packages.gz")?;
+        std::fs::write(self.index_path(), &text)?;
+        let mut count = parse_packages_index(&text).len();
+
+        let glibc_url = format!(
+            "{}/dists/glibc/stable/binary-aarch64/Packages.gz",
+            self.glibc_repo_url
+        );
+        if let Ok(gresp) = self.http.get(&glibc_url).send().await {
+            if gresp.status().is_success() {
+                if let Ok(gbytes) = gresp.bytes().await {
+                    let mut gdec = GzDecoder::new(Cursor::new(&gbytes));
+                    let mut gtext = String::new();
+                    if gdec.read_to_string(&mut gtext).is_ok() {
+                        if std::fs::write(self.glibc_index_path(), &gtext).is_ok() {
+                            count += parse_packages_index(&gtext).len();
+                        }
+                    }
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    pub fn load_index_map(&self) -> Result<HashMap<String, PackageRecord>> {
+        let path = self.index_path();
+        if !path.exists() {
+            return Err(anyhow!(
+                "Package index not found at {}. Run `pkg update` first.",
+                path.display()
+            ));
+        }
+        let text = std::fs::read_to_string(path)?;
+        let mut map = HashMap::new();
+        for mut rec in parse_packages_index(&text) {
+            rec.repo_base = Some(self.repo_url.clone());
+            map.insert(rec.package.clone(), rec);
+        }
+        let glibc_path = self.glibc_index_path();
+        if glibc_path.exists() {
+            if let Ok(gtext) = std::fs::read_to_string(glibc_path) {
+                for mut rec in parse_packages_index(&gtext) {
+                    rec.repo_base = Some(self.glibc_repo_url.clone());
+                    map.entry(rec.package.clone()).or_insert(rec);
+                }
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn search(&self, query: &str) -> Result<Vec<PackageRecord>> {
+        let map = self.load_index_map()?;
+        let q = query.trim().to_ascii_lowercase();
+        let mut matches: Vec<PackageRecord> = map
+            .into_values()
+            .filter(|r| {
+                q.is_empty()
+                    || r.package.to_ascii_lowercase().contains(&q)
+                    || r.description.to_ascii_lowercase().contains(&q)
+            })
+            .collect();
+        matches.sort_by(|a, b| {
+            let a_exact = a.package.eq_ignore_ascii_case(&q);
+            let b_exact = b.package.eq_ignore_ascii_case(&q);
+            b_exact
+                .cmp(&a_exact)
+                .then_with(|| a.package.cmp(&b.package))
+        });
+        matches.truncate(100);
+        Ok(matches)
+    }
+
+    pub fn list_installed(&self) -> Vec<InstalledPackage> {
+        let path = self.installed_path();
+        if !path.exists() {
+            return Vec::new();
+        }
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_installed(&self, items: &[InstalledPackage]) -> Result<()> {
+        std::fs::create_dir_all(self.state_dir())?;
+        let json = serde_json::to_string_pretty(items)?;
+        std::fs::write(self.installed_path(), json)?;
+        Ok(())
+    }
+
+    pub async fn install<F>(&self, names: &[String], mut on_log: F) -> Result<Vec<InstalledPackage>>
+    where
+        F: FnMut(String) + Send,
+    {
+        bootstrap_prefix(&self.prefix, &self.target_pkg)?;
+        let needs_glibc_index = names
+            .iter()
+            .any(|n| n == "glibc" || n.ends_with("-glibc"))
+            && !self.glibc_index_path().exists();
+        if !self.index_path().exists() || needs_glibc_index {
+            on_log("Refreshing Termux package index (main + glibc)...".to_string());
+            let total = self.update().await?;
+            on_log(format!("Indexed {total} aarch64 packages."));
+        }
+
+        let index = self.load_index_map()?;
+        let mut installed_list = self.list_installed();
+        let installed_set: HashSet<String> =
+            installed_list.iter().map(|i| i.package.clone()).collect();
+
+        let mut effective_names: Vec<String> = Vec::new();
+        for essential in ["dash", "ca-certificates"] {
+            if index.contains_key(essential)
+                && !installed_set.contains(essential)
+                && !names.iter().any(|n| n == essential)
+            {
+                effective_names.push(essential.to_string());
+            }
+        }
+        effective_names.extend(names.iter().cloned());
+
+        let plan = resolve_dependencies(&index, &effective_names, &installed_set)?;
+        if plan.is_empty() {
+            on_log("All requested packages are already installed.".to_string());
+            return Ok(Vec::new());
+        }
+
+        on_log(format!(
+            "Installing {} package(s): {}",
+            plan.len(),
+            plan.iter().map(|p| p.package.as_str()).collect::<Vec<_>>().join(", ")
+        ));
+
+        // Download up to 4 .deb packages concurrently.
+        let sem = Arc::new(Semaphore::new(4));
+        let mut tasks = Vec::new();
+        for rec in &plan {
+            let sem_c = sem.clone();
+            let http_c = self.http.clone();
+            let repo_base = rec.repo_base.as_deref().unwrap_or(&self.repo_url);
+            let url = format!("{repo_base}/{}", rec.filename);
+            let pkg_name = rec.package.clone();
+            let expected_sha = rec.sha256.clone();
+            tasks.push(tokio::spawn(async move {
+                let _permit = sem_c.acquire().await.map_err(|e| anyhow!("{e}"))?;
+                let resp = http_c
+                    .get(&url)
+                    .send()
+                    .await
+                    .with_context(|| format!("download {pkg_name}"))?;
+                if !resp.status().is_success() {
+                    return Err(anyhow!(
+                        "download {pkg_name} failed: HTTP {}",
+                        resp.status()
+                    ));
+                }
+                let bytes = resp.bytes().await?.to_vec();
+                if !expected_sha.is_empty() {
+                    let digest = hex::encode(Sha256::digest(&bytes));
+                    if digest != expected_sha {
+                        return Err(anyhow!(
+                            "SHA-256 mismatch for {pkg_name}: expected {expected_sha}, got {digest}"
+                        ));
+                    }
+                }
+                Ok::<(String, Vec<u8>), anyhow::Error>((pkg_name, bytes))
+            }));
+        }
+
+        let mut downloaded: HashMap<String, Vec<u8>> = HashMap::new();
+        for t in tasks {
+            let (name, bytes) = t.await.context("download task join")??;
+            on_log(format!("Downloaded & verified {name} ({} KB)", bytes.len() / 1024));
+            downloaded.insert(name, bytes);
+        }
+
+        // Extract sequentially in dependency order.
+        let mut newly_installed = Vec::new();
+        for rec in plan {
+            let bytes = downloaded
+                .remove(&rec.package)
+                .ok_or_else(|| anyhow!("missing downloaded bytes for {}", rec.package))?;
+            let count = extract_deb_bytes(&bytes, &self.prefix, &self.target_pkg)
+                .with_context(|| format!("extract {}", rec.package))?;
+            on_log(format!(
+                "Installed {} {} ({count} entries, prefix rewritten)",
+                rec.package, rec.version
+            ));
+            let entry = InstalledPackage {
+                package: rec.package.clone(),
+                version: rec.version.clone(),
+                files_count: count,
+                installed_at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs().to_string())
+                    .unwrap_or_default(),
+            };
+            installed_list.retain(|i| i.package != entry.package);
+            installed_list.push(entry.clone());
+            newly_installed.push(entry);
+        }
+
+        let _ = ensure_dns_files(&self.prefix);
+        let _ = ensure_open_url_wrapper(&self.prefix, &self.target_pkg);
+        self.save_installed(&installed_list)?;
+        Ok(newly_installed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+
+    const SAMPLE_PACKAGES: &str = "\
+Package: ripgrep
+Version: 14.1.0
+Depends: libc++ (>= 26), pcre2 | regex
+Filename: pool/main/r/ripgrep/ripgrep_14.1.0_aarch64.deb
+Size: 123456
+SHA256: abcdef
+Description: Fast line-oriented search tool
+ written in Rust.
+
+Package: libc++
+Version: 27c
+Filename: pool/main/l/libc++/libc++_27c_aarch64.deb
+Size: 654321
+SHA256: 123456
+Description: C++ Standard Library
+
+Package: pcre2
+Version: 10.44
+Depends: cyclic-pkg
+Filename: pool/main/p/pcre2/pcre2_10.44_aarch64.deb
+Size: 111
+SHA256: 222
+Description: Perl Compatible Regular Expressions
+
+Package: cyclic-pkg
+Version: 1.0
+Depends: pcre2
+Filename: pool/main/c/cyclic/cyclic_1.0_aarch64.deb
+Size: 10
+SHA256: 333
+Description: Cycle test
+";
+
+    #[test]
+    fn parses_stanzas_and_resolves_deps_safely() {
+        let recs = parse_packages_index(SAMPLE_PACKAGES);
+        assert_eq!(recs.len(), 4);
+        let map: HashMap<_, _> = recs.into_iter().map(|r| (r.package.clone(), r)).collect();
+        let rg = map.get("ripgrep").unwrap();
+        assert_eq!(rg.depends, vec!["libc++", "pcre2"]);
+        assert!(rg.description.contains("written in Rust."));
+
+        let order = resolve_dependencies(&map, &["ripgrep".into()], &HashSet::new()).unwrap();
+        let names: Vec<_> = order.iter().map(|r| r.package.as_str()).collect();
+        assert_eq!(names.last().copied(), Some("ripgrep"));
+        assert!(names.contains(&"libc++"));
+        assert!(names.contains(&"pcre2"));
+    }
+
+    #[test]
+    fn extracts_deb_and_rewrites_prefix() {
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            let payload = b"#!/data/data/com.termux/files/usr/bin/sh\necho ok\n";
+            let mut header = tar::Header::new_gnu();
+            header.set_path("data/data/com.termux/files/usr/bin/demo").unwrap();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append(&header, &payload[..]).unwrap();
+            builder.finish().unwrap();
+        }
+        let mut gz_buf = Vec::new();
+        {
+            let mut enc = GzEncoder::new(&mut gz_buf, Compression::default());
+            std::io::Write::write_all(&mut enc, &tar_buf).unwrap();
+            enc.finish().unwrap();
+        }
+        let mut deb_buf = Vec::new();
+        {
+            let mut ar_builder = ar::Builder::new(&mut deb_buf);
+            let mut h = ar::Header::new(b"data.tar.gz".to_vec(), gz_buf.len() as u64);
+            h.set_mode(0o644);
+            ar_builder.append(&h, Cursor::new(&gz_buf)).unwrap();
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let count = extract_deb_bytes(&deb_buf, tmp.path(), "id.volvasight.saisoecode").unwrap();
+        assert_eq!(count, 1);
+        let out = std::fs::read_to_string(tmp.path().join("bin/demo")).unwrap();
+        assert!(out.contains("/data/data/id.volvasight.saisoecode/files/usr/bin/sh"));
+    }
+}

@@ -1,8 +1,32 @@
 # Changelog
 
-All notable changes to **Prabu Code** are documented in this file.
+All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.4.0] - 2026-12-28
+
+SaIsoE Code begins here: a fork based on Prabu Code v1.3.1 (entries below are
+the upstream history). Rebranded throughout — package
+`id.volvasight.saisoecode`, own icon, `.saisoe` context board, `saisoe-ctl`
+MCP, `SAISOE_*` environment, OTA from `volvasight/saisoe-code` — with the
+original MIT/Apache-2.0 copyright and license texts kept.
+
+### Added
+- **9router Preset**: one address + key + model/combo in Settings drives
+  Claude Code, Codex, OpenCode, Kilo, Qwen, OpenClaw, Hermes, AGY and the
+  Direct API **9router** provider. The address is canonicalised (endpoint
+  suffixes stripped, reverse-proxy prefixes kept, unknown suffixes such as
+  `/v1/models` rejected); localhost/Tailscale addresses are accepted. The key
+  stays in AndroidKeyStore, reaches only those engines, and engine configs
+  reference it by environment variable. AGY via 9router is not yet proven
+  end-to-end.
+
+### Fixed
+- **Ollama Address**: Settings wrote `OLLAMA_HOST` while Direct API read
+  `OLLAMA_BASE_URL`, so the saved address never took effect. Settings now
+  writes `OLLAMA_BASE_URL` (bare host or `/v1` URL), the legacy value is
+  migrated, and `ANTHROPIC_BASE_URL` is reachable from Settings too.
 
 ## [1.3.1] - 2026-12-27
 
@@ -12,7 +36,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 - **Better Context Suggestions**: the composer no longer suggests a session whose last turn failed, offers context again when your own message failed, and lets you tap the name to choose another session.
 - **Repeated Tool Calls**: OpenCode, AGY and other ACP agents recorded the same tool call up to three times. Each call is now recorded once and updated as details arrive.
-- **Reading Other Sessions**: `prabu_session_read` shortens long tool input and output, and can return only the messages (`messages_only`), so agents spend fewer tokens on it.
+- **Reading Other Sessions**: `saisoe_session_read` shortens long tool input and output, and can return only the messages (`messages_only`), so agents spend fewer tokens on it.
 
 ## [1.3.0] - 2026-12-27
 
@@ -30,14 +54,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [1.2.3] - 2026-12-27
 
 ### Security
-- **Limited Tokens for Agents**: agents and terminals received the daemon's master token, which could also approve their own requests, delete sessions and replace saved API keys. Each session now gets its own token that only opens the `prabu_*` tools and `prabu-open-url`, and that stops working when the session is deleted or the app restarts.
+- **Limited Tokens for Agents**: agents and terminals received the daemon's master token, which could also approve their own requests, delete sessions and replace saved API keys. Each session now gets its own token that only opens the `saisoe_*` tools and `saisoe-open-url`, and that stops working when the session is deleted or the app restarts.
 - **Approval Setting Cannot Be Raised**: an agent that must ask for approval can no longer start a worker or handoff that runs without asking.
 
 ### Fixed
 - **Terminal Says Why It Closed**: when chat takes over an agent, or refuses to open its terminal, the Terminal tab now explains it instead of showing `code ?`.
 - **Terminal Right After a Turn**: opening the Terminal tab at the moment a turn finished could be refused as still working. It now waits briefly for the agent to exit.
 - **Terminals That Never Ended**: a process started at the same moment could inherit another terminal's descriptors, leaving that terminal shown as live after its program had exited.
-- **Handoffs Carry Context**: a short instruction such as "continue" was copied into the goal, summary and next steps, leaving the next agent without context. Handoffs now include the original request, the latest user messages, the previous agent's last reply, and files changed by any engine, and point to `prabu_session_read` for the rest.
+- **Handoffs Carry Context**: a short instruction such as "continue" was copied into the goal, summary and next steps, leaving the next agent without context. Handoffs now include the original request, the latest user messages, the previous agent's last reply, and files changed by any engine, and point to `saisoe_session_read` for the rest.
 - **Untouched Board Templates**: `PLAN.md`, `DECISIONS.md` and `BOARD.md` are no longer sent to agents until someone edits them.
 - **Crash on Long Non-ASCII Text**: shortening a diff, board document or file could panic when the cut fell inside a character such as `—`.
 
@@ -53,7 +77,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **`grep` and `find` in Claude Code Sessions**: Claude's built-in replacements failed with exit code 127 under the glibc loader, so agents could mistake a failed search for no results. The launcher now restores the commands installed in the prefix, without modifying the official binary, and existing installations are updated when the app starts.
 - **One Agent Process per Session**: a finished turn no longer drops the cancel handle of the turn that replaced it, so a third message or **Stop** always reaches the running agent. Each session now waits for its previous agent process to exit before resuming the conversation.
 - **Terminal and Chat No Longer Compete**: opening the Terminal tab while chat is working is refused instead of starting a second `--resume` process, and a new chat message closes the agent terminal first. Agent terminals stopped by a signal are not replaced by a fresh agent.
-- **`pkg` / `prabu` / `prabu-ctl` After APK Updates**: links in `$PREFIX/bin` that still point to the previous APK directory are now detected and replaced.
+- **`pkg` / `saisoe` / `saisoe-ctl` After APK Updates**: links in `$PREFIX/bin` that still point to the previous APK directory are now detected and replaced.
 
 ## [1.2.0] - 2026-12-27
 
@@ -68,19 +92,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 - **Global Permission Profile** (`Ask` / `Workspace` / `Full Auto`, default `Workspace`) in **Settings → Runtime** and `GET/POST /api/settings` (`permission_profile`), setting safe defaults for new sessions, Claude Code permission modes, and Codex sandbox modes.
-- **Native Android Background Approval Notifications**: IPC channel (`PRABU_ANDROID_IPC=1`) from `prabu-daemon` to `PrabuService` delivers attention alerts and Approve / Deny notification actions (`PendingIntent.getForegroundService` on API 26+) when the app is backgrounded.
+- **Native Android Background Approval Notifications**: IPC channel (`SAISOE_ANDROID_IPC=1`) from `saisoe-daemon` to `SaisoeService` delivers attention alerts and Approve / Deny notification actions (`PendingIntent.getForegroundService` on API 26+) when the app is backgrounded.
 - **Incremental Event Replay**: Added `GET /api/sessions/:id/events?since_seq=<seq>` backed by `DbHandle::list_events_since` for zero-gap WebSocket reconnect recovery.
 
 ### Changed & Optimized
 - **Process Hygiene & RAM Guard**: `PtyManager::kill` now terminates full Unix process groups (`SIGTERM` → `SIGKILL`) with `kill_all()` on shutdown; `AcpManager` enforces an LRU pool cap (default 3) and 10-minute idle TTL reaper via lock-free atomic activity tracking.
 - **Event-Driven Orchestrator**: Replaced 120ms SQLite polling in `wait_for_sessions` with broadcast-driven `tokio::select!` (`SessionUpdated`) plus a 2s safety tick.
-- **Smart Dynamic WakeLock & Resilient Supervisor**: `PrabuService` acquires `PARTIAL_WAKE_LOCK` only while turns or PTYs are active (releasing 30s after idle, 30m safety timeout) and resets restart backoff after 60s of healthy uptime.
+- **Smart Dynamic WakeLock & Resilient Supervisor**: `SaisoeService` acquires `PARTIAL_WAKE_LOCK` only while turns or PTYs are active (releasing 30s after idle, 30m safety timeout) and resets restart backoff after 60s of healthy uptime.
 - **WebSocket & Rendering Performance**: Persistent global `/ws/events` connection (never disconnects on session switch) with exponential backoff (`500ms → 5s`), `requestAnimationFrame` delta batching, code-split `TerminalPane` (deferred mount) and `SettingsModal` via `React.lazy`, memoized `MarkdownBody` & `AssistantMessageBubble`, and long-line parser guards.
 
 ### Security
 - **Loopback-Only Cleartext HTTP**: Replaced global `usesCleartextTraffic="true"` with `android/res/xml/network_security_config.xml` permitting cleartext strictly for `127.0.0.1` and `localhost`.
 - **Safe Codex Default**: Changed default/fallback Codex sandbox mode from `danger-full-access` to `workspace-write`.
-- **Secret Hygiene**: Applied `chmod 0600` + RAII deletion (`TempFileGuard`) on Claude CLI `prabu-mcp-<sid>.json` temp files and stripped `?token=` from browser/WebView URLs after session auth.
+- **Secret Hygiene**: Applied `chmod 0600` + RAII deletion (`TempFileGuard`) on Claude CLI `saisoe-mcp-<sid>.json` temp files and stripped `?token=` from browser/WebView URLs after session auth.
 
 ## [1.1.0] - 2026-12-27
 
@@ -99,15 +123,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [1.0.0] - 2026-12-27
 
-First public open-source release of Prabu Code.
+First public open-source release of SaIsoE Code.
 
 ### Added
-- **Default Out-of-the-Box Auto-Update**: Pre-configured default OTA feed (`suhendararyadi/prabu-code`) resolving to GitHub Releases `latest/download/manifest.json` (overridable or disableable in **Settings → System → Updates**).
+- **Default Out-of-the-Box Auto-Update**: Pre-configured default OTA feed (`volvasight/saisoe-code`) resolving to GitHub Releases `latest/download/manifest.json` (overridable or disableable in **Settings → System → Updates**).
 - **Hybrid 2-Tier OTA System**:
-  - Instant SHA-256 verified **Web Hot-OTA** (`prabu-web-vX.Y.Z.tar.gz`) with atomic swap, rollback backup (`files/web.backup`), archive traversal/symlink rejection, and `Cache-Control: no-cache` HTML headers.
+  - Instant SHA-256 verified **Web Hot-OTA** (`saisoe-web-vX.Y.Z.tar.gz`) with atomic swap, rollback backup (`files/web.backup`), archive traversal/symlink rejection, and `Cache-Control: no-cache` HTML headers.
   - In-app **1-Tap APK Updater** via pure-platform `ApkFileProvider` + `REQUEST_INSTALL_PACKAGES` and automatic unknown-sources permission resume.
   - Release packaging script (`scripts/build-ota.sh`) and automated GitHub Actions release workflow (`.github/workflows/release.yml`) with keystore guard.
 - **Mobile-First Agent UI**: Single-row header, slide-over edge-swipe drawer & inspector sheet, Home Canvas with quick-agent switcher & Instant Start, grouped/humanized tool activity timeline, smart auto-scroll FAB, floating composer with BottomSheet pickers, `Dark | Light | System` themes, monochrome text wordmark, and native Android Back integration.
 - **Unified Native CLI Engines**: Built-in support for **Claude Code** (native `glibc`), **OpenCode** (ACP v1 & TUI with free promo models), **AGY CLI** (Google Antigravity ACP v1 & TUI), **Codex CLI** (static musl), Direct API providers, and Remote SSH Hosts inside one consolidated `Engines` tab.
-- **Connected Multi-Agent Orchestration**: Handoff packets, parallel Git worktree workers, shared Context Board (`.prabu/context/{PLAN,DECISIONS,BOARD}.md`), and `prabu-ctl` MCP server (9 tools).
+- **Connected Multi-Agent Orchestration**: Handoff packets, parallel Git worktree workers, shared Context Board (`.saisoe/context/{PLAN,DECISIONS,BOARD}.md`), and `saisoe-ctl` MCP server (9 tools).
 - **Open-Source Community Setup**: CI workflow (`ci.yml`), `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `docs/ARCHITECTURE.md`, and Issue/PR templates.

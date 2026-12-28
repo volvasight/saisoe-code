@@ -911,7 +911,7 @@ export const DiffFilesPane: React.FC<DiffFilesPaneProps> = ({
           )}
           <div className="board-footer">
             <span className="muted-label">
-              {boardSavedMsg || (boardDirty ? "Unsaved changes" : "Stored in .prabu/context/")}
+              {boardSavedMsg || (boardDirty ? "Unsaved changes" : "Stored in .saisoe/context/")}
             </span>
             <button className="btn-sm btn-primary" onClick={() => void handleSaveBoard()}>
               <Save size={13} /> {boardDirty ? `Save* ${activeDoc}` : `Save ${activeDoc}`}

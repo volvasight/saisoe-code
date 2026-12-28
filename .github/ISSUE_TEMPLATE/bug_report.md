@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: Report a bug or unexpected behavior in Prabu Code
+about: Report a bug or unexpected behavior in SaIsoE Code
 title: "[Bug] "
 labels: bug
 ---
@@ -17,7 +17,7 @@ A concise description of what happened.
 What you expected to happen.
 
 ## Environment
-- Prabu Code version & build (from **Settings → System → Updates**):
+- SaIsoE Code version & build (from **Settings → System → Updates**):
 - Device & Android version (e.g., Galaxy Tab S9, Android 15):
 - Engine involved (if any): `Claude Code` / `OpenCode` / `AGY CLI` / `Codex CLI` / `Direct API` / `Terminal` / `OTA`
 - Logs or screenshots (please redact API keys and tokens):

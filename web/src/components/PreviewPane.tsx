@@ -67,7 +67,7 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
     const win = iframeRef.current?.contentWindow;
     if (!win) return;
     try {
-      win.postMessage({ type: "prabu:design-mode", enabled }, window.location.origin);
+      win.postMessage({ type: "saisoe:design-mode", enabled }, window.location.origin);
     } catch {
       // ignore cross-origin direct mode
     }
@@ -82,7 +82,7 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
   useEffect(() => {
     const onMessage = (e: MessageEvent) => {
       if (e.origin !== window.location.origin) return;
-      if (e.data?.type !== "prabu:element-picked" || !e.data.element) return;
+      if (e.data?.type !== "saisoe:element-picked" || !e.data.element) return;
       const el = e.data.element as PickedElement;
       const styleLines = Object.entries(el.styles || {})
         .filter(([, v]) => v && v !== "none" && v !== "0px" && v !== "auto")

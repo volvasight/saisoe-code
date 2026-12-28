@@ -23,6 +23,7 @@ import {
   NativeClaudeStatus,
   NativeCodexStatus,
   NativeEngineStatus,
+  NineRouterStatus,
   OtaCheckResult,
   OtaProgressEvent,
   OtaStatus,
@@ -64,10 +65,12 @@ const PRIMARY_SECRET_FIELDS = [
   { key: "GEMINI_API_KEY", label: "Google Gemini", desc: "Gemini API key (Direct LLM & AGY)" },
   { key: "OPENAI_API_KEY", label: "OpenAI", desc: "OpenAI API key" },
   { key: "OPENROUTER_API_KEY", label: "OpenRouter", desc: "Multi-provider API key" },
-  { key: "OLLAMA_HOST", label: "Ollama", desc: "e.g. http://127.0.0.1:11434" },
+  { key: "OLLAMA_BASE_URL", label: "Ollama", desc: "Base URL, e.g. http://127.0.0.1:11434 or …/v1" },
 ];
 
 const EXTRA_SECRET_FIELDS = [
+  { key: "ANTHROPIC_BASE_URL", label: "Anthropic Base URL", desc: "Optional custom Anthropic endpoint (no /v1)" },
+  { key: "OLLAMA_API_KEY", label: "Ollama API Key", desc: "Only if your Ollama server requires one" },
   { key: "KILOCODE_API_KEY", label: "Kilo Code", desc: "Kilo Code API key" },
   { key: "DASHSCOPE_API_KEY", label: "DashScope (Qwen)", desc: "Qwen Code / Alibaba Model Studio key" },
   { key: "MOONSHOT_API_KEY", label: "Moonshot (Kimi)", desc: "Kimi Code / Moonshot Open Platform key" },
@@ -114,6 +117,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [secretDrafts, setSecretDrafts] = useState<Record<string, string>>({});
   const [secretMsg, setSecretMsg] = useState("");
   const [secretErr, setSecretErr] = useState("");
+
+  const [nineStatus, setNineStatus] = useState<NineRouterStatus | null>(null);
+  const [nineBaseUrl, setNineBaseUrl] = useState("");
+  const [nineApiKey, setNineApiKey] = useState("");
+  const [nineModel, setNineModel] = useState("");
+  const [nineBusy, setNineBusy] = useState(false);
+  const [nineMsg, setNineMsg] = useState("");
+  const [nineErr, setNineErr] = useState("");
 
   const [presets, setPresets] = useState<PkgPreset[]>([]);
   const [installed, setInstalled] = useState<InstalledPkg[]>([]);
@@ -259,7 +270,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const loadAll = async () => {
     try {
-      const [i, sec, cat, br, set, cn, ag, cx, engs] = await Promise.all([
+      const [i, sec, cat, br, set, cn, ag, cx, engs, nine] = await Promise.all([
         api.getInfo(),
         api.getSecrets(),
         api.pkgCatalog(),
@@ -269,7 +280,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         api.getNativeAgyStatus(),
         api.getNativeCodexStatus(),
         api.getEnginesStatus(),
+        api.getNineRouter(),
       ]);
+      setNineStatus(nine);
+      setNineBaseUrl(nine.base_url || "");
+      setNineModel(nine.model || "");
       setInfo(i);
       setSecretsStatus(sec);
       setPresets(cat.presets);
@@ -381,6 +396,69 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       window.setTimeout(() => setSecretMsg(""), 2500);
     } catch (e: unknown) {
       setSecretErr(e instanceof Error ? e.message : `Failed clearing ${key}`);
+    }
+  };
+
+  const applyNineStatus = (status: NineRouterStatus) => {
+    setNineStatus(status);
+    setNineBaseUrl(status.base_url || "");
+    setNineModel(status.model || "");
+    setNineApiKey("");
+    const failed = (status.applied || []).filter((a) => !a.ok);
+    if (failed.length > 0) {
+      setNineErr(
+        `Preset saved, but ${failed.map((f) => f.engine).join(", ")} config could not be updated: ${failed[0].detail}`
+      );
+    }
+  };
+
+  const saveNineRouter = async () => {
+    setNineBusy(true);
+    setNineErr("");
+    setNineMsg("");
+    try {
+      const status = await api.updateNineRouter({
+        base_url: nineBaseUrl.trim(),
+        api_key: nineApiKey.trim() || undefined,
+        model: nineModel.trim(),
+      });
+      // Persist in the Android vault so the preset survives restarts. The
+      // canonical base URL comes back from the daemon.
+      saveHostSecret("NINEROUTER_BASE_URL", status.base_url);
+      if (nineApiKey.trim()) saveHostSecret("NINEROUTER_API_KEY", nineApiKey.trim());
+      if (status.model) {
+        saveHostSecret("NINEROUTER_MODEL", status.model);
+      } else {
+        deleteHostSecret("NINEROUTER_MODEL");
+      }
+      applyNineStatus(status);
+      setNineMsg(
+        status.configured
+          ? "9router preset active for Claude Code, Codex, OpenCode, Kilo, Qwen, OpenClaw, Hermes and AGY."
+          : "9router address saved. Add the API key to activate the preset."
+      );
+    } catch (e: unknown) {
+      setNineErr(e instanceof Error ? e.message : "Failed saving 9router preset");
+    } finally {
+      setNineBusy(false);
+    }
+  };
+
+  const clearNineRouter = async () => {
+    setNineBusy(true);
+    setNineErr("");
+    setNineMsg("");
+    try {
+      const status = await api.updateNineRouter({ clear: true });
+      deleteHostSecret("NINEROUTER_BASE_URL");
+      deleteHostSecret("NINEROUTER_API_KEY");
+      deleteHostSecret("NINEROUTER_MODEL");
+      applyNineStatus(status);
+      setNineMsg("9router preset removed from engine configs.");
+    } catch (e: unknown) {
+      setNineErr(e instanceof Error ? e.message : "Failed clearing 9router preset");
+    } finally {
+      setNineBusy(false);
     }
   };
 
@@ -557,7 +635,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                   <div className="secret-input-row">
                     <input
-                      type={f.key === "OLLAMA_HOST" ? "text" : "password"}
+                      type={f.key.endsWith("_BASE_URL") || f.key.endsWith("_HOST") ? "text" : "password"}
                       placeholder={`Paste ${f.key}…`}
                       value={secretDrafts[f.key] || ""}
                       onChange={(e) =>
@@ -886,11 +964,103 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               )}
 
               <div className="section-split-head">
+                <span className="section-label">9router</span>
+                <span className={`status-pill ${nineStatus?.configured ? "ok" : ""}`}>
+                  {nineStatus?.configured
+                    ? `Active${nineStatus.key_hint ? ` (${nineStatus.key_hint})` : ""}`
+                    : nineStatus?.base_url
+                    ? "Address saved, key missing"
+                    : "Not set"}
+                </span>
+              </div>
+              <p className="modal-desc">
+                Fill in once: Claude Code, Codex, OpenCode, Kilo, Qwen, OpenClaw, Hermes,
+                AGY and Direct API are pointed at your 9router. The address may be a
+                localhost or Tailscale host (with or without <code>/v1</code>); the model
+                must be a 9router combo/model with tool calling. The key is stored in
+                AndroidKeyStore and only handed to those engines — engine config files
+                reference it by environment variable, never in plain text. AGY via
+                9router is not yet proven end-to-end.
+              </p>
+              {nineMsg && <div className="inspector-banner">{nineMsg}</div>}
+              {(nineErr || nineStatus?.error) && (
+                <div className="error-banner">{nineErr || nineStatus?.error}</div>
+              )}
+              <div className="settings-group">
+                <div className="provider-row">
+                  <div className="provider-meta">
+                    <span className="provider-name">9router address</span>
+                    <span className="provider-desc">
+                      e.g. http://100.x.x.x:20128 (Tailscale) — /v1 suffix optional
+                    </span>
+                  </div>
+                  <div className="secret-input-row">
+                    <input
+                      type="text"
+                      placeholder="http://host:20128"
+                      value={nineBaseUrl}
+                      onChange={(e) => setNineBaseUrl(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div className="provider-row">
+                  <div className="provider-meta">
+                    <span className="provider-name">9router API key</span>
+                    <span className="provider-desc">
+                      {nineStatus?.key_configured
+                        ? "Saved — leave empty to keep it"
+                        : "Your own 9router key"}
+                    </span>
+                  </div>
+                  <div className="secret-input-row">
+                    <input
+                      type="password"
+                      placeholder={nineStatus?.key_configured ? "••••••••" : "Paste 9router key…"}
+                      value={nineApiKey}
+                      onChange={(e) => setNineApiKey(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div className="provider-row">
+                  <div className="provider-meta">
+                    <span className="provider-name">Default model / combo</span>
+                    <span className="provider-desc">9router combo or model name</span>
+                  </div>
+                  <div className="secret-input-row">
+                    <input
+                      type="text"
+                      placeholder="combo name"
+                      value={nineModel}
+                      onChange={(e) => setNineModel(e.target.value)}
+                    />
+                    <button
+                      className="btn-sm btn-primary"
+                      onClick={() => void saveNineRouter()}
+                      disabled={nineBusy || !nineBaseUrl.trim()}
+                    >
+                      Save preset
+                    </button>
+                    {(nineStatus?.base_url || nineStatus?.key_configured) && (
+                      <button
+                        className="icon-btn"
+                        onClick={() => void clearNineRouter()}
+                        disabled={nineBusy}
+                        title="Remove 9router preset"
+                        aria-label="Remove 9router preset"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="section-split-head">
                 <span className="section-label">API Providers</span>
               </div>
               <p className="modal-desc">
                 API keys are stored encrypted with AndroidKeyStore (AES-256-GCM) and kept in memory by the local daemon.
-                Single-provider engines only receive their own key. OpenCode, Kilo, Qwen, OpenClaw, Hermes and your own terminals receive all of them.
+                Single-provider engines only receive their own key. OpenCode, Kilo, Qwen, OpenClaw and Hermes receive the provider keys; your own terminal receives all of them.
               </p>
               {secretMsg && <div className="inspector-banner">{secretMsg}</div>}
               {secretErr && <div className="error-banner">{secretErr}</div>}
@@ -1030,7 +1200,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {tab === "packages" && (
             <div className="settings-stack">
               <p className="modal-desc">
-                Native ARM64 packages rewritten for <code>com.prb.cc</code>.
+                Native ARM64 packages rewritten for <code>id.volvasight.saisoecode</code>.
               </p>
               <div className="pkg-toolbar">
                 <button className="btn-sm btn-secondary" onClick={handlePkgUpdate}>
@@ -1121,9 +1291,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div>
                     <div className="engine-card-title">Updates</div>
                     <div className="engine-card-sub">
-                      App v{otaStatus?.app_version || info?.version || "1.3.1"} (build{" "}
-                      {otaStatus?.version_code ?? info?.version_code ?? 14}) · Web UI v
-                      {otaStatus?.web_version || info?.web_version || info?.version || "1.3.1"}
+                      App v{otaStatus?.app_version || info?.version || "1.4.0"} (build{" "}
+                      {otaStatus?.version_code ?? info?.version_code ?? 20}) · Web UI v
+                      {otaStatus?.web_version || info?.web_version || info?.version || "1.4.0"}
                       {otaStatus?.web_is_ota ? " (OTA)" : ""}
                     </div>
                   </div>
@@ -1145,7 +1315,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="secret-input-row">
                   <input
                     type="text"
-                    placeholder="suhendararyadi/prabu-code or https://.../manifest.json"
+                    placeholder="volvasight/saisoe-code or https://.../manifest.json"
                     value={otaFeedDraft}
                     onChange={(e) => setOtaFeedDraft(e.target.value)}
                   />
@@ -1305,8 +1475,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </strong>
                   </div>
                   <div className="health-item">
-                    <span>prabu-ctl MCP</span>
-                    <strong>{info.prabu_ctl_available ? "Ready" : "Unavailable"}</strong>
+                    <span>saisoe-ctl MCP</span>
+                    <strong>{info.saisoe_ctl_available ? "Ready" : "Unavailable"}</strong>
                   </div>
                   <div className="health-item">
                     <span>SSH Client</span>
@@ -1368,7 +1538,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
 
               <div className="engine-note">
-                Set Android battery usage for Prabu Code to <strong>Unrestricted</strong> to keep the background daemon active when switching apps.
+                Set Android battery usage for SaIsoE Code to <strong>Unrestricted</strong> to keep the background daemon active when switching apps.
+              </div>
+
+              <div className="engine-card">
+                <div className="secret-head">
+                  <span>About</span>
+                </div>
+                <p className="modal-desc">
+                  SaIsoE Code is a fork based on Prabu Code (basis Prabu Code v1.3.1),
+                  rebranded with a 9router preset. Licensed under MIT OR Apache-2.0;
+                  original copyright and license texts are kept in the repository.
+                  Updates come from volvasight/saisoe-code.
+                </p>
               </div>
             </div>
           )}
