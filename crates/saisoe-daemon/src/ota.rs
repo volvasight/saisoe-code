@@ -13,7 +13,7 @@ use tar::{Archive, EntryType};
 use tokio::io::AsyncWriteExt;
 
 pub const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const CURRENT_VERSION_CODE: u64 = 37;
+pub const CURRENT_VERSION_CODE: u64 = 38;
 pub const DEFAULT_OTA_FEED_URL: &str = "volvasight/saisoe-code";
 
 pub const SETTING_OTA_FEED_URL: &str = "ota_feed_url";

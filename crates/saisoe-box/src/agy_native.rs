@@ -159,7 +159,7 @@ pub fn write_agy_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<PathB
 
 fn write_exec_file(path: &Path, content: &str) -> Result<()> {
     if path.exists() || path.symlink_metadata().is_ok() {
-        let _ = std::fs::remove_file(path);
+        let _ = crate::prefix::remove_path_any(path);
     }
     std::fs::write(path, content)?;
     #[cfg(unix)]
@@ -180,7 +180,7 @@ fn update_current_symlink(versions_dir: &Path, version: &str) -> Result<()> {
         .ok_or_else(|| anyhow!("missing parent directory for versions"))?
         .join("current");
     if current.exists() || current.symlink_metadata().is_ok() {
-        let _ = std::fs::remove_file(&current);
+        let _ = crate::prefix::remove_path_any(&current);
     }
     let rel = format!("versions/{version}");
     #[cfg(unix)]
@@ -231,7 +231,7 @@ fn extract_agy_tar_gz(archive_path: &Path, dest_bin: &Path) -> Result<u64> {
         return Ok(exact_size);
     }
     if found_fallback {
-        std::fs::rename(&fallback_path, dest_bin)?;
+        crate::prefix::replace_path(&fallback_path, dest_bin)?;
         return Ok(fallback_size);
     }
     Err(anyhow!("AGY archive contained no executable file"))
@@ -385,10 +385,7 @@ where
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tmp_bin, std::fs::Permissions::from_mode(0o755))?;
     }
-    if final_bin.exists() {
-        let _ = std::fs::remove_file(&final_bin);
-    }
-    std::fs::rename(&tmp_bin, &final_bin)?;
+    crate::prefix::replace_path(&tmp_bin, &final_bin)?;
     update_current_symlink(&versions_dir, &version)?;
 
     let meta = NativeAgyMeta {

@@ -66,7 +66,7 @@ pub fn inspect_native_muse_status(prefix: &Path) -> NativeMuseStatus {
     let meta = read_meta(prefix);
     let current = muse_home_root(prefix).join("current");
     NativeMuseStatus {
-        installed: current.exists() && prefix.join("bin/muse").exists(),
+        installed: current.is_file() && prefix.join("bin/muse").is_file(),
         version: meta.as_ref().map(|m| m.version.clone()),
         sha256: meta.and_then(|m| m.sha256),
         wrapper_path: prefix.join("bin/muse").to_string_lossy().to_string(),
@@ -175,11 +175,9 @@ pub fn write_muse_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<Path
 
 fn write_exec_file(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::prefix::ensure_dir(parent)?;
     }
-    if path.exists() || path.symlink_metadata().is_ok() {
-        let _ = std::fs::remove_file(path);
-    }
+    crate::prefix::remove_path_any(path)?;
     std::fs::write(path, content)?;
     #[cfg(unix)]
     {
@@ -268,13 +266,38 @@ fn update_current_symlink(versions_dir: &Path, version: &str) -> Result<()> {
         .ok_or_else(|| anyhow!("invalid Muse versions dir"))?;
     let current = root.join("current");
     let tmp_link = root.join(".current.tmp");
-    let _ = std::fs::remove_file(&tmp_link);
+    crate::prefix::remove_path_any(&tmp_link)?;
     #[cfg(unix)]
     std::os::unix::fs::symlink(versions_dir.join(version), &tmp_link)?;
     #[cfg(not(unix))]
     std::fs::copy(versions_dir.join(version), &tmp_link)?;
-    std::fs::rename(&tmp_link, &current)?;
+    crate::prefix::replace_path(&tmp_link, &current)?;
     Ok(())
+}
+
+/// True when `path` already holds the exact manifest artifact (size +
+/// SHA-256). A completed download from a failed attempt is reused
+/// instead of downloading hundreds of MB again.
+fn set_exec(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+fn cached_artifact_valid(path: &Path, artifact: &MuseArtifact) -> bool {
+    let Ok(md) = std::fs::metadata(path) else { return false };
+    if !md.is_file() || md.len() == 0 {
+        return false;
+    }
+    if let Some(size) = artifact.size {
+        if md.len() != size {
+            return false;
+        }
+    }
+    sha256_file_blocking(path).is_ok_and(|sha| sha == artifact.sha256)
 }
 
 pub async fn install_official_muse_native<F>(
@@ -342,72 +365,116 @@ where
         .await
         .context("Muse manifest is not JSON")?;
     let artifact = parse_muse_manifest(&manifest, &version)?;
-    if let Some(size) = artifact.size {
-        on_log(format!(
-            "Downloading Muse Code {version} ({:.0} MB, large download)...",
-            size as f64 / 1_000_000.0
-        ));
-    } else {
-        on_log(format!(
-            "Downloading Muse Code {version} (large download, hundreds of MB)..."
-        ));
-    }
 
     let root = muse_home_root(prefix);
     let versions_dir = root.join("versions");
-    std::fs::create_dir_all(&versions_dir)?;
+    crate::prefix::ensure_dir(&versions_dir)?;
     let final_bin = versions_dir.join(&version);
     let tmp_bin = versions_dir.join(format!("{version}.tmp"));
 
-    let mut resp = http
-        .get(&artifact.url)
-        .send()
-        .await
-        .with_context(|| format!("GET {}", artifact.url))?
-        .error_for_status()
-        .context("Muse Code download HTTP error")?;
-    let mut file = tokio::fs::File::create(&tmp_bin).await?;
-    let mut downloaded: u64 = 0;
-    let mut last_logged_mb: u64 = 0;
-    while let Some(chunk) = resp.chunk().await.context("Muse Code download interrupted")? {
-        file.write_all(&chunk).await?;
-        downloaded += chunk.len() as u64;
-        let mb = downloaded / 50_000_000;
-        if mb > last_logged_mb {
-            last_logged_mb = mb;
-            on_log(format!("Downloaded {} MB...", downloaded / 1_000_000));
-        }
-    }
-    file.flush().await?;
-    drop(file);
-
-    if let Some(expected) = artifact.size {
-        if downloaded != expected {
-            let _ = std::fs::remove_file(&tmp_bin);
-            return Err(anyhow!(
-                "Muse artifact size mismatch: expected {expected}, got {downloaded}"
+    // Reuse a valid artifact already on disk (finished download from a
+    // failed attempt, or an existing install of the same version):
+    // never re-download hundreds of MB that already verify.
+    let downloaded: u64;
+    if cached_artifact_valid(&final_bin, &artifact) {
+        on_log(format!(
+            "Muse Code {version} artifact already downloaded and verified, reusing it."
+        ));
+        downloaded = std::fs::metadata(&final_bin).map(|m| m.len()).unwrap_or(0);
+    } else if cached_artifact_valid(&tmp_bin, &artifact) {
+        on_log(format!(
+            "Reusing completed Muse Code {version} download from the previous attempt."
+        ));
+        downloaded = std::fs::metadata(&tmp_bin).map(|m| m.len()).unwrap_or(0);
+        set_exec(&tmp_bin)?;
+        crate::prefix::replace_path(&tmp_bin, &final_bin)?;
+    } else {
+        if let Some(size) = artifact.size {
+            on_log(format!(
+                "Downloading Muse Code {version} ({:.0} MB, large download)...",
+                size as f64 / 1_000_000.0
+            ));
+        } else {
+            on_log(format!(
+                "Downloading Muse Code {version} (large download, hundreds of MB)..."
             ));
         }
+        // Resume a partial download with Range when the server allows;
+        // a 200 answer restarts from zero.
+        let existing = std::fs::metadata(&tmp_bin)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .filter(|&len| len > 0 && artifact.size.is_none_or(|size| len < size))
+            .unwrap_or(0);
+        let mut req = http.get(&artifact.url);
+        if existing > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={existing}-"));
+        }
+        let mut resp = req
+            .send()
+            .await
+            .with_context(|| format!("GET {}", artifact.url))?
+            .error_for_status()
+            .context("Muse Code download HTTP error")?;
+        let resume = existing > 0 && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+        let mut file = if resume {
+            on_log(format!(
+                "Resuming download at {} MB...",
+                existing / 1_000_000
+            ));
+            tokio::fs::OpenOptions::new()
+                .append(true)
+                .open(&tmp_bin)
+                .await?
+        } else {
+            crate::prefix::remove_path_any(&tmp_bin)?;
+            tokio::fs::File::create(&tmp_bin).await?
+        };
+        let mut total: u64 = if resume { existing } else { 0 };
+        let mut last_logged_mb: u64 = total / 50_000_000;
+        while let Some(chunk) = resp.chunk().await.context("Muse Code download interrupted")? {
+            file.write_all(&chunk).await?;
+            total += chunk.len() as u64;
+            let mb = total / 50_000_000;
+            if mb > last_logged_mb {
+                last_logged_mb = mb;
+                on_log(format!("Downloaded {} MB...", total / 1_000_000));
+            }
+        }
+        file.flush().await?;
+        drop(file);
+        downloaded = total;
+
+        if let Some(expected) = artifact.size {
+            if downloaded != expected {
+                // Keep a short partial for Range resume; an oversized
+                // file can never verify, drop it.
+                if downloaded > expected {
+                    let _ = std::fs::remove_file(&tmp_bin);
+                }
+                return Err(anyhow!(
+                    "Muse artifact size mismatch: expected {expected}, got {downloaded}; retry to resume"
+                ));
+            }
+        }
+        let actual_sha = sha256_file_blocking(&tmp_bin)?;
+        if actual_sha != artifact.sha256 {
+            let _ = std::fs::remove_file(&tmp_bin);
+            return Err(anyhow!(
+                "Muse artifact checksum mismatch (expected {}, got {actual_sha})",
+                artifact.sha256
+            ));
+        }
+        set_exec(&tmp_bin)?;
+        crate::prefix::replace_path(&tmp_bin, &final_bin)?;
     }
-    let actual_sha = sha256_file_blocking(&tmp_bin)?;
-    if actual_sha != artifact.sha256 {
-        let _ = std::fs::remove_file(&tmp_bin);
-        return Err(anyhow!(
-            "Muse artifact checksum mismatch (expected {}, got {actual_sha})",
-            artifact.sha256
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp_bin, std::fs::Permissions::from_mode(0o755))?;
-    }
-    std::fs::rename(&tmp_bin, &final_bin)?;
     update_current_symlink(&versions_dir, &version)?;
     let meta = MuseMeta {
         version: version.clone(),
         sha256: Some(artifact.sha256.clone()),
     };
+    crate::prefix::remove_path_any(&meta_path(prefix))?;
     std::fs::write(meta_path(prefix), serde_json::to_string_pretty(&meta)?)?;
     let wrapper = write_muse_native_wrapper(prefix, target_pkg)?;
     on_log(format!("Muse Code {version} installed and verified."));
@@ -503,5 +570,43 @@ mod tests {
             "ARGS:exec --yolo hi"
         );
         assert_eq!(run(&[], None), "ARGS:--disable-sandbox");
+    }
+    #[test]
+    fn cached_artifact_and_leftover_dirs_do_not_block_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = muse_home_root(tmp.path());
+        let versions = root.join("versions");
+        std::fs::create_dir_all(&versions).unwrap();
+        let payload = b"fake-muse-binary";
+        let artifact = MuseArtifact {
+            version: "1.5.5".into(),
+            url: "https://lookaside.facebook.com/x".into(),
+            sha256: hex::encode(Sha256::digest(payload)),
+            size: Some(payload.len() as u64),
+        };
+        // Completed download from a failed attempt verifies for reuse;
+        // garbage and directories do not.
+        let tmp_bin = versions.join("1.5.5.tmp");
+        std::fs::write(&tmp_bin, payload).unwrap();
+        assert!(cached_artifact_valid(&tmp_bin, &artifact));
+        std::fs::write(&tmp_bin, b"garbage!!").unwrap();
+        assert!(!cached_artifact_valid(&tmp_bin, &artifact));
+        std::fs::write(&tmp_bin, payload).unwrap();
+
+        // Leftover non-empty directories where final_bin and `current`
+        // belong (the v1.4.17 EEXIST) are replaced, not fatal.
+        let final_bin = versions.join("1.5.5");
+        std::fs::create_dir_all(final_bin.join("junk")).unwrap();
+        crate::prefix::replace_path(&tmp_bin, &final_bin).unwrap();
+        assert_eq!(std::fs::read(&final_bin).unwrap(), payload);
+        std::fs::create_dir_all(root.join("current/junk")).unwrap();
+        update_current_symlink(&versions, "1.5.5").unwrap();
+        assert_eq!(std::fs::read(root.join("current")).unwrap(), payload);
+
+        // A leftover file where a directory belongs is cleared too.
+        let blocked = root.join("blocked");
+        std::fs::write(&blocked, b"x").unwrap();
+        crate::prefix::ensure_dir(&blocked).unwrap();
+        assert!(blocked.is_dir());
     }
 }

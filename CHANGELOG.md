@@ -4,6 +4,18 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.18] - 2027-01-01
+
+### Fixed
+- **Muse Code install**: a leftover file/directory where the binary or
+  `current` link belongs made the install fail with "File exists
+  (os error 17)" after the ~500 MB download, leaving status
+  "Not installed". Destinations are now replaced safely, a completed
+  download that verifies (size + SHA-256) is reused instead of
+  downloading again, and a partial download resumes with HTTP Range.
+  The same safe-replace pattern now covers the Claude/Codex/AGY
+  native installers.
+
 ## [1.4.17] - 2027-01-01
 
 ### Fixed

@@ -12,6 +12,41 @@ pub const TERMUX_PKG: &str = "com.termux";
 /// binary files keep their embedded strings (see `rewrite_file_bytes`).
 pub const DEFAULT_SAISOE_PKG: &str = "id.volvasight.saisoecode";
 
+/// Removes a file, symlink, or directory tree; missing is fine. Plain
+/// `remove_file` fails on a leftover directory, which then makes the
+/// following rename/symlink die with EEXIST (Muse install, v1.4.17
+/// phone report: 500 MB downloaded, then "File exists (os error 17)").
+pub fn remove_path_any(path: &Path) -> Result<()> {
+    match path.symlink_metadata() {
+        Err(_) => Ok(()),
+        Ok(md) if md.is_dir() => Ok(std::fs::remove_dir_all(path)?),
+        Ok(_) => Ok(std::fs::remove_file(path)?),
+    }
+}
+
+/// Moves `src` onto `dest`, replacing whatever already sits there
+/// (file, symlink, or non-empty directory). Atomic rename first; on
+/// failure the destination is removed and the rename retried once.
+pub fn replace_path(src: &Path, dest: &Path) -> Result<()> {
+    if std::fs::rename(src, dest).is_ok() {
+        return Ok(());
+    }
+    remove_path_any(dest)?;
+    std::fs::rename(src, dest)?;
+    Ok(())
+}
+
+/// `create_dir_all` that also clears a leftover file/symlink sitting
+/// where the directory belongs instead of failing with EEXIST.
+pub fn ensure_dir(path: &Path) -> Result<()> {
+    if path.is_dir() && !path.is_symlink() {
+        return Ok(());
+    }
+    remove_path_any(path)?;
+    std::fs::create_dir_all(path)?;
+    Ok(())
+}
+
 /// Shell snippet that puts the prefix libraries back on `LD_LIBRARY_PATH`.
 ///
 /// The glibc engine wrappers must `unset LD_LIBRARY_PATH` before exec, or the
