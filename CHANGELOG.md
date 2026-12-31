@@ -4,6 +4,21 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.17] - 2027-01-01
+
+### Fixed
+- **AGY via 9router**: the preset wrote the combo as
+  `"model": "gemini-api://<combo>"`, which AGY does not recognise, so
+  it silently fell back to its built-in default `gemini-4-neon` and
+  the combo was never requested (visible as a Gemini free-tier 429).
+  The combo is now registered under
+  `customModelsConfig.customModels` as `gemini-api://<combo>` and
+  selected by key (`saisoe-9router`); AGY's known helper/default
+  model names are mapped to the combo as well. `modelProvider:
+  gemini` plus `GOOGLE_GEMINI_BASE_URL`/`GEMINI_API_KEY` env were
+  already correct. Configs re-apply at daemon start, so updating is
+  enough; start a new AGY session afterwards.
+
 ## [1.4.16] - 2026-12-31
 
 ### Fixed

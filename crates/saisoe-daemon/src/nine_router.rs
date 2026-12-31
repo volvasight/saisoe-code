@@ -367,9 +367,24 @@ fn apply_opencode(
 }
 
 // ---- AGY ----
-// Not yet proven end-to-end against a real 9router: AGY is pointed at the
-// preset's Gemini-compatible endpoint with a custom model name. The Settings
-// UI and README say so plainly.
+// AGY (Antigravity CLI) API-key mode: "modelProvider": "gemini" in
+// ~/.gemini/antigravity-cli/settings.json plus GEMINI_API_KEY and
+// GOOGLE_GEMINI_BASE_URL (root only) in the process env. A non-Gemini
+// model name (a 9router combo) must be registered under
+// customModelsConfig.customModels as "gemini-api://<combo>" and selected
+// by its key; writing "gemini-api://<combo>" into the top-level "model"
+// field is not recognised, so AGY silently falls back to its built-in
+// default (gemini-4-neon) and the combo is never requested. AGY also
+// calls helper models in the background; map the known helper/default
+// names to the combo too so they cannot leak to a Gemini free-tier key
+// behind the router. Still not proven end-to-end on a real device.
+
+const AGY_CUSTOM_MODEL_KEY: &str = "saisoe-9router";
+const AGY_HELPER_MODELS: [&str; 3] = [
+    "gemini-4-neon",
+    "gemini-3.8-flash",
+    "gemini-3.1-flash-lite-preview",
+];
 
 fn apply_agy(home: &Path, preset: Option<&NineRouterPreset>) -> Result<String, String> {
     let path = home.join(".gemini/antigravity-cli/settings.json");
@@ -378,20 +393,53 @@ fn apply_agy(home: &Path, preset: Option<&NineRouterPreset>) -> Result<String, S
         Some(p) => {
             root.insert("modelProvider".into(), json!("gemini"));
             if !p.model.is_empty() {
-                root.insert("model".into(), json!(format!("gemini-api://{}", p.model)));
+                let entry = json!({
+                    "modelName": format!("gemini-api://{}", p.model),
+                    "label": format!("9router ({})", p.model),
+                });
+                let config = object_entry(&mut root, "customModelsConfig");
+                let models = object_entry(config, "customModels");
+                models.insert(AGY_CUSTOM_MODEL_KEY.into(), entry.clone());
+                for helper in AGY_HELPER_MODELS {
+                    models.insert(helper.into(), entry.clone());
+                }
+                root.insert("model".into(), json!(AGY_CUSTOM_MODEL_KEY));
             }
             write_json_object(&path, &root)
         }
         None => {
-            let ours = root
-                .get("model")
-                .and_then(Value::as_str)
-                .is_some_and(|m| m.starts_with("gemini-api://"));
-            if ours {
+            let model_ours = root.get("model").and_then(Value::as_str).is_some_and(|m| {
+                m == AGY_CUSTOM_MODEL_KEY || m.starts_with("gemini-api://")
+            });
+            let mut changed = false;
+            if let Some(models) = root
+                .get_mut("customModelsConfig")
+                .and_then(Value::as_object_mut)
+                .and_then(|c| c.get_mut("customModels"))
+                .and_then(Value::as_object_mut)
+            {
+                for key in [AGY_CUSTOM_MODEL_KEY]
+                    .into_iter()
+                    .chain(AGY_HELPER_MODELS)
+                {
+                    let ours = models
+                        .get(key)
+                        .and_then(|e| e.get("modelName"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|m| m.starts_with("gemini-api://"));
+                    if ours {
+                        changed |= models.remove(key).is_some();
+                    }
+                }
+            }
+            if model_ours {
                 root.remove("model");
+                changed = true;
                 if root.get("modelProvider").and_then(Value::as_str) == Some("gemini") {
                     root.remove("modelProvider");
                 }
+            }
+            if changed {
                 write_json_object(&path, &root)
             } else {
                 Ok("nothing to remove".into())
@@ -671,7 +719,14 @@ mod tests {
             serde_json::from_str(&read(&home.join(".gemini/antigravity-cli/settings.json")))
                 .unwrap();
         assert_eq!(agy["modelProvider"], "gemini");
-        assert_eq!(agy["model"], "gemini-api://my-combo");
+        assert_eq!(agy["model"], "saisoe-9router");
+        let custom = &agy["customModelsConfig"]["customModels"];
+        assert_eq!(custom["saisoe-9router"]["modelName"], "gemini-api://my-combo");
+        // Helper/default names are mapped to the combo as well, so AGY
+        // background calls cannot fall back to gemini-4-neon.
+        for helper in ["gemini-4-neon", "gemini-3.8-flash", "gemini-3.1-flash-lite-preview"] {
+            assert_eq!(custom[helper]["modelName"], "gemini-api://my-combo", "{helper}");
+        }
 
         // The key itself must not land in any config file.
         for rel in [
