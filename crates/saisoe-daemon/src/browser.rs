@@ -31,6 +31,9 @@ pub struct BrowserCommand {
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct BrowserStatus {
     pub open: bool,
+    /// Page still alive in its WebView but the window is minimized
+    /// (user went back to the main app without Stop).
+    pub minimized: bool,
     pub url: String,
     pub title: String,
     pub last_action: String,
@@ -84,6 +87,7 @@ impl BrowserHub {
             }
             if v.get("closed").and_then(Value::as_bool) == Some(true) {
                 st.open = false;
+                st.minimized = false;
                 st.url.clear();
                 st.title.clear();
             } else if !st.url.is_empty() {
@@ -116,6 +120,7 @@ impl BrowserHub {
         });
         let mut st = self.status.lock().unwrap();
         st.open = false;
+        st.minimized = false;
         st.last_action = "stop".to_string();
     }
 
@@ -123,6 +128,16 @@ impl BrowserHub {
         let mut st = self.status.lock().unwrap().clone();
         st.pending = self.queue.lock().unwrap().len();
         st
+    }
+
+    /// Activity reports foreground/background. Minimizing keeps the page
+    /// (and session/cookies) alive; only Stop/close ends it.
+    pub fn set_minimized(&self, minimized: bool) {
+        let mut st = self.status.lock().unwrap();
+        if st.open {
+            st.minimized = minimized;
+            st.last_action = if minimized { "minimize" } else { "reopen" }.to_string();
+        }
     }
 
     pub fn set_open(&self, open: bool, url: &str, title: &str) {
@@ -135,6 +150,7 @@ impl BrowserHub {
             st.title = title.to_string();
         }
         if !open {
+            st.minimized = false;
             st.url.clear();
             st.title.clear();
         }
@@ -328,5 +344,14 @@ mod tests {
         assert!(rx2.await.unwrap().is_err());
         assert!(!hub.status().open);
         assert_eq!(hub.next().unwrap().action, "close");
+        // Minimize keeps the page open; stop clears it.
+        hub.set_open(true, "https://example.com/", "Example");
+        hub.set_minimized(true);
+        assert!(hub.status().open && hub.status().minimized);
+        hub.set_minimized(false);
+        assert!(hub.status().open && !hub.status().minimized);
+        hub.set_minimized(true);
+        hub.stop_all();
+        assert!(!hub.status().open && !hub.status().minimized);
     }
 }

@@ -266,6 +266,61 @@ pub struct SyncResult {
     pub detail: String,
 }
 
+/// Global instruction files each engine reads on its own (including TUI
+/// sessions the daemon does not drive). Muse Code's global instruction
+/// file is not proven, so it relies on the daemon preamble + saisoe-ctl
+/// tool descriptions instead of a guessed path.
+const BROWSER_INSTRUCTION_FILES: &[(&str, &str)] = &[
+    ("claude", ".claude/CLAUDE.md"),
+    ("codex", ".codex/AGENTS.md"),
+    ("opencode", ".config/opencode/AGENTS.md"),
+    ("agy", ".gemini/GEMINI.md"),
+];
+
+const BROWSER_BLOCK_START: &str = "<!-- saisoe-browser-first:start -->";
+const BROWSER_BLOCK_END: &str = "<!-- saisoe-browser-first:end -->";
+
+/// Upsert the browser-first rule as a managed marker block in each
+/// engine's global instruction file, preserving user content outside the
+/// markers. Idempotent; refreshed on daemon start.
+pub fn sync_browser_instruction_files(home: &Path) -> Vec<SyncResult> {
+    let block = format!(
+        "{BROWSER_BLOCK_START}\n{}\n{BROWSER_BLOCK_END}",
+        saisoe_agents::BROWSER_FIRST_INSTRUCTION
+    );
+    BROWSER_INSTRUCTION_FILES
+        .iter()
+        .map(|(engine, rel)| {
+            let path = home.join(rel);
+            let outcome = (|| -> Result<String, String> {
+                let existing = std::fs::read_to_string(&path).unwrap_or_default();
+                let updated = match (
+                    existing.find(BROWSER_BLOCK_START),
+                    existing.find(BROWSER_BLOCK_END),
+                ) {
+                    (Some(start), Some(end)) if end > start => {
+                        let mut out = String::new();
+                        out.push_str(&existing[..start]);
+                        out.push_str(&block);
+                        out.push_str(&existing[end + BROWSER_BLOCK_END.len()..]);
+                        out
+                    }
+                    _ if existing.trim().is_empty() => format!("{block}\n"),
+                    _ => format!("{}\n\n{block}\n", existing.trim_end()),
+                };
+                if updated != existing {
+                    if let Some(parent) = path.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    std::fs::write(&path, &updated).map_err(|e| e.to_string())?;
+                }
+                Ok(path.display().to_string())
+            })();
+            sync_result(engine, outcome)
+        })
+        .collect()
+}
+
 fn sync_result(engine: &str, outcome: Result<String, String>) -> SyncResult {
     match outcome {
         Ok(detail) => SyncResult { engine: engine.into(), ok: true, detail },
@@ -1991,5 +2046,27 @@ mod tests {
         let result = test_mcp_server(&s, &HashMap::new(), &HashMap::new(), tmp.path(), tmp.path()).await;
         assert!(result.ok, "{result:?}");
         assert_eq!(result.tools, vec!["echo", "add"]);
+    }
+
+    #[test]
+    fn browser_instruction_files_upsert_preserving_user_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(home.join(".claude/CLAUDE.md"), "# Mine\nkeep me\n").unwrap();
+        let results = sync_browser_instruction_files(home);
+        assert!(results.iter().all(|r| r.ok), "{results:?}");
+        for rel in [".claude/CLAUDE.md", ".codex/AGENTS.md", ".config/opencode/AGENTS.md", ".gemini/GEMINI.md"] {
+            let text = std::fs::read_to_string(home.join(rel)).unwrap();
+            assert!(text.contains("BROWSER RULE"), "{rel}");
+            assert!(text.contains("browser_open"), "{rel}");
+        }
+        let claude = std::fs::read_to_string(home.join(".claude/CLAUDE.md")).unwrap();
+        assert!(claude.contains("keep me"));
+        // Idempotent: second sync changes nothing, no duplicate block.
+        sync_browser_instruction_files(home);
+        let claude2 = std::fs::read_to_string(home.join(".claude/CLAUDE.md")).unwrap();
+        assert_eq!(claude, claude2);
+        assert_eq!(claude2.matches(BROWSER_BLOCK_START).count(), 1);
     }
 }

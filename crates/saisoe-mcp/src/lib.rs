@@ -345,7 +345,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }),
         json!({
             "name": "browser_open",
-            "description": "Open a URL in the built-in SaIsoE agent browser (phone WebView, separate profile). http/https only; the daemon's own loopback port is refused, other localhost ports work for dev previews. Returns url and title.",
+            "description": "FIRST CHOICE for opening any website: open a URL in the built-in SaIsoE agent browser (phone WebView, separate profile). Always use this instead of external Chrome or shell URL openers, unless the user explicitly asks for an external browser or this browser fails on that page. http/https only; the daemon's own loopback port is refused, other localhost ports work for dev previews. Returns url and title.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "url": { "type": "string" } },
@@ -383,7 +383,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }),
         json!({
             "name": "browser_screenshot",
-            "description": "Screenshot the agent browser page as PNG, saved to the workspace (default ~/browser-screenshots/). Returns the file path.",
+            "description": "FIRST CHOICE for website screenshots: screenshot the built-in agent browser page as PNG, saved to the workspace (default ~/browser-screenshots/). Do not use external Chrome for screenshots unless the user explicitly asks or the built-in browser fails. Returns the file path.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "path": { "type": "string", "description": "Optional path inside home or shared storage" } }
@@ -405,7 +405,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }),
         json!({
             "name": "browser_status",
-            "description": "Agent browser status: open, current URL and title.",
+            "description": "Built-in agent browser status: open, minimized, current URL and title.",
             "inputSchema": { "type": "object", "properties": {} }
         }),
     ]
@@ -427,7 +427,8 @@ pub async fn handle_mcp_request(req: &Value, client: &DaemonClient) -> Option<Va
                 "serverInfo": {
                     "name": "saisoe-mcp",
                     "version": env!("CARGO_PKG_VERSION")
-                }
+                },
+                "instructions": "BROWSER RULE: the built-in SaIsoE agent browser (browser_open/browser_text/browser_click/browser_type/browser_screenshot/browser_eval) is the FIRST CHOICE for opening websites, reading pages, and screenshots. Do not launch or suggest external Chrome or other external browsers unless the user explicitly asks, or the built-in browser fails on that page (say so before switching)."
             }
         })),
         "notifications/initialized" | "notifications/cancelled" => None,

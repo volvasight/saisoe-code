@@ -89,6 +89,14 @@ public class BrowserActivity extends Activity {
             }
         });
         bar.addView(go);
+        Button back = new Button(this);
+        back.setText("Back");
+        back.setOnClickListener(v -> minimize());
+        bar.addView(back);
+        Button minimize = new Button(this);
+        minimize.setText("Minimize");
+        minimize.setOnClickListener(v -> minimize());
+        bar.addView(minimize);
         Button stop = new Button(this);
         stop.setText("Stop");
         stop.setOnClickListener(v -> {
@@ -101,7 +109,7 @@ public class BrowserActivity extends Activity {
 
         statusView = new TextView(this);
         statusView.setTextColor(Color.LTGRAY);
-        statusView.setText("Agent browser — engines drive this via browser_* tools. You can take over manually.");
+        statusView.setText("Agent browser — engines drive this via browser_* tools. Back/Minimize keeps the page alive; Stop closes it.");
         statusView.setPadding(16, 4, 16, 4);
         root.addView(statusView);
 
@@ -164,11 +172,55 @@ public class BrowserActivity extends Activity {
     }
 
     @Override
+    protected void onNewIntent(android.content.Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        // Reopening (header globe, engine command) shows the SAME page:
+        // never reload from scratch here.
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        reportVisibility(true);
+    }
+
+    @Override
+    protected void onPause() {
+        reportVisibility(false);
+        super.onPause();
+    }
+
+    /** Back to the main app WITHOUT closing the page: this activity has
+     *  its own task, so moving it to back keeps the WebView, session and
+     *  cookies alive. Only Stop (or browser_close) finishes it. */
+    private void minimize() {
+        if (!moveTaskToBack(true)) {
+            // Fallback: bring the main activity forward.
+            android.content.Intent main = new android.content.Intent(this, MainActivity.class);
+            main.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                    | android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+            startActivity(main);
+        }
+    }
+
+    private void reportVisibility(boolean visible) {
+        new Thread(() -> {
+            try {
+                JSONObject body = new JSONObject();
+                body.put("visible", visible);
+                postJson("/api/browser/visibility", body);
+            } catch (Exception ignored) {
+            }
+        }).start();
+    }
+
+    @Override
     public void onBackPressed() {
         if (webView != null && webView.canGoBack()) {
             webView.goBack();
         } else {
-            super.onBackPressed();
+            minimize();
         }
     }
 

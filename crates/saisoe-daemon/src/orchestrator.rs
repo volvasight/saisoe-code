@@ -2246,7 +2246,12 @@ fn read_board_excerpts(project_root: &Path) -> Vec<(String, String)> {
 
 fn build_board_preamble(project_root: &Path) -> String {
     let docs = read_board_excerpts(project_root);
-    let mut out = String::new();
+    // Always carry the browser-first rule: this preamble reaches Claude
+    // (--append-system-prompt, every turn) and Codex/Muse/ACP engines
+    // (OpenCode, AGY) on their first prompt. Without it engines reached
+    // for external Chrome unless the user explicitly said otherwise.
+    let mut out = String::from(saisoe_agents::BROWSER_FIRST_INSTRUCTION);
+    out.push('\n');
     for (name, body) in docs {
         if !body.trim().is_empty() {
             out.push_str(&format!("\n## Shared Context: {name}\n{}\n", body.trim()));

@@ -2305,7 +2305,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div className="provider-title-line">
                       <span className="provider-name">Agent browser</span>
                       <span className={`status-pill ${browserStatus?.open ? "ok" : ""}`}>
-                        {browserStatus?.open ? "Open" : "Closed"}
+                        {browserStatus?.open ? (browserStatus.minimized ? "Minimized" : "Open") : "Closed"}
                       </span>
                     </div>
                     <span className="provider-desc mono">
@@ -2350,7 +2350,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <span className="provider-desc">
                     When an engine uses the browser, its window comes to the
                     front so you can watch. Take over any time with the URL
-                    bar in that window, or press Stop there or here.
+                    bar in that window. Back/Minimize there returns here
+                    without closing the page — reopening shows the same
+                    page. Only Stop closes it.
                     Screenshots are saved under ~/browser-screenshots/
                     unless the engine passes a path.
                   </span>

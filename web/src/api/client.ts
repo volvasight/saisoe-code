@@ -564,6 +564,7 @@ export interface McpListResult {
 
 export interface BrowserStatus {
   open: boolean;
+  minimized?: boolean;
   url: string;
   title: string;
   last_action: string;

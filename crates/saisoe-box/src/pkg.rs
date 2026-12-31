@@ -32,6 +32,7 @@ pub const PRESETS: &[(&str, &str)] = &[
     ("sqlite", "SQLite database CLI (sqlite3)"),
     ("wget", "File downloader (HTTP/HTTPS/FTP)"),
     ("ffmpeg", "Audio/video converter and processor (large)"),
+    ("cloudflared", "Cloudflare Tunnel daemon (quick tunnels + named tunnels)"),
 ];
 
 /// Termux's clang package may not ship a `cc` driver name. After clang is
@@ -553,9 +554,19 @@ impl PkgManager {
             return Err(anyhow!("APT index returned HTTP {} for {url}", resp.status()));
         }
         let gz_bytes = resp.bytes().await?;
+        if gz_bytes.is_empty() {
+            return Err(anyhow!(
+                "APT index download returned 0 bytes; keeping the previous index"
+            ));
+        }
         let mut decoder = GzDecoder::new(Cursor::new(&gz_bytes));
         let mut text = String::new();
         decoder.read_to_string(&mut text).context("gunzip Packages.gz")?;
+        if parse_packages_index(&text).is_empty() {
+            return Err(anyhow!(
+                "APT index parsed to 0 packages; keeping the previous index"
+            ));
+        }
         std::fs::write(self.index_path(), &text)?;
         let mut count = parse_packages_index(&text).len();
 
@@ -702,6 +713,7 @@ impl PkgManager {
             let url = format!("{repo_base}/{}", rec.filename);
             let pkg_name = rec.package.clone();
             let expected_sha = rec.sha256.clone();
+            let expected_size = rec.size;
             tasks.push(tokio::spawn(async move {
                 let _permit = sem_c.acquire().await.map_err(|e| anyhow!("{e}"))?;
                 let resp = http_c
@@ -716,6 +728,19 @@ impl PkgManager {
                     ));
                 }
                 let bytes = resp.bytes().await?.to_vec();
+                // A truncated/empty download must be a loud error, never a
+                // 0-byte "installed" binary (Kyra's cloudflared report).
+                if bytes.is_empty() {
+                    return Err(anyhow!(
+                        "download {pkg_name} returned 0 bytes; nothing installed, check connection and retry"
+                    ));
+                }
+                if expected_size > 0 && bytes.len() as u64 != expected_size {
+                    return Err(anyhow!(
+                        "download {pkg_name} size mismatch: index says {expected_size} bytes, got {} bytes; nothing installed, retry",
+                        bytes.len()
+                    ));
+                }
                 if !expected_sha.is_empty() {
                     let digest = hex::encode(Sha256::digest(&bytes));
                     if digest != expected_sha {
@@ -743,6 +768,23 @@ impl PkgManager {
                 .ok_or_else(|| anyhow!("missing downloaded bytes for {}", rec.package))?;
             let count = extract_deb_bytes(&bytes, &self.prefix, &self.target_pkg)
                 .with_context(|| format!("extract {}", rec.package))?;
+            if count == 0 {
+                return Err(anyhow!(
+                    "extract {} produced no files; package not recorded as installed",
+                    rec.package
+                ));
+            }
+            // If the package ships bin/<name>, it must not be a 0-byte stub.
+            let bin_path = self.prefix.join("bin").join(&rec.package);
+            if let Ok(meta) = std::fs::metadata(&bin_path) {
+                if meta.is_file() && meta.len() == 0 {
+                    return Err(anyhow!(
+                        "installed {} but {} is 0 bytes; package not recorded as installed, reinstall it",
+                        rec.package,
+                        bin_path.display()
+                    ));
+                }
+            }
             on_log(format!(
                 "Installed {} {} ({count} entries, prefix rewritten)",
                 rec.package, rec.version
@@ -875,7 +917,7 @@ Description: Cycle test
 
     #[test]
     fn common_tool_presets_present() {
-        for name in ["npm", "jq", "make", "sqlite", "wget", "ffmpeg"] {
+        for name in ["npm", "jq", "make", "sqlite", "wget", "ffmpeg", "cloudflared"] {
             assert!(PRESETS.iter().any(|(n, _)| *n == name), "missing preset {name}");
         }
     }

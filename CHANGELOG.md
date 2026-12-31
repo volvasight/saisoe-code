@@ -4,6 +4,44 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.13] - 2026-12-31
+
+### Added
+- **cloudflared preset** in Settings → Packages (Termux aarch64 build,
+  bionic binary, no dependencies): Cloudflare Tunnel daemon for quick
+  tunnels and named tunnels, one tap to install.
+- **Wrangler preset** in Settings → Packages. Wrangler is not a Termux
+  package, so it installs via `npm install -g wrangler@^4` into the
+  prefix after its dependencies (npm, glibc, ca-certificates). Its
+  native helpers (workerd, esbuild) are glibc aarch64 binaries and run
+  through the prefix glibc loader via `bin/saisoe-workerd` /
+  `bin/saisoe-esbuild` wrappers, wired in with `MINIFLARE_WORKERD_PATH`
+  and `ESBUILD_BINARY_PATH`. `wrangler deploy` is the supported path;
+  `wrangler dev` is best-effort because stock workerd bundles tcmalloc,
+  which assumes a 48-bit address space many Android kernels do not
+  expose, so it may crash on-device.
+
+- **Browser minimize**: the agent browser window now has Back and
+  Minimize buttons that return to the main app without closing the
+  page (own Android task; WebView, session and cookies stay alive).
+  Reopening via the header globe shows the same page, status reports
+  Open/Minimized/Closed, and only Stop (or `browser_close`) closes it.
+- **Engines use the built-in browser first**: a standing browser-first
+  rule is injected into every engine — daemon system preamble (Claude
+  every turn; Codex/Muse/OpenCode/AGY first prompt), global instruction
+  files (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`,
+  `~/.config/opencode/AGENTS.md`, `~/.gemini/GEMINI.md`, managed marker
+  block, user content preserved) for TUI sessions, and the saisoe-ctl
+  MCP instructions/tool descriptions. External Chrome only when the
+  user explicitly asks or the built-in browser fails.
+
+### Fixed
+- **Package installs can no longer succeed with a 0-byte payload**: a
+  truncated or empty .deb download (size checked against the index),
+  an extract that produces no files, a 0-byte `bin/<package>`, or an
+  empty package-index download now fail with a clear error instead of
+  being recorded as installed.
+
 ## [1.4.12] - 2026-12-28
 
 ### Removed

@@ -5,6 +5,7 @@ pub mod engines;
 pub mod muse_native;
 pub mod pkg;
 pub mod prefix;
+pub mod wrangler;
 
 pub use agy_native::{
     detect_agy_platform, inspect_native_agy_status, install_official_agy_native,
@@ -30,6 +31,10 @@ pub use engines::{
 pub use pkg::{
     bootstrap_prefix, ensure_dns_files, InstalledPackage, PackageRecord, PkgManager,
     DEFAULT_GLIBC_REPO, DEFAULT_TERMUX_REPO, PRESETS,
+};
+pub use wrangler::{
+    install_wrangler, installed_wrangler_version, write_wrangler_wrappers, WranglerInfo,
+    WRANGLER_DESCRIPTION,
 };
 pub use prefix::{
     bash_shim_status, ensure_bash_shim, ensure_shell_startup_readable, fix_tree_paths, parse_target_pkg, write_saisoe_shell_launcher, rewrite_bytes_in_place, rewrite_file_bytes, DEFAULT_SAISOE_PKG, TERMUX_PKG,

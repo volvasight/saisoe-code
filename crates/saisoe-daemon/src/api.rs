@@ -14,7 +14,9 @@ use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
-use saisoe_box::{PkgManager, PRESETS};
+use saisoe_box::{
+    install_wrangler, installed_wrangler_version, PkgManager, PRESETS, WRANGLER_DESCRIPTION,
+};
 use saisoe_core::{
     board, git, AgentKind, BridgeConfig, BridgeKind, Project, Session, SessionStatus, Worktree,
 };
@@ -191,6 +193,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/browser/result", post(browser_result_handler))
         .route("/api/browser/status", get(browser_status_handler))
         .route("/api/browser/stop", post(browser_stop_handler))
+        .route("/api/browser/visibility", post(browser_visibility_handler))
         // 9router -> NVIDIA NIM fallback proxy for engines
         .route("/proxy/v1/messages", post(crate::nvidia_proxy::proxy_messages))
         .route(
@@ -3368,7 +3371,7 @@ async fn pkg_catalog(
         std::env::var("SAISOE_TERMUX_REPO").ok(),
     );
     let index = mgr.load_index_map().unwrap_or_default();
-    let presets: Vec<Value> = PRESETS
+    let mut presets: Vec<Value> = PRESETS
         .iter()
         .map(|(n, d)| {
             let rec = index.get(*n);
@@ -3380,9 +3383,31 @@ async fn pkg_catalog(
             })
         })
         .collect();
+    // Wrangler is not a Termux .deb: it installs via npm into the prefix
+    // (see saisoe_box::wrangler). Surface it as a preset card anyway.
+    let wrangler_version = installed_wrangler_version(&state.prefix_dir);
+    presets.push(json!({
+        "name": "wrangler",
+        "description": WRANGLER_DESCRIPTION,
+        "version": wrangler_version,
+        "size": Value::Null,
+    }));
+    let mut installed: Vec<Value> = mgr
+        .list_installed()
+        .into_iter()
+        .map(|i| serde_json::to_value(i).unwrap_or(Value::Null))
+        .collect();
+    if let Some(version) = wrangler_version {
+        installed.push(json!({
+            "package": "wrangler",
+            "version": version,
+            "files_count": 0,
+            "installed_at": "",
+        }));
+    }
     Json(json!({
         "presets": presets,
-        "installed": mgr.list_installed(),
+        "installed": installed,
         "prefix_dir": state.prefix_dir,
     }))
     .into_response()
@@ -3448,28 +3473,57 @@ async fn pkg_install(
     let state_c = state.clone();
     let pkgs = body.packages;
     tokio::spawn(async move {
-        let mgr = PkgManager::new(
-            state_c.prefix_dir.clone(),
-            state_c.target_pkg.clone(),
-            std::env::var("SAISOE_TERMUX_REPO").ok(),
-        );
-        let state_log = state_c.clone();
-        let jid = job_id_c.clone();
-        let res = mgr
-            .install(&pkgs, move |line| {
-                state_log.emit(WsBroadcast::PkgLog {
-                    job_id: jid.clone(),
-                    line,
-                    done: false,
-                    error: None,
-                });
-            })
-            .await;
+        let log = |state: &AppState, job_id: &str, line: String| {
+            state.emit(WsBroadcast::PkgLog {
+                job_id: job_id.to_string(),
+                line,
+                done: false,
+                error: None,
+            });
+        };
+        // Wrangler installs via npm, not a Termux .deb; everything else
+        // goes through the package manager as before.
+        let wants_wrangler = pkgs.iter().any(|p| p == "wrangler");
+        let deb_pkgs: Vec<String> = pkgs
+            .iter()
+            .filter(|p| *p != "wrangler")
+            .cloned()
+            .collect();
+        let res: anyhow::Result<usize> = async {
+            let mut count = 0usize;
+            if !deb_pkgs.is_empty() {
+                let mgr = PkgManager::new(
+                    state_c.prefix_dir.clone(),
+                    state_c.target_pkg.clone(),
+                    std::env::var("SAISOE_TERMUX_REPO").ok(),
+                );
+                let state_log = state_c.clone();
+                let jid = job_id_c.clone();
+                let installed = mgr
+                    .install(&deb_pkgs, move |line| log(&state_log, &jid, line))
+                    .await?;
+                count += installed.len();
+            }
+            if wants_wrangler {
+                let state_log = state_c.clone();
+                let jid = job_id_c.clone();
+                install_wrangler(
+                    &state_c.prefix_dir,
+                    &state_c.target_pkg,
+                    std::env::var("SAISOE_TERMUX_REPO").ok(),
+                    move |line| log(&state_log, &jid, line),
+                )
+                .await?;
+                count += 1;
+            }
+            Ok(count)
+        }
+        .await;
         match res {
-            Ok(installed) => {
+            Ok(count) => {
                 state_c.emit(WsBroadcast::PkgLog {
                     job_id: job_id_c,
-                    line: format!("Done. Installed {} package(s).", installed.len()),
+                    line: format!("Done. Installed {count} package(s)."),
                     done: true,
                     error: None,
                 });
@@ -3769,6 +3823,26 @@ async fn browser_status_handler(
     Json(json!({ "ok": true, "result": state.browser.status() })).into_response()
 }
 
+#[derive(Debug, Deserialize)]
+struct BrowserVisibilityBody {
+    visible: bool,
+}
+
+/// BrowserActivity foreground/background report: minimize keeps the page
+/// alive, reopening shows the same page. Only Stop closes it.
+async fn browser_visibility_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<BrowserVisibilityBody>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    state.browser.set_minimized(!body.visible);
+    Json(json!({ "ok": true, "result": state.browser.status() })).into_response()
+}
+
 async fn browser_stop_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3903,6 +3977,15 @@ pub async fn refresh_mcp_and_skills(state: &AppState) {
         }
     }
     let home = state.home_dir();
+    for applied in crate::mcp_skills::sync_browser_instruction_files(&home) {
+        if !applied.ok {
+            tracing::warn!(
+                "browser-first instruction: {} not applied: {}",
+                applied.engine,
+                applied.detail
+            );
+        }
+    }
     let seeded = crate::mcp_skills::seed_bundled_skills(&home);
     if !seeded.is_empty() {
         tracing::info!("seeded {} bundled skill(s)", seeded.len());

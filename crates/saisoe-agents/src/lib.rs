@@ -6,6 +6,17 @@ pub mod direct_llm;
 pub mod muse_cli;
 
 pub use acp::{AcpConfigOption, AcpManager, AcpOptionChoice, AcpSessionInfo};
+
+/// Standing instruction injected into every engine (system preamble,
+/// global instruction files, saisoe-ctl tool descriptions): the built-in
+/// SaIsoE agent browser is the first choice for web access. Kyra reported
+/// engines reaching for external Chrome unless explicitly told otherwise.
+pub const BROWSER_FIRST_INSTRUCTION: &str = "BROWSER RULE (SaIsoE Code): For opening websites, reading pages, clicking, \
+filling forms, or taking screenshots, ALWAYS use the built-in SaIsoE agent browser first — the `browser_*` MCP tools \
+from saisoe-ctl (`browser_open`, `browser_text`, `browser_click`, `browser_type`, `browser_screenshot`, `browser_eval`, \
+`browser_status`, `browser_close`). Do NOT launch or suggest external Chrome or any other external browser, and do not \
+use shell tools to open URLs in an external browser. Use an external browser ONLY if the user explicitly asks for it, \
+or if the built-in browser fails for that page (then say so before switching).";
 use async_trait::async_trait;
 use saisoe_core::{HandoffPacket, SessionStatus};
 use serde::{Deserialize, Serialize};
@@ -176,7 +187,7 @@ pub fn build_default_system_prompt(session_id: &str, worktree_path: &std::path::
          and inter-agent orchestration tools (`saisoe_session_list`, `saisoe_session_read`, `saisoe_spawn_worker`, \
          `saisoe_handoff`, `saisoe_send_message`, `saisoe_wait`, `saisoe_board_read`, `saisoe_board_write`).\n\
          Collaborate clearly: record key architecture decisions in `DECISIONS.md` and task progress in `BOARD.md`. \
-         When delegating subtasks, spawn workers in isolated Git worktrees.",
+         When delegating subtasks, spawn workers in isolated Git worktrees.\n\n{BROWSER_FIRST_INSTRUCTION}",
         worktree_path.display()
     )
 }

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="id.volvasight.saisoecode"
-    android:versionCode="32"
-    android:versionName="1.4.12">
+    android:versionCode="33"
+    android:versionName="1.4.13">
 
     <uses-sdk
         android:minSdkVersion="28"
@@ -43,6 +43,8 @@
             android:name="id.volvasight.saisoecode.BrowserActivity"
             android:exported="false"
             android:launchMode="singleTask"
+            android:taskAffinity="id.volvasight.saisoecode.browser"
+            android:excludeFromRecents="true"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard"
             android:windowSoftInputMode="adjustResize" />
 
