@@ -11,7 +11,9 @@
 //!   `wrangler deploy` bundling.
 //!
 //! Install path: Termux packages for node/npm/glibc, then
-//! `npm install -g wrangler@^4` into the prefix, then small wrappers that
+//! `npm install -g --allow-scripts=esbuild,workerd wrangler@^4` into the
+//! prefix (npm 12 blocks dependency postinstall scripts unless approved;
+//! global installs approve per command, only these two), then wrappers that
 //! run workerd/esbuild through the prefix glibc loader
 //! (`$PREFIX/glibc/lib/ld-linux-aarch64.so.1`, same pattern as the native
 //! Claude wrapper) and point wrangler at them via the documented
@@ -210,7 +212,10 @@ where
         ));
     }
 
-    on_log("Running npm install -g wrangler@^4 (workerd alone is ~150 MB)...".to_string());
+    on_log(
+        "Running npm install -g --allow-scripts=esbuild,workerd wrangler@^4          (workerd alone is ~150 MB)..."
+            .to_string(),
+    );
     let shell: PathBuf = {
         let bash = prefix.join("bin/bash");
         if bash.exists() {
@@ -221,7 +226,7 @@ where
     };
     let mut cmd = tokio::process::Command::new(&shell);
     cmd.arg("-lc")
-        .arg("npm install -g --no-audit --no-fund wrangler@^4")
+        .arg("npm install -g --no-audit --no-fund --allow-scripts=esbuild,workerd,@cloudflare/workerd-linux-arm64 wrangler@^4")
         .env("PREFIX", prefix)
         .env("HOME", prefix.join("home"))
         .env("TMPDIR", prefix.join("tmp"))
@@ -291,6 +296,38 @@ where
     Ok(info)
 }
 
+/// Remove wrangler: wrappers plus its npm-global payload dirs.
+/// Shared Termux deps (node/npm/glibc) stay.
+pub fn uninstall_wrangler(prefix: &Path) -> Result<usize> {
+    let mut removed = 0usize;
+    for rel in [
+        "bin/wrangler",
+        "bin/saisoe-workerd",
+        "bin/saisoe-esbuild",
+    ] {
+        let path = prefix.join(rel);
+        if path.symlink_metadata().is_ok() && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    for rel in [
+        "lib/node_modules/wrangler",
+        "lib/node_modules/@cloudflare",
+        "lib/node_modules/miniflare",
+        "lib/node_modules/esbuild",
+        "lib/node_modules/@esbuild",
+    ] {
+        let path = prefix.join(rel);
+        if path.is_dir() && std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    if removed == 0 {
+        return Err(anyhow!("wrangler is not installed"));
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,6 +390,18 @@ mod tests {
         .unwrap();
         let err = write_wrangler_wrappers(dir.path()).unwrap_err();
         assert!(err.to_string().contains("0 bytes"), "{err}");
+    }
+
+    #[test]
+    fn uninstall_removes_wrappers_and_payload() {
+        let dir = fake_prefix();
+        write_wrangler_wrappers(dir.path()).unwrap();
+        assert!(installed_wrangler_version(dir.path()).is_some());
+        uninstall_wrangler(dir.path()).unwrap();
+        assert!(installed_wrangler_version(dir.path()).is_none());
+        assert!(!dir.path().join("bin/wrangler").exists());
+        assert!(!dir.path().join("bin/saisoe-workerd").exists());
+        assert!(uninstall_wrangler(dir.path()).is_err());
     }
 
     #[test]

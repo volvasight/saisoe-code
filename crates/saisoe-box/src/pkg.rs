@@ -106,34 +106,75 @@ fn package_payload_candidates(name: &str) -> Option<&'static [&'static str]> {
     })
 }
 
-/// Whether a recorded package's payload is really on disk. `None` means
-/// no known payload to check (library/dependency packages): trust the
-/// record. Known payloads must exist and be >0 bytes.
+/// A payload file counts only if it can really run on this phone:
+/// non-empty, executable (for bin/ payloads), and either an aarch64
+/// ELF or a shebang script. Kyra's cloudflared stayed "already
+/// installed" over a >0-byte leftover that was not a runnable ARM64
+/// binary, so size alone is not proof (v1.4.15). Text payloads under
+/// etc/ (CA bundle) only need to exist non-empty.
+fn payload_file_ok(path: &Path, rel: &str) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    if rel.starts_with("etc/") {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 20];
+    let n = f.read(&mut head).unwrap_or(0);
+    if n >= 2 && &head[..2] == b"#!" {
+        return true; // script payload (npm, wrappers)
+    }
+    // ELF64 little-endian, e_machine = EM_AARCH64 (183)
+    n >= 20
+        && head[..4] == [0x7f, b'E', b'L', b'F']
+        && head[4] == 2
+        && head[5] == 1
+        && u16::from_le_bytes([head[18], head[19]]) == 183
+}
+
+/// Whether a recorded package's payload is really on disk and runnable.
+/// `None` means no known payload to check (library/dependency
+/// packages): trust the record.
 pub fn package_payload_ok(prefix: &Path, name: &str) -> Option<bool> {
     if name == "bash" {
         // bin/bash is our shim script once installed (always >0, proves
         // nothing); the real payload is bash.real, or a freshly
         // extracted bash ELF not yet moved aside by ensure_bash_shim.
-        let real_ok = std::fs::metadata(prefix.join("bin/bash.real"))
-            .map(|m| m.is_file() && m.len() > 0)
-            .unwrap_or(false);
-        let fresh_elf = std::fs::read(prefix.join("bin/bash"))
-            .map(|b| b.len() > 4 && b[..4] == [0x7f, b'E', b'L', b'F'])
-            .unwrap_or(false);
-        return Some(real_ok || fresh_elf);
+        return Some(
+            payload_file_ok(&prefix.join("bin/bash.real"), "bin/bash.real")
+                || payload_file_ok(&prefix.join("bin/bash"), "bin/bash")
+                    && std::fs::read(prefix.join("bin/bash"))
+                        .map(|b| b.len() > 4 && b[..4] == [0x7f, b'E', b'L', b'F'])
+                        .unwrap_or(false),
+        );
     }
     if let Some(candidates) = package_payload_candidates(name) {
-        return Some(candidates.iter().any(|rel| {
-            std::fs::metadata(prefix.join(rel))
-                .map(|m| m.is_file() && m.len() > 0)
-                .unwrap_or(false)
-        }));
+        return Some(
+            candidates
+                .iter()
+                .any(|rel| payload_file_ok(&prefix.join(rel), rel)),
+        );
     }
-    // Unknown package: a 0-byte bin/<name> is still proof of a broken
+    // Unknown package: a broken bin/<name> is still proof of a broken
     // install; absence proves nothing (libraries ship no binary).
-    match std::fs::metadata(prefix.join("bin").join(name)) {
-        Ok(m) if m.is_file() => Some(m.len() > 0),
-        _ => None,
+    let bin = prefix.join("bin").join(name);
+    if bin.symlink_metadata().is_ok() {
+        Some(payload_file_ok(&bin, &format!("bin/{name}")))
+    } else {
+        None
     }
 }
 
@@ -176,6 +217,12 @@ pub struct InstalledPackage {
     pub version: String,
     pub files_count: usize,
     pub installed_at: String,
+    /// Relative paths extracted for this package, so uninstall removes
+    /// exactly its own files and never shared dependencies. Empty for
+    /// records written before v1.4.15 (uninstall then removes only the
+    /// known payload candidates).
+    #[serde(default)]
+    pub files: Vec<String>,
 }
 
 /// Parses a Termux/Debian `Packages` index text into structured records.
@@ -463,6 +510,15 @@ pub fn bootstrap_prefix(prefix: &Path, target_pkg: &str) -> Result<()> {
 /// path remapping (`./data/data/com.termux/files/usr/...` -> `$PREFIX/...`) and
 /// on-the-fly prefix rewriting (see `prefix::rewrite_file_bytes`).
 pub fn extract_deb_bytes(deb_bytes: &[u8], prefix: &Path, target_pkg: &str) -> Result<usize> {
+    Ok(extract_deb_bytes_files(deb_bytes, prefix, target_pkg)?.0)
+}
+
+/// Like `extract_deb_bytes`, also returning the relative paths written.
+pub fn extract_deb_bytes_files(
+    deb_bytes: &[u8],
+    prefix: &Path,
+    target_pkg: &str,
+) -> Result<(usize, Vec<String>)> {
     let mut archive = ar::Archive::new(Cursor::new(deb_bytes));
     let mut data_entry_name = String::new();
     let mut data_bytes = Vec::new();
@@ -511,6 +567,7 @@ pub fn extract_deb_bytes(deb_bytes: &[u8], prefix: &Path, target_pkg: &str) -> R
 
     let mut tar_archive = tar::Archive::new(Cursor::new(&tar_bytes));
     let mut extracted_files = 0usize;
+    let mut extracted_paths: Vec<String> = Vec::new();
 
     for item in tar_archive.entries().context("iterate tar entries")? {
         let mut entry = item.context("read tar entry")?;
@@ -545,6 +602,7 @@ pub fn extract_deb_bytes(deb_bytes: &[u8], prefix: &Path, target_pkg: &str) -> R
             #[cfg(unix)]
             std::os::unix::fs::symlink(&patched_link, &dest)?;
             extracted_files += 1;
+            extracted_paths.push(rel_path.clone());
             continue;
         }
 
@@ -579,10 +637,11 @@ pub fn extract_deb_bytes(deb_bytes: &[u8], prefix: &Path, target_pkg: &str) -> R
                     std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode & 0o7777));
             }
             extracted_files += 1;
+            extracted_paths.push(rel_path.clone());
         }
     }
 
-    Ok(extracted_files)
+    Ok((extracted_files, extracted_paths))
 }
 
 fn remap_termux_usr_path(raw: &str) -> Option<String> {
@@ -789,7 +848,22 @@ impl PkgManager {
         Ok(())
     }
 
-    pub async fn install<F>(&self, names: &[String], mut on_log: F) -> Result<Vec<InstalledPackage>>
+    pub async fn install<F>(&self, names: &[String], on_log: F) -> Result<Vec<InstalledPackage>>
+    where
+        F: FnMut(String) + Send,
+    {
+        self.install_force(names, &[], on_log).await
+    }
+
+    /// Install, force-reinstalling `force` names even when recorded and
+    /// payload-verified (the Packages "Reinstall" button must really
+    /// reinstall, never report "already installed").
+    pub async fn install_force<F>(
+        &self,
+        names: &[String],
+        force: &[String],
+        mut on_log: F,
+    ) -> Result<Vec<InstalledPackage>>
     where
         F: FnMut(String) + Send,
     {
@@ -807,11 +881,17 @@ impl PkgManager {
         // A record alone is not installed: payload must exist and be
         // >0 bytes, otherwise reinstall for real instead of reporting
         // "already installed" over a missing/0-byte binary.
-        let (installed_set, broken) = verified_installed_set(&self.prefix, &installed_list);
+        let (mut installed_set, broken) =
+            verified_installed_set(&self.prefix, &installed_list);
         for name in &broken {
             on_log(format!(
-                "{name} is recorded as installed but its binary is missing or 0 bytes; reinstalling."
+                "{name} is recorded as installed but its binary is missing, 0 bytes, or not a runnable ARM64 payload; reinstalling."
             ));
+        }
+        for name in force {
+            if installed_set.remove(name) {
+                on_log(format!("Force-reinstalling {name} as requested."));
+            }
         }
 
         let mut effective_names: Vec<String> = Vec::new();
@@ -910,7 +990,7 @@ impl PkgManager {
             let bytes = downloaded
                 .remove(&rec.package)
                 .ok_or_else(|| anyhow!("missing downloaded bytes for {}", rec.package))?;
-            let count = extract_deb_bytes(&bytes, &self.prefix, &self.target_pkg)
+            let (count, files) = extract_deb_bytes_files(&bytes, &self.prefix, &self.target_pkg)
                 .with_context(|| format!("extract {}", rec.package))?;
             if count == 0 {
                 return Err(anyhow!(
@@ -939,6 +1019,7 @@ impl PkgManager {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs().to_string())
                     .unwrap_or_default(),
+                files,
             };
             installed_list.retain(|i| i.package != entry.package);
             installed_list.push(entry.clone());
@@ -963,6 +1044,48 @@ impl PkgManager {
         }
         self.save_installed(&installed_list)?;
         Ok(newly_installed)
+    }
+
+    /// Uninstall one package: delete exactly the files recorded for it
+    /// (pre-v1.4.15 records: only the known payload candidates), then
+    /// drop its record. Shared dependencies are never touched.
+    /// Returns how many files were removed.
+    pub fn uninstall(&self, name: &str) -> Result<usize> {
+        let mut installed_list = self.list_installed();
+        let record = installed_list.iter().find(|i| i.package == name).cloned();
+        let mut targets: Vec<String> = record
+            .as_ref()
+            .map(|r| r.files.clone())
+            .unwrap_or_default();
+        if targets.is_empty() {
+            if let Some(candidates) = package_payload_candidates(name) {
+                targets = candidates.iter().map(|s| s.to_string()).collect();
+            } else {
+                targets = vec![format!("bin/{name}")];
+            }
+        }
+        let mut removed = 0usize;
+        for rel in &targets {
+            let dest = safe_join_rel(&self.prefix, rel)?;
+            if dest.symlink_metadata().is_ok() && !dest.is_dir() {
+                if std::fs::remove_file(&dest).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+        if name == "clang" {
+            // cc symlink we created points at the now-gone clang.
+            let cc = self.prefix.join("bin/cc");
+            if std::fs::read_link(&cc).is_ok_and(|t| t == Path::new("clang")) {
+                let _ = std::fs::remove_file(&cc);
+            }
+        }
+        if record.is_none() && removed == 0 {
+            return Err(anyhow!("{name} is not installed"));
+        }
+        installed_list.retain(|i| i.package != name);
+        self.save_installed(&installed_list)?;
+        Ok(removed)
     }
 }
 
@@ -1095,6 +1218,24 @@ Description: Cycle test
         assert_eq!(names, vec!["nodejs", "npm"]);
     }
 
+    fn fake_aarch64_elf() -> Vec<u8> {
+        let mut b = vec![0u8; 64];
+        b[..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        b[4] = 2; // ELF64
+        b[5] = 1; // little-endian
+        b[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+        b
+    }
+
+    fn write_exec(path: &Path, bytes: &[u8]) {
+        std::fs::write(path, bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
     #[test]
     fn recorded_but_missing_or_zero_binary_is_not_installed() {
         // Kyra's cloudflared: recorded, binary 0 bytes -> broken, must
@@ -1104,12 +1245,13 @@ Description: Cycle test
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("cloudflared"), b"").unwrap();
-        std::fs::write(bin.join("jq"), b"fake-jq").unwrap();
+        write_exec(&bin.join("jq"), &fake_aarch64_elf());
         let rec = |name: &str| InstalledPackage {
             package: name.into(),
             version: "1".into(),
             files_count: 1,
             installed_at: "0".into(),
+            files: Vec::new(),
         };
         let list = vec![rec("cloudflared"), rec("ffmpeg"), rec("jq"), rec("libc++")];
         let (ok, broken) = verified_installed_set(dir.path(), &list);
@@ -1119,7 +1261,7 @@ Description: Cycle test
         );
         assert!(ok.contains("jq") && ok.contains("libc++"));
         assert_eq!(package_payload_ok(dir.path(), "cloudflared"), Some(false));
-        std::fs::write(bin.join("cloudflared"), b"fake-cloudflared").unwrap();
+        write_exec(&bin.join("cloudflared"), &fake_aarch64_elf());
         assert_eq!(package_payload_ok(dir.path(), "cloudflared"), Some(true));
         // Resolver with the verified set plans a real reinstall.
         let index_text = "Package: cloudflared\nVersion: 1\nFilename: pool/c.deb\nSize: 1\nSHA256: aa\nDescription: tunnel\n";
@@ -1155,5 +1297,73 @@ Description: Cycle test
         assert_eq!(std::fs::read_link(&cc).unwrap(), PathBuf::from("clang"));
         // Second call keeps the existing cc untouched.
         assert!(!ensure_cc_symlink(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn garbage_or_wrong_arch_binary_is_not_installed() {
+        // Kyra v1.4.14: cloudflared binary existed >0 bytes but was not
+        // runnable; payload check must reject garbage, x86_64 ELF, and
+        // non-executable files, and accept aarch64 ELF + shebang.
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_exec(&bin.join("cloudflared"), b"not a binary at all, just text");
+        assert_eq!(package_payload_ok(dir.path(), "cloudflared"), Some(false));
+        let mut x86 = fake_aarch64_elf();
+        x86[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        write_exec(&bin.join("cloudflared"), &x86);
+        assert_eq!(package_payload_ok(dir.path(), "cloudflared"), Some(false));
+        std::fs::write(bin.join("cloudflared"), fake_aarch64_elf()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                bin.join("cloudflared"),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+            assert_eq!(package_payload_ok(dir.path(), "cloudflared"), Some(false));
+        }
+        write_exec(&bin.join("cloudflared"), &fake_aarch64_elf());
+        assert_eq!(package_payload_ok(dir.path(), "cloudflared"), Some(true));
+        write_exec(&bin.join("npm"), b"#!/usr/bin/env node\n");
+        assert_eq!(package_payload_ok(dir.path(), "npm"), Some(true));
+    }
+
+    #[test]
+    fn uninstall_removes_only_own_files_and_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = PkgManager::new(
+            dir.path().to_path_buf(),
+            "id.volvasight.saisoecode".into(),
+            None,
+        );
+        std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+        std::fs::create_dir_all(dir.path().join("lib")).unwrap();
+        write_exec(&dir.path().join("bin/cloudflared"), &fake_aarch64_elf());
+        std::fs::write(dir.path().join("lib/libshared.so"), b"shared").unwrap();
+        mgr.save_installed(&[InstalledPackage {
+            package: "cloudflared".into(),
+            version: "1".into(),
+            files_count: 1,
+            installed_at: "0".into(),
+            files: vec!["bin/cloudflared".into()],
+        }])
+        .unwrap();
+        assert_eq!(mgr.uninstall("cloudflared").unwrap(), 1);
+        assert!(!dir.path().join("bin/cloudflared").exists());
+        assert!(dir.path().join("lib/libshared.so").exists());
+        assert!(mgr.list_installed().is_empty());
+        assert!(mgr.uninstall("cloudflared").is_err());
+        // After uninstall the resolver plans a fresh install again.
+        let index_text = "Package: cloudflared\nVersion: 1\nFilename: pool/c.deb\nSize: 1\nSHA256: aa\nDescription: tunnel\n";
+        let recs = parse_packages_index(index_text);
+        let map: HashMap<_, _> = recs.into_iter().map(|r| (r.package.clone(), r)).collect();
+        assert_eq!(
+            resolve_dependencies(&map, &["cloudflared".into()], &HashSet::new())
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

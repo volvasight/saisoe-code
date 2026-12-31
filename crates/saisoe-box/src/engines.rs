@@ -323,6 +323,50 @@ where
     }
 }
 
+/// Uninstall one engine: remove its binary store
+/// (`home/.local/share/<id>`) and wrappers. Config/session data
+/// (`~/.claude`, `~/.codex`, ...) and old sessions stay untouched, so
+/// nothing crashes; reinstalling brings the engine back as it was.
+/// OpenCode is a Termux package: its record + payload go through the
+/// package manager. Returns paths removed.
+pub fn uninstall_engine_by_id(prefix: &Path, id: &str) -> Result<usize> {
+    if !is_known_engine_id(id) {
+        return Err(anyhow!("unknown native engine id: `{id}`"));
+    }
+    let mut removed = 0usize;
+    if id == "opencode" {
+        let mgr = PkgManager::new(
+            prefix.to_path_buf(),
+            crate::prefix::DEFAULT_SAISOE_PKG.to_string(),
+            None,
+        );
+        match mgr.uninstall("opencode") {
+            Ok(n) => removed += n,
+            Err(_) => {
+                let bin = prefix.join("bin/opencode");
+                if bin.symlink_metadata().is_ok() && std::fs::remove_file(&bin).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+    } else {
+        let store = prefix.join("home/.local/share").join(id);
+        if store.is_dir() && std::fs::remove_dir_all(&store).is_ok() {
+            removed += 1;
+        }
+        for rel in [format!("bin/{id}"), format!("home/.local/bin/{id}")] {
+            let path = prefix.join(&rel);
+            if path.symlink_metadata().is_ok() && std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    if removed == 0 {
+        return Err(anyhow!("{id} is not installed"));
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

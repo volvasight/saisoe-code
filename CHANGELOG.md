@@ -4,6 +4,34 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.15] - 2026-12-31
+
+### Changed
+- **New app icon**: white S with `</>` on black, as adaptive icon
+  (foreground/background/monochrome) plus legacy icons for every
+  density, padded so the S is never clipped by circle or squircle
+  masks. The same artwork is the README logo
+  (`docs/assets/logo.png`).
+
+### Fixed
+- **Wrangler install**: npm 12 blocks dependency postinstall scripts
+  unless approved (`allowScripts`), so esbuild/workerd payloads never
+  landed. The install now runs
+  `npm install -g --allow-scripts=esbuild,workerd wrangler@^4`,
+  approving only those two scripts for that one command.
+- **cloudflared "already installed"**: payload verification now
+  requires a runnable payload (aarch64 ELF or shebang script, with
+  the execute bit), not just >0 bytes, and the Packages Reinstall
+  button force-reinstalls for real.
+
+### Added
+- **Uninstall buttons**: every installed Packages preset and every
+  installed engine can be uninstalled after confirmation. Packages
+  remove exactly their recorded files (shared dependencies stay);
+  wrangler removes its wrappers and npm-global payload; engines
+  remove binary + wrappers while config and old sessions stay, so
+  reinstalling restores them as they were.
+
 ## [1.4.14] - 2026-12-31
 
 ### Added

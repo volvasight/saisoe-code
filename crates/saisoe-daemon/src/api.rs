@@ -15,7 +15,8 @@ use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use saisoe_box::{
-    install_wrangler, installed_wrangler_version, PkgManager, PRESETS, WRANGLER_DESCRIPTION,
+    install_wrangler, installed_wrangler_version, uninstall_wrangler, PkgManager, PRESETS,
+    WRANGLER_DESCRIPTION,
 };
 use saisoe_core::{
     board, git, AgentKind, BridgeConfig, BridgeKind, Project, Session, SessionStatus, Worktree,
@@ -209,6 +210,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/codex-native/install", post(install_codex_native))
         .route("/api/engines/status", get(get_engines_status))
         .route("/api/engines/:id/install", post(install_engine_handler))
+        .route("/api/engines/:id/uninstall", post(uninstall_engine_handler))
         .route("/api/host/open-url", post(host_open_url))
         // Secrets & Settings
         .route("/api/secrets", get(get_secrets_status).post(update_secrets))
@@ -291,6 +293,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/pkg/search", get(pkg_search))
         .route("/api/pkg/update", post(pkg_update))
         .route("/api/pkg/install", post(pkg_install))
+        .route("/api/pkg/uninstall", post(pkg_uninstall))
         // WebSockets
         .route("/ws/events", get(ws_events))
         .route("/ws/pty/:id", get(ws_pty))
@@ -2719,6 +2722,25 @@ async fn install_engine_handler(
     (StatusCode::ACCEPTED, Json(json!({ "job_id": job_id }))).into_response()
 }
 
+async fn uninstall_engine_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(engine_id): AxumPath<String>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    let id = engine_id.trim().to_ascii_lowercase();
+    if !saisoe_box::is_known_engine_id(&id) {
+        return err_resp(StatusCode::BAD_REQUEST, format!("unknown engine id: {id}"));
+    }
+    match saisoe_box::uninstall_engine_by_id(&state.prefix_dir, &id) {
+        Ok(removed) => Json(json!({ "ok": true, "id": id, "removed": removed })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
 #[derive(Deserialize)]
 struct OpenUrlBody {
     url: String,
@@ -3932,6 +3954,9 @@ async fn pkg_update(
 #[derive(Deserialize)]
 struct PkgInstallBody {
     packages: Vec<String>,
+    /// Reinstall button: force-reinstall even when verified installed.
+    #[serde(default)]
+    force: bool,
 }
 
 async fn pkg_install(
@@ -3950,6 +3975,7 @@ async fn pkg_install(
     let job_id_c = job_id.clone();
     let state_c = state.clone();
     let pkgs = body.packages;
+    let force = body.force;
     tokio::spawn(async move {
         let log = |state: &AppState, job_id: &str, line: String| {
             state.emit(WsBroadcast::PkgLog {
@@ -3973,8 +3999,11 @@ async fn pkg_install(
                 );
                 let state_log = state_c.clone();
                 let jid = job_id_c.clone();
+                let force_names: Vec<String> = if force { deb_pkgs.clone() } else { Vec::new() };
                 let installed = mgr
-                    .install(&deb_pkgs, move |line| log(&state_log, &jid, line))
+                    .install_force(&deb_pkgs, &force_names, move |line| {
+                        log(&state_log, &jid, line)
+                    })
                     .await?;
                 count += installed.len();
             }
@@ -4013,6 +4042,43 @@ async fn pkg_install(
         }
     });
     (StatusCode::ACCEPTED, Json(json!({ "job_id": job_id }))).into_response()
+}
+
+async fn pkg_uninstall(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<PkgInstallBody>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    if body.packages.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "packages list is empty");
+    }
+    let mgr = PkgManager::new(
+        state.prefix_dir.clone(),
+        state.target_pkg.clone(),
+        std::env::var("SAISOE_TERMUX_REPO").ok(),
+    );
+    let mut results = Vec::new();
+    for name in &body.packages {
+        let res = if name == "wrangler" {
+            uninstall_wrangler(&state.prefix_dir)
+        } else {
+            mgr.uninstall(name)
+        };
+        match res {
+            Ok(removed) => results.push(json!({
+                "package": name, "ok": true, "removed": removed,
+                "note": "shared dependencies kept",
+            })),
+            Err(e) => results.push(json!({
+                "package": name, "ok": false, "error": format!("{e:#}"),
+            })),
+        }
+    }
+    Json(json!({ "ok": true, "results": results })).into_response()
 }
 
 // ---- WebSockets ----

@@ -23,6 +23,7 @@ pub use codex_native::{
 };
 pub use engines::{
     inspect_all_native_engines, install_native_engine_by_id, is_known_engine_id,
+    uninstall_engine_by_id,
     refresh_all_engine_wrappers, NativeEngineInstallResult, NativeEngineStatus,
 };
 pub use muse_native::{
@@ -39,6 +40,7 @@ pub use prefix::{
     write_saisoe_shell_launcher, DEFAULT_SAISOE_PKG, OPENSSL_ENV_SNIPPET, TERMUX_PKG,
 };
 pub use wrangler::{
-    install_wrangler, installed_wrangler_version, write_wrangler_wrappers, WranglerInfo,
+    install_wrangler, installed_wrangler_version, uninstall_wrangler, write_wrangler_wrappers,
+    WranglerInfo,
     WRANGLER_DESCRIPTION,
 };

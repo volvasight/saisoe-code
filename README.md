@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/logo.png" alt="SaIsoE Code" width="160" />
+</p>
+
 # SaIsoE Code
 
 [![CI](https://github.com/volvasight/saisoe-code/actions/workflows/ci.yml/badge.svg)](https://github.com/volvasight/saisoe-code/actions/workflows/ci.yml)

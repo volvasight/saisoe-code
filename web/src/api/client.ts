@@ -906,6 +906,11 @@ export const api = {
   getEnginesStatus: () => req<NativeEngineStatus[]>("/api/engines/status"),
   installEngine: (id: string) =>
     req<{ job_id: string }>(`/api/engines/${encodeURIComponent(id)}/install`, { method: "POST" }),
+  uninstallEngine: (id: string) =>
+    req<{ ok: boolean; id: string; removed: number }>(
+      `/api/engines/${encodeURIComponent(id)}/uninstall`,
+      { method: "POST" }
+    ),
   listBridges: () => req<BridgeConfig[]>("/api/bridges"),
   upsertBridge: (b: Partial<BridgeConfig> & { name: string; kind: BridgeConfig["kind"] }) =>
     req<BridgeConfig>("/api/bridges", { method: "POST", body: JSON.stringify(b) }),
@@ -1043,11 +1048,16 @@ export const api = {
     req<{ presets: PkgPreset[]; installed: InstalledPkg[]; prefix_dir: string }>("/api/pkg/catalog"),
   pkgSearch: (q: string) => req<PkgRecord[]>(`/api/pkg/search?q=${encodeURIComponent(q)}`),
   pkgUpdate: () => req<{ ok: boolean; packages_indexed: number }>("/api/pkg/update", { method: "POST" }),
-  pkgInstall: (packages: string[]) =>
+  pkgInstall: (packages: string[], force = false) =>
     req<{ job_id: string }>("/api/pkg/install", {
       method: "POST",
-      body: JSON.stringify({ packages }),
+      body: JSON.stringify({ packages, force }),
     }),
+  pkgUninstall: (packages: string[]) =>
+    req<{ ok: boolean; results: { package: string; ok: boolean; removed?: number; error?: string }[] }>(
+      "/api/pkg/uninstall",
+      { method: "POST", body: JSON.stringify({ packages }) }
+    ),
   otaStatus: () => req<OtaStatus>("/api/ota/status"),
   otaUpdateConfig: (body: { feed_url?: string; auto_check?: boolean }) =>
     req<OtaStatus>("/api/ota/config", {

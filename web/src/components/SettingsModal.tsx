@@ -1161,6 +1161,44 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
+  const handlePkgReinstall = async (name: string) => {
+    onClearPkgLogs();
+    setPkgMsg(`Reinstalling ${name}…`);
+    try {
+      await api.pkgInstall([name], true);
+    } catch (e: unknown) {
+      setPkgMsg(e instanceof Error ? e.message : "Reinstall failed");
+    }
+  };
+
+  const handlePkgUninstall = async (name: string) => {
+    if (!window.confirm(`Uninstall ${name}? Its files are removed; shared dependencies stay.`)) return;
+    try {
+      const res = await api.pkgUninstall([name]);
+      const r = res.results[0];
+      setPkgMsg(r?.ok ? `${name} uninstalled.` : r?.error || `Failed uninstalling ${name}`);
+      await loadAll();
+    } catch (e: unknown) {
+      setPkgMsg(e instanceof Error ? e.message : "Uninstall failed");
+    }
+  };
+
+  const handleEngineUninstall = async (id: string, name: string) => {
+    if (
+      !window.confirm(
+        `Uninstall ${name}? The engine binary is removed; its config and old sessions stay, so reinstalling restores it as it was.`
+      )
+    )
+      return;
+    try {
+      await api.uninstallEngine(id);
+      setPkgMsg(`${name} uninstalled.`);
+      await loadAll();
+    } catch (e: unknown) {
+      setPkgMsg(e instanceof Error ? e.message : `Failed uninstalling ${name}`);
+    }
+  };
+
   const handlePkgSearch = async () => {
     try {
       setSearchResults(await api.pkgSearch(searchQ));
@@ -1480,6 +1518,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   >
                     <Download size={12} /> {claudeStatus?.claude_installed ? "Update" : "Install"}
                   </button>
+                  {claudeStatus?.claude_installed && (
+                    <button type="button" className="btn-sm btn-secondary" onClick={() => handleEngineUninstall("claude", "Claude Code")}>
+                      <Trash2 size={12} /> Uninstall
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn-sm btn-secondary"
@@ -1517,6 +1560,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   >
                     <Download size={12} /> {info?.opencode_available ? "Update" : "Install"}
                   </button>
+                  {info?.opencode_available && (
+                    <button type="button" className="btn-sm btn-secondary" onClick={() => handleEngineUninstall("opencode", "OpenCode")}>
+                      <Trash2 size={12} /> Uninstall
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn-sm btn-secondary"
@@ -1559,6 +1607,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   >
                     <Download size={12} /> {agyStatus?.installed ? "Update AGY CLI" : "Install AGY CLI"}
                   </button>
+                  {agyStatus?.installed && (
+                    <button type="button" className="btn-sm btn-secondary" onClick={() => handleEngineUninstall("agy", "AGY CLI")}>
+                      <Trash2 size={12} /> Uninstall
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn-sm btn-secondary"
@@ -1601,6 +1654,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   >
                     <Download size={12} /> {codexStatus?.installed ? "Update Codex CLI" : "Install Codex CLI"}
                   </button>
+                  {codexStatus?.installed && (
+                    <button type="button" className="btn-sm btn-secondary" onClick={() => handleEngineUninstall("codex", "Codex CLI")}>
+                      <Trash2 size={12} /> Uninstall
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn-sm btn-secondary"
@@ -1663,6 +1721,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     >
                       Terminal
                     </button>
+                    {eng.installed && (
+                      <button
+                        type="button"
+                        className="btn-sm btn-secondary"
+                        onClick={() => handleEngineUninstall(eng.id, eng.name)}
+                      >
+                        <Trash2 size={12} /> Uninstall
+                      </button>
+                    )}
                   </div>
                   <div className="engine-note">{eng.auth_hint}</div>
                 </div>
@@ -2757,12 +2824,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </div>
                         <div className="preset-desc">{p.description}</div>
                       </div>
-                      <button
-                        className={`btn-sm ${isInst ? "btn-secondary" : "btn-primary"}`}
-                        onClick={() => handlePkgInstall([p.name])}
-                      >
-                        <Download size={12} /> {isInst ? "Reinstall" : "Install"}
-                      </button>
+                      <div className="engine-actions">
+                        <button
+                          className={`btn-sm ${isInst ? "btn-secondary" : "btn-primary"}`}
+                          onClick={() =>
+                            isInst ? handlePkgReinstall(p.name) : handlePkgInstall([p.name])
+                          }
+                        >
+                          <Download size={12} /> {isInst ? "Reinstall" : "Install"}
+                        </button>
+                        {isInst && (
+                          <button
+                            className="btn-sm btn-secondary"
+                            onClick={() => handlePkgUninstall(p.name)}
+                          >
+                            <Trash2 size={12} /> Uninstall
+                          </button>
+                        )}
+                      </div>
                     </div>
                   );
                 })}
