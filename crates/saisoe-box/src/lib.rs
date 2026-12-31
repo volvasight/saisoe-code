@@ -40,7 +40,8 @@ pub use prefix::{
     write_saisoe_shell_launcher, DEFAULT_SAISOE_PKG, OPENSSL_ENV_SNIPPET, TERMUX_PKG,
 };
 pub use wrangler::{
-    install_wrangler, installed_wrangler_version, uninstall_wrangler, write_wrangler_wrappers,
+    install_wrangler, installed_wrangler_version, native_binary_npm_commands, native_binary_versions,
+    uninstall_wrangler, wrangler_ready, write_wrangler_wrappers,
     WranglerInfo,
     WRANGLER_DESCRIPTION,
 };

@@ -15,7 +15,8 @@ use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use saisoe_box::{
-    install_wrangler, installed_wrangler_version, uninstall_wrangler, PkgManager, PRESETS,
+    install_wrangler, installed_wrangler_version, uninstall_wrangler, wrangler_ready, PkgManager,
+    PRESETS,
     WRANGLER_DESCRIPTION,
 };
 use saisoe_core::{
@@ -3897,7 +3898,8 @@ async fn pkg_catalog(
         .into_iter()
         .map(|i| serde_json::to_value(i).unwrap_or(Value::Null))
         .collect();
-    if let Some(version) = wrangler_version {
+    // Half-failed installs (package.json only) must not read installed.
+    if let Some(version) = wrangler_version.filter(|_| wrangler_ready(&state.prefix_dir)) {
         installed.push(json!({
             "package": "wrangler",
             "version": version,

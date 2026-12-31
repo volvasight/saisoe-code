@@ -4,6 +4,21 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.16] - 2026-12-31
+
+### Fixed
+- **Wrangler install**: workerd's postinstall rejects Node's android
+  platform ("Unsupported platform: android arm64 LE"), so approving
+  scripts could never work on-device. The install now runs
+  `npm install -g --ignore-scripts wrangler@^4`, then installs the
+  linux-arm64 binary packages explicitly
+  (`@esbuild/linux-arm64`, `@cloudflare/workerd-linux-arm64`, versions
+  matching the installed wrangler tree, `--os=linux --cpu=arm64
+  --force`). Payloads must be aarch64 ELF. workerd is optional: if it
+  is missing or unusable, `wrangler dev` is unavailable but
+  `--version` and `deploy` still work. A half-failed install no
+  longer reads as installed in Packages.
+
 ## [1.4.15] - 2026-12-31
 
 ### Changed
