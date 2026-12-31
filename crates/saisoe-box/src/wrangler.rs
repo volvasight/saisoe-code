@@ -51,10 +51,8 @@ pub struct WranglerInfo {
 
 /// Version from `$PREFIX/lib/node_modules/wrangler/package.json`, if present.
 pub fn installed_wrangler_version(prefix: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(
-        prefix.join("lib/node_modules/wrangler/package.json"),
-    )
-    .ok()?;
+    let text =
+        std::fs::read_to_string(prefix.join("lib/node_modules/wrangler/package.json")).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     value
         .get("version")?
@@ -145,6 +143,8 @@ pub fn write_wrangler_wrappers(prefix: &Path) -> Result<WranglerInfo> {
          \x20 *\":$PREFIX_DIR/lib:\"*) ;;\n\
          \x20 *) export LD_LIBRARY_PATH=\"$PREFIX_DIR/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\" ;;\n\
          esac\n\
+         if [ -r \"$PREFIX_DIR/etc/tls/openssl.cnf\" ]; then export OPENSSL_CONF=\"$PREFIX_DIR/etc/tls/openssl.cnf\"; elif [ -z \"${{OPENSSL_CONF:-}}\" ] || [ ! -r \"${{OPENSSL_CONF:-}}\" ]; then export OPENSSL_CONF=/dev/null; fi\n\
+         if [ -r \"$PREFIX_DIR/etc/tls/cert.pem\" ]; then export SSL_CERT_FILE=\"$PREFIX_DIR/etc/tls/cert.pem\"; fi\n\
          export MINIFLARE_WORKERD_PATH=\"${{MINIFLARE_WORKERD_PATH:-$PREFIX_DIR/bin/saisoe-workerd}}\"\n\
          export ESBUILD_BINARY_PATH=\"${{ESBUILD_BINARY_PATH:-$PREFIX_DIR/bin/saisoe-esbuild}}\"\n\
          exec \"$PREFIX_DIR/bin/node\" \"$PREFIX_DIR/{wrangler_js}\" \"$@\"\n"
@@ -234,6 +234,8 @@ where
             ),
         )
         .env("LD_LIBRARY_PATH", prefix.join("lib"))
+        .env("OPENSSL_CONF", crate::prefix::ensure_openssl_config(prefix))
+        .env("SSL_CERT_FILE", prefix.join("etc/tls/cert.pem"))
         .env("npm_config_prefix", prefix)
         .env("npm_config_cache", prefix.join("home/.npm"))
         .stdout(std::process::Stdio::piped())
@@ -320,6 +322,7 @@ mod tests {
         assert_eq!(info.version.as_deref(), Some("4.177.0"));
         let wrangler = std::fs::read_to_string(dir.path().join("bin/wrangler")).unwrap();
         assert!(wrangler.contains("MINIFLARE_WORKERD_PATH"));
+        assert!(wrangler.contains("OPENSSL_CONF"));
         assert!(wrangler.contains("ESBUILD_BINARY_PATH"));
         assert!(wrangler.contains("bin/saisoe-workerd"));
         assert!(wrangler.contains("lib/node_modules/wrangler/bin/wrangler.js"));

@@ -30,6 +30,18 @@ pub const KNOWN_SECRET_KEYS: &[&str] = &[
     // or terminal environment (see TERMINAL_SECRET_KEYS).
     crate::nvidia_proxy::KEY_NVIDIA_API_KEYS,
     crate::nvidia_proxy::KEY_NVIDIA_MODEL,
+    // Connectors tab (GitHub/Cloudflare). Tokens are injected into
+    // sessions as GH_TOKEN/GITHUB_TOKEN/CLOUDFLARE_* by child_env,
+    // never written to config files; label/last-test are status only.
+    crate::connectors::KEY_GITHUB_TOKEN,
+    crate::connectors::KEY_GITHUB_LABEL,
+    crate::connectors::KEY_GITHUB_LAST_TEST,
+    crate::connectors::KEY_CLOUDFLARE_TOKEN,
+    crate::connectors::KEY_CLOUDFLARE_ACCOUNT_ID,
+    crate::connectors::KEY_CLOUDFLARE_LABEL,
+    crate::connectors::KEY_CLOUDFLARE_LAST_TEST,
+    crate::connectors::KEY_GITHUB_ACCESS,
+    crate::connectors::KEY_CLOUDFLARE_ACCESS,
 ];
 
 /// Saved settings the user's own terminal may see: everything except the
@@ -227,9 +239,12 @@ impl SessionRuns {
         if self.turns.lock().unwrap().contains_key(session_id) {
             return None;
         }
-        tokio::time::timeout(Duration::from_secs(2), self.lock_for(session_id).lock_owned())
-            .await
-            .ok()
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            self.lock_for(session_id).lock_owned(),
+        )
+        .await
+        .ok()
     }
 
     /// Lock held for as long as an agent process may be running for the session.
@@ -252,7 +267,11 @@ impl SessionRuns {
     }
 
     pub fn take_tuis(&self, session_id: &str) -> Vec<String> {
-        self.tuis.lock().unwrap().remove(session_id).unwrap_or_default()
+        self.tuis
+            .lock()
+            .unwrap()
+            .remove(session_id)
+            .unwrap_or_default()
     }
 }
 
@@ -384,8 +403,7 @@ impl AppState {
                 let proxy = format!("{}/proxy", self.daemon_url.trim_end_matches('/'));
                 // Muse Code always uses the proxy (catalog + backup).
                 p.muse_proxy_root = Some(proxy.clone());
-                if crate::nvidia_proxy::nvidia_from_secrets(&secrets)
-                    .is_some_and(|n| n.is_active())
+                if crate::nvidia_proxy::nvidia_from_secrets(&secrets).is_some_and(|n| n.is_active())
                 {
                     p.proxy_root = Some(proxy);
                 }
@@ -401,12 +419,17 @@ impl AppState {
         if *kind != AgentKind::DirectLlm {
             let keys = engine_secret_keys(kind);
             secrets.retain(|k, _| keys.contains(&k.as_str()));
-        } else if let Some(keys) = secrets.get_mut(crate::nvidia_proxy::KEY_NVIDIA_API_KEYS) {
-            // Direct API only needs to know the NVIDIA backup is configured
-            // so it can route through the daemon proxy; the keys themselves
-            // never leave the proxy.
-            if !keys.trim().is_empty() {
-                *keys = "configured".to_string();
+        } else {
+            // Connector tokens belong in session env, not provider calls.
+            secrets.remove(crate::connectors::KEY_GITHUB_TOKEN);
+            secrets.remove(crate::connectors::KEY_CLOUDFLARE_TOKEN);
+            if let Some(keys) = secrets.get_mut(crate::nvidia_proxy::KEY_NVIDIA_API_KEYS) {
+                // Direct API only needs to know the NVIDIA backup is configured
+                // so it can route through the daemon proxy; the keys themselves
+                // never leave the proxy.
+                if !keys.trim().is_empty() {
+                    *keys = "configured".to_string();
+                }
             }
         }
         secrets
@@ -418,7 +441,10 @@ impl AppState {
         for key in KNOWN_SECRET_KEYS {
             let val = guard.get(*key).map(String::as_str).unwrap_or("");
             let configured = !val.is_empty();
-            let hint = if !configured || *key == crate::nvidia_proxy::KEY_NVIDIA_API_KEYS {
+            let hint = if !configured
+                || *key == crate::nvidia_proxy::KEY_NVIDIA_API_KEYS
+                || key.starts_with("CONNECTOR_")
+            {
                 // Never hint any part of the NVIDIA key list.
                 String::new()
             } else if val.len() <= 8 {
@@ -455,12 +481,19 @@ impl AppState {
 
         let existing_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
         let new_path = if bin_dir.exists() {
-            format!("{}:{}:{existing_path}", bin_dir.display(), local_bin.display())
+            format!(
+                "{}:{}:{existing_path}",
+                bin_dir.display(),
+                local_bin.display()
+            )
         } else {
             format!("{}:{existing_path}", local_bin.display())
         };
         env.push(("PATH".into(), new_path));
-        env.push(("PREFIX".into(), self.prefix_dir.to_string_lossy().to_string()));
+        env.push((
+            "PREFIX".into(),
+            self.prefix_dir.to_string_lossy().to_string(),
+        ));
         let tmp_str = self.prefix_dir.join("tmp").to_string_lossy().to_string();
         env.push(("TMPDIR".into(), tmp_str.clone()));
         env.push(("CLAUDE_CODE_TMPDIR".into(), tmp_str.clone()));
@@ -491,16 +524,19 @@ impl AppState {
         }
         let shell_launcher = self.prefix_dir.join("bin/saisoe/bash");
         if shell_launcher.exists() {
-            env.push((
-                "SHELL".into(),
-                shell_launcher.to_string_lossy().to_string(),
-            ));
+            env.push(("SHELL".into(), shell_launcher.to_string_lossy().to_string()));
             env.push((
                 "CLAUDE_CODE_SHELL".into(),
                 shell_launcher.to_string_lossy().to_string(),
             ));
         }
 
+        // Prefix node/npm/OpenSSL binaries have the Termux openssl.cnf
+        // path compiled in (unreachable here); point OPENSSL_CONF at the
+        // prefix config so node starts at all.
+        for (k, v) in saisoe_box::openssl_env(&self.prefix_dir) {
+            env.push((k, v));
+        }
         let cert_file = self.prefix_dir.join("etc/tls/cert.pem");
         if cert_file.exists() {
             let cert_str = cert_file.to_string_lossy().to_string();
@@ -528,6 +564,23 @@ impl AppState {
         for (k, v) in secrets.iter() {
             if !v.is_empty() && secret_keys.contains(&k.as_str()) {
                 env.push((k.clone(), v.clone()));
+            }
+        }
+        // Connectors: GitHub/Cloudflare tokens as session env so git
+        // https, GitHub API and wrangler work without re-typing.
+        let connector_access_id = match kind {
+            Some(AgentKind::ClaudeBridge) => Some("claude"),
+            Some(AgentKind::CodexCli) => Some("codex"),
+            Some(AgentKind::AgyCli) => Some("agy"),
+            Some(AgentKind::OpenCodeAcp) => Some("opencode"),
+            Some(AgentKind::MuseCodeCli) => Some("muse"),
+            Some(AgentKind::PtyTerminal) | None => Some("terminal"),
+            _ => None,
+        };
+        for (k, v) in crate::connectors::connector_env(&secrets, connector_access_id) {
+            match env.iter_mut().find(|(ek, _)| *ek == k) {
+                Some(slot) => slot.1 = v,
+                None => env.push((k, v)),
             }
         }
         // MCP env/header values: engine configs reference them by name

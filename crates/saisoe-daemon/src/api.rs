@@ -1,9 +1,9 @@
 use crate::auth::agent_may_call;
 use crate::claude_terminal;
-use crate::orchestrator::{
-    self, HandoffRequest, SpawnWorkerRequest,
+use crate::orchestrator::{self, HandoffRequest, SpawnWorkerRequest};
+use crate::state::{
+    terminal_agent_kind, terminal_secret_keys, AppState, WsBroadcast, KNOWN_SECRET_KEYS,
 };
-use crate::state::{terminal_agent_kind, terminal_secret_keys, AppState, WsBroadcast, KNOWN_SECRET_KEYS};
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Extension, Path as AxumPath, Query, Request, State};
@@ -69,7 +69,11 @@ async fn limit_agent_tokens(
 #[derive(Clone)]
 struct AgentCaller(String);
 
-fn check_auth(state: &AppState, headers: &HeaderMap, query_token: Option<&str>) -> Result<(), Response> {
+fn check_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> Result<(), Response> {
     if !state.auth.verify_host_and_origin(headers) {
         return Err((
             StatusCode::FORBIDDEN,
@@ -104,9 +108,15 @@ pub fn build_router(state: AppState) -> Router {
         // Projects & Worktrees & Git
         .route("/api/projects", get(list_projects).post(create_project))
         .route("/api/projects/:id", delete(delete_project))
-        .route("/api/projects/:id/worktrees", get(list_worktrees).post(create_worktree))
+        .route(
+            "/api/projects/:id/worktrees",
+            get(list_worktrees).post(create_worktree),
+        )
         .route("/api/projects/:id/board", get(list_board))
-        .route("/api/projects/:id/board/:doc", get(read_board).put(write_board))
+        .route(
+            "/api/projects/:id/board/:doc",
+            get(read_board).put(write_board),
+        )
         .route("/api/worktrees/:id", delete(delete_worktree))
         .route("/api/worktrees/:id/files", get(list_files))
         .route("/api/worktrees/:id/file", get(read_file).put(write_file))
@@ -122,8 +132,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/worktrees/:id/pull", post(git_pull))
         .route("/api/worktrees/:id/push", post(git_push))
         .route("/api/worktrees/:id/draft-commit", post(git_draft_commit))
-        .route("/api/worktrees/:id/github/issues", get(github_issues_handler))
-        .route("/api/worktrees/:id/github/pr", post(github_create_pr_handler))
+        .route(
+            "/api/worktrees/:id/github/issues",
+            get(github_issues_handler),
+        )
+        .route(
+            "/api/worktrees/:id/github/pr",
+            post(github_create_pr_handler),
+        )
         // Attachments (screenshots/images for Power Composer)
         .route(
             "/api/attachments",
@@ -134,7 +150,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/preview/servers", get(list_preview_servers_handler))
         .route("/api/preview/proxy/:port", any(preview_proxy_root_handler))
         .route("/api/preview/proxy/:port/", any(preview_proxy_root_handler))
-        .route("/api/preview/proxy/:port/*rest", any(preview_proxy_path_handler))
+        .route(
+            "/api/preview/proxy/:port/*rest",
+            any(preview_proxy_path_handler),
+        )
         // Sessions & Multi-Agent Orchestration
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/wait", post(wait_sessions))
@@ -145,15 +164,33 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sessions/:id/turns", post(send_turn))
         .route("/api/sessions/:id/cancel", post(cancel_turn))
         .route("/api/sessions/:id/spawn-worker", post(spawn_worker_handler))
+        // Multi-engine team
+        .route(
+            "/api/teams",
+            get(list_teams_handler).post(create_team_handler),
+        )
+        .route("/api/teams/:id/stop", post(stop_team_handler))
         .route("/api/sessions/:id/handoff", post(handoff_handler))
         .route("/api/sessions/:id/message", post(agent_message_handler))
         .route("/api/sessions/:id/acp/options", get(get_acp_options))
         .route("/api/sessions/:id/acp/option", post(set_acp_option_handler))
         .route("/api/sessions/:id/model", post(set_session_model_handler))
-        .route("/api/sessions/:id/config", post(update_session_config_handler))
-        .route("/api/sessions/:id/claude-config", get(get_claude_config_handler))
-        .route("/api/sessions/:id/codex-config", get(get_codex_config_handler))
-        .route("/api/sessions/:id/attach-tui", post(attach_session_tui_handler))
+        .route(
+            "/api/sessions/:id/config",
+            post(update_session_config_handler),
+        )
+        .route(
+            "/api/sessions/:id/claude-config",
+            get(get_claude_config_handler),
+        )
+        .route(
+            "/api/sessions/:id/codex-config",
+            get(get_codex_config_handler),
+        )
+        .route(
+            "/api/sessions/:id/attach-tui",
+            post(attach_session_tui_handler),
+        )
         // Approvals
         .route("/api/approvals", get(list_approvals))
         .route("/api/approvals/:id/resolve", post(resolve_approval))
@@ -175,18 +212,47 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/host/open-url", post(host_open_url))
         // Secrets & Settings
         .route("/api/secrets", get(get_secrets_status).post(update_secrets))
-        .route("/api/nine-router", get(get_nine_router).post(update_nine_router))
-        .route("/api/nine-router/scan-models", post(scan_nine_router_models))
-        .route("/api/nvidia-backup", get(get_nvidia_backup).post(update_nvidia_backup))
+        .route(
+            "/api/nine-router",
+            get(get_nine_router).post(update_nine_router),
+        )
+        .route(
+            "/api/nine-router/scan-models",
+            post(scan_nine_router_models),
+        )
+        .route(
+            "/api/nvidia-backup",
+            get(get_nvidia_backup).post(update_nvidia_backup),
+        )
         .route("/api/nvidia-backup/scan-models", post(scan_nvidia_models))
+        // Connectors (GitHub / Cloudflare tokens, vault-backed)
+        .route("/api/connectors", get(get_connectors))
+        .route("/api/connectors/github", post(update_github_connector))
+        .route("/api/connectors/github/test", post(test_github_connector))
+        .route(
+            "/api/connectors/cloudflare",
+            post(update_cloudflare_connector),
+        )
+        .route(
+            "/api/connectors/cloudflare/test",
+            post(test_cloudflare_connector),
+        )
         // Shared MCP servers + skills for every engine
         .route("/api/mcp", get(list_mcp).post(upsert_mcp))
         .route("/api/mcp/:id", delete(delete_mcp))
         .route("/api/mcp/:id/test", post(test_mcp))
-        .route("/api/skills", get(list_skills_handler).post(install_skill_handler).layer(DefaultBodyLimit::max(48 * 1024 * 1024)))
+        .route(
+            "/api/skills",
+            get(list_skills_handler)
+                .post(install_skill_handler)
+                .layer(DefaultBodyLimit::max(48 * 1024 * 1024)),
+        )
         .route("/api/skills/:name", delete(delete_skill_handler))
         .route("/api/skills/:name/toggle", post(toggle_skill_handler))
-        .route("/api/skills/restore-bundled", post(restore_bundled_skills_handler))
+        .route(
+            "/api/skills/restore-bundled",
+            post(restore_bundled_skills_handler),
+        )
         // Agent browser (Android WebView driven via saisoe-ctl MCP tools)
         .route("/api/browser/command", post(browser_command_handler))
         .route("/api/browser/next", get(browser_next_handler))
@@ -195,12 +261,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/browser/stop", post(browser_stop_handler))
         .route("/api/browser/visibility", post(browser_visibility_handler))
         // 9router -> NVIDIA NIM fallback proxy for engines
-        .route("/proxy/v1/messages", post(crate::nvidia_proxy::proxy_messages))
+        .route(
+            "/proxy/v1/messages",
+            post(crate::nvidia_proxy::proxy_messages),
+        )
         .route(
             "/proxy/v1/chat/completions",
             post(crate::nvidia_proxy::proxy_chat_completions),
         )
-        .route("/proxy/v1/responses", post(crate::nvidia_proxy::proxy_responses))
+        .route(
+            "/proxy/v1/responses",
+            post(crate::nvidia_proxy::proxy_responses),
+        )
         .route("/proxy/v1/models", get(crate::nvidia_proxy::proxy_models))
         .route(
             "/proxy/muse-code/models",
@@ -225,7 +297,10 @@ pub fn build_router(state: AppState) -> Router {
         // Static Web UI fallback
         .fallback_service(static_service)
         .layer(middleware::map_response(no_cache_html))
-        .layer(middleware::from_fn_with_state(state.clone(), limit_agent_tokens))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            limit_agent_tokens,
+        ))
         .with_state(state)
 }
 
@@ -361,7 +436,12 @@ async fn shell_test(
             String::from_utf8_lossy(&out.stderr).trim().to_string(),
         ),
         Ok(Err(e)) => (false, None, String::new(), format!("spawn failed: {e}")),
-        Err(_) => (false, None, String::new(), "timed out after 10s".to_string()),
+        Err(_) => (
+            false,
+            None,
+            String::new(),
+            "timed out after 10s".to_string(),
+        ),
     };
     Json(json!({
         "ok": ok,
@@ -470,7 +550,11 @@ async fn create_project(
     };
     let _ = state.db.insert_worktree(main_wt.clone()).await;
 
-    (StatusCode::CREATED, Json(json!({ "project": project, "worktree": main_wt }))).into_response()
+    (
+        StatusCode::CREATED,
+        Json(json!({ "project": project, "worktree": main_wt })),
+    )
+        .into_response()
 }
 
 async fn delete_project(
@@ -834,8 +918,10 @@ async fn git_checkout(
                 .await
                 .ok()
                 .flatten();
-            Json(json!({ "ok": true, "branch": branch_trimmed, "worktree": updated, "output": out }))
-                .into_response()
+            Json(
+                json!({ "ok": true, "branch": branch_trimmed, "worktree": updated, "output": out }),
+            )
+            .into_response()
         }
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
@@ -916,12 +1002,9 @@ async fn github_issues_handler(
         return err_resp(StatusCode::NOT_FOUND, "worktree not found");
     };
     let env = state.child_env(None, &[], None).await;
-    let val = crate::github::list_github_issues(
-        std::path::Path::new(&wt.path),
-        &state.prefix_dir,
-        &env,
-    )
-    .await;
+    let val =
+        crate::github::list_github_issues(std::path::Path::new(&wt.path), &state.prefix_dir, &env)
+            .await;
     Json(val).into_response()
 }
 
@@ -1172,8 +1255,16 @@ async fn preview_proxy_root_handler(
         return r;
     }
     let daemon_port = crate::preview::parse_daemon_port(&state.daemon_url);
-    crate::preview::proxy_preview_request(port, daemon_port, "", uri.query(), method, &headers, body)
-        .await
+    crate::preview::proxy_preview_request(
+        port,
+        daemon_port,
+        "",
+        uri.query(),
+        method,
+        &headers,
+        body,
+    )
+    .await
 }
 
 async fn preview_proxy_path_handler(
@@ -1214,7 +1305,10 @@ async fn git_merge(
         return err_resp(StatusCode::NOT_FOUND, "worktree not found");
     };
     if wt.is_main {
-        return err_resp(StatusCode::BAD_REQUEST, "cannot merge main worktree into itself");
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "cannot merge main worktree into itself",
+        );
     }
     let Some(proj) = state.db.get_project(wt.project_id).await.ok().flatten() else {
         return err_resp(StatusCode::NOT_FOUND, "project not found");
@@ -1282,7 +1376,13 @@ async fn write_board(
     if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
         return r;
     }
-    let Some(proj) = state.db.get_project(project_id.clone()).await.ok().flatten() else {
+    let Some(proj) = state
+        .db
+        .get_project(project_id.clone())
+        .await
+        .ok()
+        .flatten()
+    else {
         return err_resp(StatusCode::NOT_FOUND, "project not found");
     };
     let root = std::path::Path::new(&proj.root_path);
@@ -1298,10 +1398,7 @@ async fn write_board(
     };
     match res {
         Ok(d) => {
-            state.emit(WsBroadcast::BoardUpdated {
-                project_id,
-                doc,
-            });
+            state.emit(WsBroadcast::BoardUpdated { project_id, doc });
             Json(d).into_response()
         }
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
@@ -1421,7 +1518,13 @@ async fn create_session(
             let _ = orchestrator::ensure_session_pty(&state, &session, &wt).await;
         }
     }
-    let fresh = state.db.get_session(session.id.clone()).await.ok().flatten().unwrap_or(session);
+    let fresh = state
+        .db
+        .get_session(session.id.clone())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(session);
     (StatusCode::CREATED, Json(fresh)).into_response()
 }
 
@@ -1547,9 +1650,7 @@ async fn send_turn(
         return r;
     }
     let started = match body.context_from.filter(|s| !s.trim().is_empty()) {
-        Some(source) => {
-            orchestrator::start_turn_with_context(state, id, body.prompt, source).await
-        }
+        Some(source) => orchestrator::start_turn_with_context(state, id, body.prompt, source).await,
         None => orchestrator::start_turn(state, id, body.prompt, true).await,
     };
     match started {
@@ -1569,6 +1670,60 @@ async fn cancel_turn(
     }
     let cancelled = state.cancel_session(&id);
     Json(json!({ "ok": true, "cancelled": cancelled })).into_response()
+}
+
+// ---- Multi-engine team ----
+
+#[derive(Deserialize, Default)]
+struct ListTeamsQuery {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    token: Option<String>,
+}
+
+async fn list_teams_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ListTeamsQuery>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    match crate::team::list_teams(&state, q.project_id.as_deref()).await {
+        Ok(teams) => Json(teams).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn create_team_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<crate::team::CreateTeamRequest>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    match crate::team::create_team(&state, body).await {
+        Ok(team) => (StatusCode::CREATED, Json(team)).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn stop_team_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    match crate::team::stop_team(&state, &id).await {
+        Ok(team) => Json(team).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
 }
 
 async fn spawn_worker_handler(
@@ -1687,7 +1842,11 @@ async fn list_approvals(
     if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
         return r;
     }
-    match state.db.list_approvals(q.pending_only.unwrap_or(true)).await {
+    match state
+        .db
+        .list_approvals(q.pending_only.unwrap_or(true))
+        .await
+    {
         Ok(list) => Json(list).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
@@ -1818,7 +1977,11 @@ async fn update_session_config_handler(
     let Some(existing) = state.db.get_session(id.clone()).await.ok().flatten() else {
         return err_resp(StatusCode::NOT_FOUND, "session not found");
     };
-    if let Some(title) = body.title.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+    if let Some(title) = body
+        .title
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
         if let Err(e) = state.db.update_session_title(id.clone(), title).await {
             return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
@@ -1838,21 +2001,43 @@ async fn update_session_config_handler(
             return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
     }
-    if let Some(mode) = body.claude_mode.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        let allowed = ["acceptEdits", "auto", "plan", "bypassPermissions", "default"];
+    if let Some(mode) = body
+        .claude_mode
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        let allowed = [
+            "acceptEdits",
+            "auto",
+            "plan",
+            "bypassPermissions",
+            "default",
+        ];
         if !allowed.contains(&mode.as_str()) {
             return err_resp(StatusCode::BAD_REQUEST, "invalid claude_mode");
         }
-        if let Err(e) = state.db.set_setting(format!("claude_mode:{id}"), mode).await {
+        if let Err(e) = state
+            .db
+            .set_setting(format!("claude_mode:{id}"), mode)
+            .await
+        {
             return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
     }
-    if let Some(sandbox) = body.codex_sandbox.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+    if let Some(sandbox) = body
+        .codex_sandbox
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
         let allowed = ["danger-full-access", "workspace-write", "read-only"];
         if !allowed.contains(&sandbox.as_str()) {
             return err_resp(StatusCode::BAD_REQUEST, "invalid codex_sandbox");
         }
-        if let Err(e) = state.db.set_setting(format!("codex_sandbox:{id}"), sandbox).await {
+        if let Err(e) = state
+            .db
+            .set_setting(format!("codex_sandbox:{id}"), sandbox)
+            .await
+        {
             return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
     }
@@ -1862,7 +2047,11 @@ async fn update_session_config_handler(
         if !allowed.contains(&effort.as_str()) {
             return err_resp(StatusCode::BAD_REQUEST, "invalid codex_effort");
         }
-        if let Err(e) = state.db.set_setting(format!("codex_effort:{id}"), effort).await {
+        if let Err(e) = state
+            .db
+            .set_setting(format!("codex_effort:{id}"), effort)
+            .await
+        {
             return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
     }
@@ -2174,15 +2363,20 @@ async fn spawn_pty(
             if parts.is_empty() {
                 (orchestrator::default_shell(&state.prefix_dir), vec![])
             } else {
-                let resolved = saisoe_agents::acp::resolve_executable(&parts[0], Some(&state.prefix_dir), &[]);
+                let resolved =
+                    saisoe_agents::acp::resolve_executable(&parts[0], Some(&state.prefix_dir), &[]);
                 (resolved.to_string_lossy().to_string(), parts[1..].to_vec())
             }
         } else {
-            let resolved = saisoe_agents::acp::resolve_executable(trimmed_cmd, Some(&state.prefix_dir), &[]);
+            let resolved =
+                saisoe_agents::acp::resolve_executable(trimmed_cmd, Some(&state.prefix_dir), &[]);
             (resolved.to_string_lossy().to_string(), body.args.clone())
         }
     } else {
-        (orchestrator::default_shell(&state.prefix_dir), body.args.clone())
+        (
+            orchestrator::default_shell(&state.prefix_dir),
+            body.args.clone(),
+        )
     };
 
     let cwd = if let Some(c) = body.cwd.filter(|s| !s.trim().is_empty()) {
@@ -2543,9 +2737,7 @@ async fn host_open_url(
     if !u.starts_with("https://") && !u.starts_with("http://") {
         return err_resp(StatusCode::BAD_REQUEST, "only http/https URLs allowed");
     }
-    state.emit(WsBroadcast::OpenExternalUrl {
-        url: u.to_string(),
-    });
+    state.emit(WsBroadcast::OpenExternalUrl { url: u.to_string() });
     Json(json!({ "ok": true })).into_response()
 }
 
@@ -2794,7 +2986,12 @@ async fn update_nine_router(
     {
         let mut guard = state.secrets.write().await;
         guard.insert(crate::nine_router::KEY_BASE_URL.into(), root);
-        if let Some(key) = body.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+        if let Some(key) = body
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
             guard.insert(crate::nine_router::KEY_API_KEY.into(), key.to_string());
         }
         let model = body.model.trim().to_string();
@@ -2981,6 +3178,281 @@ async fn scan_nvidia_models(
     }
 }
 
+// ---- Connectors (GitHub / Cloudflare) ----
+
+async fn get_connectors(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    Json(crate::connectors::connectors_status(
+        &state.secrets_snapshot().await,
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct UpdateGithubConnectorBody {
+    /// Empty keeps the saved token; `clear` removes token + status.
+    #[serde(default)]
+    token: Option<String>,
+    /// Partial per-engine access toggles `{claude: bool, ...}`.
+    #[serde(default)]
+    access: Option<serde_json::Map<String, Value>>,
+    #[serde(default)]
+    clear: bool,
+}
+
+async fn update_github_connector(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<UpdateGithubConnectorBody>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    {
+        let mut guard = state.secrets.write().await;
+        if let Some(access) = &body.access {
+            let merged = crate::connectors::merge_access(
+                &guard,
+                crate::connectors::KEY_GITHUB_ACCESS,
+                access,
+            );
+            if merged.is_empty() {
+                guard.remove(crate::connectors::KEY_GITHUB_ACCESS);
+            } else {
+                guard.insert(crate::connectors::KEY_GITHUB_ACCESS.into(), merged);
+            }
+        }
+        if body.clear {
+            guard.remove(crate::connectors::KEY_GITHUB_TOKEN);
+            guard.remove(crate::connectors::KEY_GITHUB_LABEL);
+            guard.remove(crate::connectors::KEY_GITHUB_LAST_TEST);
+        } else if let Some(token) = body
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            guard.insert(
+                crate::connectors::KEY_GITHUB_TOKEN.into(),
+                token.to_string(),
+            );
+            guard.remove(crate::connectors::KEY_GITHUB_LABEL);
+            guard.remove(crate::connectors::KEY_GITHUB_LAST_TEST);
+        }
+    }
+    if !body.clear {
+        crate::connectors::ensure_git_credential_helper(&state.prefix_dir, &state.home_dir());
+    }
+    Json(crate::connectors::connectors_status(
+        &state.secrets_snapshot().await,
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct TestConnectorBody {
+    /// Typed-but-unsaved token to test; empty tests the saved one.
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    account_id: Option<String>,
+}
+
+async fn test_github_connector(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<TestConnectorBody>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    let secrets = state.secrets_snapshot().await;
+    let token = body
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .or_else(|| secrets.get(crate::connectors::KEY_GITHUB_TOKEN).cloned())
+        .unwrap_or_default();
+    if token.is_empty() {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "Paste a GitHub token first, then test.",
+        );
+    }
+    let outcome = crate::connectors::test_github(&token).await;
+    // Record status only when testing the saved token.
+    if body
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .is_none()
+    {
+        let mut guard = state.secrets.write().await;
+        guard.insert(
+            crate::connectors::KEY_GITHUB_LAST_TEST.into(),
+            crate::connectors::last_test_value(outcome.ok, &outcome.message),
+        );
+        if outcome.ok && !outcome.label.is_empty() {
+            guard.insert(
+                crate::connectors::KEY_GITHUB_LABEL.into(),
+                outcome.label.clone(),
+            );
+        }
+    }
+    Json(json!({
+        "ok": outcome.ok,
+        "label": outcome.label,
+        "message": outcome.message,
+        "status": crate::connectors::connectors_status(&state.secrets_snapshot().await),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct UpdateCloudflareConnectorBody {
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    account_id: Option<String>,
+    #[serde(default)]
+    access: Option<serde_json::Map<String, Value>>,
+    #[serde(default)]
+    clear: bool,
+}
+
+async fn update_cloudflare_connector(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<UpdateCloudflareConnectorBody>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    {
+        let mut guard = state.secrets.write().await;
+        if let Some(access) = &body.access {
+            let merged = crate::connectors::merge_access(
+                &guard,
+                crate::connectors::KEY_CLOUDFLARE_ACCESS,
+                access,
+            );
+            if merged.is_empty() {
+                guard.remove(crate::connectors::KEY_CLOUDFLARE_ACCESS);
+            } else {
+                guard.insert(crate::connectors::KEY_CLOUDFLARE_ACCESS.into(), merged);
+            }
+        }
+        if body.clear {
+            guard.remove(crate::connectors::KEY_CLOUDFLARE_TOKEN);
+            guard.remove(crate::connectors::KEY_CLOUDFLARE_ACCOUNT_ID);
+            guard.remove(crate::connectors::KEY_CLOUDFLARE_LABEL);
+            guard.remove(crate::connectors::KEY_CLOUDFLARE_LAST_TEST);
+        } else {
+            if let Some(token) = body
+                .token
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            {
+                guard.insert(
+                    crate::connectors::KEY_CLOUDFLARE_TOKEN.into(),
+                    token.to_string(),
+                );
+                guard.remove(crate::connectors::KEY_CLOUDFLARE_LABEL);
+                guard.remove(crate::connectors::KEY_CLOUDFLARE_LAST_TEST);
+            }
+            if let Some(account) = body.account_id.as_deref().map(str::trim) {
+                if !account.is_empty() {
+                    guard.insert(
+                        crate::connectors::KEY_CLOUDFLARE_ACCOUNT_ID.into(),
+                        account.to_string(),
+                    );
+                }
+            }
+        }
+    }
+    Json(crate::connectors::connectors_status(
+        &state.secrets_snapshot().await,
+    ))
+    .into_response()
+}
+
+async fn test_cloudflare_connector(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<TestConnectorBody>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    let secrets = state.secrets_snapshot().await;
+    let typed = body
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    let token = typed
+        .map(str::to_string)
+        .or_else(|| {
+            secrets
+                .get(crate::connectors::KEY_CLOUDFLARE_TOKEN)
+                .cloned()
+        })
+        .unwrap_or_default();
+    if token.is_empty() {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "Paste a Cloudflare API token first, then test.",
+        );
+    }
+    let account_id = body
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            secrets
+                .get(crate::connectors::KEY_CLOUDFLARE_ACCOUNT_ID)
+                .cloned()
+        })
+        .unwrap_or_default();
+    let outcome = crate::connectors::test_cloudflare(&token, &account_id).await;
+    if typed.is_none() {
+        let mut guard = state.secrets.write().await;
+        guard.insert(
+            crate::connectors::KEY_CLOUDFLARE_LAST_TEST.into(),
+            crate::connectors::last_test_value(outcome.ok, &outcome.message),
+        );
+        if outcome.ok && !outcome.label.is_empty() {
+            guard.insert(
+                crate::connectors::KEY_CLOUDFLARE_LABEL.into(),
+                outcome.label.clone(),
+            );
+        }
+    }
+    Json(json!({
+        "ok": outcome.ok,
+        "label": outcome.label,
+        "message": outcome.message,
+        "status": crate::connectors::connectors_status(&state.secrets_snapshot().await),
+    }))
+    .into_response()
+}
+
 async fn get_settings(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3088,7 +3560,9 @@ async fn build_ota_snapshot(state: &AppState) -> crate::ota::OtaStatusSnapshot {
         crate::ota::resolve_feed_url(&feed_url).unwrap_or_default()
     };
     let (web_version, web_is_ota) = crate::ota::current_web_version(&state.web_dir);
-    let web_has_backup = crate::ota::web_backup_dir(&state.web_dir).join("index.html").exists();
+    let web_has_backup = crate::ota::web_backup_dir(&state.web_dir)
+        .join("index.html")
+        .exists();
     let last_check = state.ota_last_check.read().await.clone();
     let last_error = state.ota_last_error.read().await.clone();
     let downloaded_apk = state.ota_downloaded_apk.read().await.clone();
@@ -3223,7 +3697,12 @@ async fn apply_ota_web(
     };
     let artifact = match check.manifest.web.clone() {
         Some(w) => w,
-        None => return err_resp(StatusCode::BAD_REQUEST, "Manifest has no web bundle artifact."),
+        None => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "Manifest has no web bundle artifact.",
+            )
+        }
     };
     if check.web_requires_app_update {
         return err_resp(
@@ -3231,8 +3710,7 @@ async fn apply_ota_web(
             "This Web UI update requires updating the app APK first.",
         );
     }
-    let pkg_id = state.target_pkg.as_str()
-        .to_string();
+    let pkg_id = state.target_pkg.as_str().to_string();
     let state_emit = state.clone();
     match crate::ota::apply_web_bundle(
         &check.resolved_feed_url,
@@ -3393,7 +3871,7 @@ async fn pkg_catalog(
         "size": Value::Null,
     }));
     let mut installed: Vec<Value> = mgr
-        .list_installed()
+        .verified_installed()
         .into_iter()
         .map(|i| serde_json::to_value(i).unwrap_or(Value::Null))
         .collect();
@@ -3484,11 +3962,7 @@ async fn pkg_install(
         // Wrangler installs via npm, not a Termux .deb; everything else
         // goes through the package manager as before.
         let wants_wrangler = pkgs.iter().any(|p| p == "wrangler");
-        let deb_pkgs: Vec<String> = pkgs
-            .iter()
-            .filter(|p| *p != "wrangler")
-            .cloned()
-            .collect();
+        let deb_pkgs: Vec<String> = pkgs.iter().filter(|p| *p != "wrangler").cloned().collect();
         let res: anyhow::Result<usize> = async {
             let mut count = 0usize;
             if !deb_pkgs.is_empty() {
@@ -3673,7 +4147,6 @@ async fn handle_ws_pty(socket: WebSocket, state: AppState, pty_id: String) {
     }
 }
 
-
 // ---- Agent browser (Settings → Browser, saisoe-ctl browser_* tools) ----
 
 #[derive(Debug, Deserialize)]
@@ -3700,10 +4173,7 @@ async fn browser_command_handler(
     if action == "status" {
         return Json(json!({ "ok": true, "result": state.browser.status() })).into_response();
     }
-    let screenshot_req = args
-        .get("path")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let screenshot_req = args.get("path").and_then(Value::as_str).map(str::to_string);
     let (id, rx) = state.browser.enqueue(&action, args);
     state.emit(WsBroadcast::BrowserCommand {
         id: id.clone(),
@@ -3886,7 +4356,10 @@ async fn save_mcp_servers(
 
 /// Syncs enabled MCP servers into engine configs and records which names we
 /// manage, so disable/delete cleans up exactly our entries.
-async fn sync_mcp(state: &AppState, servers: &[crate::mcp_skills::McpServer]) -> Vec<crate::mcp_skills::SyncResult> {
+async fn sync_mcp(
+    state: &AppState,
+    servers: &[crate::mcp_skills::McpServer],
+) -> Vec<crate::mcp_skills::SyncResult> {
     let managed_prev: Vec<String> = state
         .db
         .get_setting(crate::mcp_skills::SETTING_MCP_MANAGED.into())
@@ -3952,8 +4425,10 @@ async fn mcp_public(state: &AppState, servers: &[crate::mcp_skills::McpServer]) 
         .iter()
         .map(|p| {
             let mut v = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
-            v["runtime_available"] =
-                json!(crate::mcp_skills::runtime_available(&state.prefix_dir, p.runtime));
+            v["runtime_available"] = json!(crate::mcp_skills::runtime_available(
+                &state.prefix_dir,
+                p.runtime
+            ));
             v["installed"] = json!(servers.iter().any(|s| s.id == p.id));
             v
         })
@@ -3972,7 +4447,11 @@ pub async fn refresh_mcp_and_skills(state: &AppState) {
     if !servers.is_empty() {
         for applied in sync_mcp(state, &servers).await {
             if !applied.ok {
-                tracing::warn!("MCP sync: {} config not applied: {}", applied.engine, applied.detail);
+                tracing::warn!(
+                    "MCP sync: {} config not applied: {}",
+                    applied.engine,
+                    applied.detail
+                );
             }
         }
     }

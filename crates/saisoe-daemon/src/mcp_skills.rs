@@ -323,8 +323,16 @@ pub fn sync_browser_instruction_files(home: &Path) -> Vec<SyncResult> {
 
 fn sync_result(engine: &str, outcome: Result<String, String>) -> SyncResult {
     match outcome {
-        Ok(detail) => SyncResult { engine: engine.into(), ok: true, detail },
-        Err(detail) => SyncResult { engine: engine.into(), ok: false, detail },
+        Ok(detail) => SyncResult {
+            engine: engine.into(),
+            ok: true,
+            detail,
+        },
+        Err(detail) => SyncResult {
+            engine: engine.into(),
+            ok: false,
+            detail,
+        },
     }
 }
 
@@ -481,10 +489,21 @@ pub fn sync_mcp_configs(
 ) -> Vec<SyncResult> {
     let enabled: Vec<McpServer> = all_servers.iter().filter(|s| s.enabled).cloned().collect();
     vec![
-        sync_result("claude", sync_json_mcp_servers(&home.join(".claude.json"), &enabled, managed_prev, "url")),
+        sync_result(
+            "claude",
+            sync_json_mcp_servers(&home.join(".claude.json"), &enabled, managed_prev, "url"),
+        ),
         sync_result("codex", sync_codex(home, &enabled, managed_prev)),
         sync_result("opencode", sync_opencode(home, &enabled, managed_prev)),
-        sync_result("agy", sync_json_mcp_servers(&home.join(".gemini/antigravity-cli/settings.json"), &enabled, managed_prev, "serverUrl")),
+        sync_result(
+            "agy",
+            sync_json_mcp_servers(
+                &home.join(".gemini/antigravity-cli/settings.json"),
+                &enabled,
+                managed_prev,
+                "serverUrl",
+            ),
+        ),
     ]
 }
 
@@ -556,8 +575,16 @@ pub async fn test_mcp_server(
         test_stdio(server, env_values, home, prefix).await
     };
     match outcome {
-        Ok(tools) => McpTestResult { ok: true, tools, error: String::new() },
-        Err(error) => McpTestResult { ok: false, tools: Vec::new(), error },
+        Ok(tools) => McpTestResult {
+            ok: true,
+            tools,
+            error: String::new(),
+        },
+        Err(error) => McpTestResult {
+            ok: false,
+            tools: Vec::new(),
+            error,
+        },
     }
 }
 
@@ -590,7 +617,11 @@ async fn test_http(
     )
     .await
     .map_err(|_| "could not reach the MCP server URL".to_string())?;
-    if let Some(sid) = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+    if let Some(sid) = resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+    {
         session_id = Some(sid.to_string());
     }
     let status = resp.status();
@@ -638,6 +669,7 @@ async fn test_stdio(
             ),
         )
         .env("LD_LIBRARY_PATH", prefix.join("lib"))
+        .env("OPENSSL_CONF", saisoe_box::ensure_openssl_config(prefix))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -651,22 +683,34 @@ async fn test_stdio(
     let mut stdin = child.stdin.take().ok_or("no stdin")?;
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let mut lines = BufReader::new(stdout).lines();
-    async fn send(
-        stdin: &mut tokio::process::ChildStdin,
-        body: Value,
-    ) -> Result<(), String> {
+    async fn send(stdin: &mut tokio::process::ChildStdin, body: Value) -> Result<(), String> {
         use tokio::io::AsyncWriteExt;
         let mut text = body.to_string();
         text.push('\n');
-        stdin.write_all(text.as_bytes()).await.map_err(|e| e.to_string())?;
+        stdin
+            .write_all(text.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
         stdin.flush().await.map_err(|e| e.to_string())
     }
     let deadline = Duration::from_secs(20);
     let run = async {
-        send(&mut stdin, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":initialize_params()})).await?;
+        send(
+            &mut stdin,
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":initialize_params()}),
+        )
+        .await?;
         read_rpc_response(&mut lines, 1).await?;
-        send(&mut stdin, json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await?;
-        send(&mut stdin, json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})).await?;
+        send(
+            &mut stdin,
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        )
+        .await?;
+        send(
+            &mut stdin,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+        )
+        .await?;
         let body = read_rpc_response(&mut lines, 2).await?;
         parse_tools_list(&body)
     };
@@ -692,7 +736,10 @@ async fn read_rpc_response(
         };
         if value.get("id").and_then(Value::as_i64) == Some(want_id) {
             if let Some(err) = value.get("error") {
-                let msg = err.get("message").and_then(Value::as_str).unwrap_or("MCP error");
+                let msg = err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("MCP error");
                 return Err(msg.to_string());
             }
             return Ok(value);
@@ -790,7 +837,10 @@ fn parse_yaml_scalar(raw: &str, lines: &[&str], start: usize) -> (String, usize)
     let mut chars = head.chars();
     if let Some(style) = chars.next().filter(|c| *c == '>' || *c == '|') {
         let rest: String = chars.collect();
-        if rest.chars().all(|c| c == '-' || c == '+' || c.is_ascii_digit()) {
+        if rest
+            .chars()
+            .all(|c| c == '-' || c == '+' || c.is_ascii_digit())
+        {
             let mut block: Vec<&str> = Vec::new();
             let mut j = start + 1;
             let mut indent: Option<usize> = None;
@@ -935,7 +985,11 @@ pub fn list_skills(home: &Path) -> Vec<SkillStatus> {
         if !path.is_dir() {
             continue;
         }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+        let Some(name) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+        else {
             continue;
         };
         if !path.join("SKILL.md").exists() {
@@ -968,7 +1022,11 @@ pub fn list_skills(home: &Path) -> Vec<SkillStatus> {
                 SyncResult {
                     engine: id.into(),
                     ok: spread == m.enabled,
-                    detail: if spread { "spread".into() } else { "not spread".into() },
+                    detail: if spread {
+                        "spread".into()
+                    } else {
+                        "not spread".into()
+                    },
                 }
             })
             .collect();
@@ -1020,9 +1078,7 @@ pub fn spread_skill(home: &Path, name: &str, enabled: bool) -> Vec<SyncResult> {
                             Ok("removed".into())
                         }
                         Ok(_) => Ok("foreign symlink left untouched".into()),
-                        Err(_) if target.exists() => {
-                            Ok("user folder left untouched".into())
-                        }
+                        Err(_) if target.exists() => Ok("user folder left untouched".into()),
                         Err(_) => Ok("not spread".into()),
                     }
                 }
@@ -1086,10 +1142,7 @@ fn find_skill_roots(staged: &Path) -> Result<Vec<PathBuf>, String> {
             .flatten()
             .filter_map(|e| {
                 let path = e.path();
-                let is_dir = e
-                    .file_type()
-                    .map(|t| t.is_dir())
-                    .unwrap_or(false);
+                let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
                 let name = e.file_name().to_string_lossy().to_string();
                 if is_dir && name != ".git" && name != "node_modules" {
                     Some(path)
@@ -1179,7 +1232,11 @@ fn install_staged_skills(
         let raw_name = (if single { name_override } else { None })
             .map(str::to_string)
             .or(fm_name)
-            .or_else(|| root.file_name().and_then(|n| n.to_str()).map(str::to_string))
+            .or_else(|| {
+                root.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+            })
             .ok_or("could not determine skill name")?;
         let name = raw_name.trim().to_lowercase().replace(' ', "-");
         if !valid_slug(&name) {
@@ -1225,7 +1282,11 @@ fn install_staged_skills(
     Ok(SkillInstallOutcome { installed, skipped })
 }
 
-pub fn set_skill_enabled(home: &Path, name: &str, enabled: bool) -> Result<Vec<SyncResult>, String> {
+pub fn set_skill_enabled(
+    home: &Path,
+    name: &str,
+    enabled: bool,
+) -> Result<Vec<SyncResult>, String> {
     if !valid_slug(name) {
         return Err("invalid skill name".into());
     }
@@ -1399,7 +1460,12 @@ pub fn install_skill_from_folder(
     if !folder.is_dir() {
         return Err(format!("{} is not a folder", folder.display()));
     }
-    install_staged_skills(home, folder, &format!("folder:{}", folder.display()), name_override)
+    install_staged_skills(
+        home,
+        folder,
+        &format!("folder:{}", folder.display()),
+        name_override,
+    )
 }
 
 /// Minimal ZIP reader (stored + deflate) with traversal/symlink refusal.
@@ -1552,21 +1618,34 @@ pub async fn install_skill_from_github(
                     .await
                     .map_err(|e| format!("could not download SKILL.md: {e}"))?
                     .error_for_status()
-                    .map_err(|e| format!("download failed: {}", e.status().map(|s| s.as_u16()).unwrap_or(0)))?
+                    .map_err(|e| {
+                        format!(
+                            "download failed: {}",
+                            e.status().map(|s| s.as_u16()).unwrap_or(0)
+                        )
+                    })?
                     .text()
                     .await
                     .map_err(|e| e.to_string())?;
                 std::fs::write(staging.join("SKILL.md"), text).map_err(|e| e.to_string())?;
                 install_staged_skills(home, &staging, url, name_override)
             }
-            GithubSkillSource::Tarball { url: tar_url, subpath } => {
+            GithubSkillSource::Tarball {
+                url: tar_url,
+                subpath,
+            } => {
                 let bytes = client
                     .get(tar_url)
                     .send()
                     .await
                     .map_err(|e| format!("could not download the GitHub tarball: {e}"))?
                     .error_for_status()
-                    .map_err(|e| format!("download failed: {}", e.status().map(|s| s.as_u16()).unwrap_or(0)))?
+                    .map_err(|e| {
+                        format!(
+                            "download failed: {}",
+                            e.status().map(|s| s.as_u16()).unwrap_or(0)
+                        )
+                    })?
                     .bytes()
                     .await
                     .map_err(|e| e.to_string())?;
@@ -1677,7 +1756,10 @@ mod tests {
         }
         let claude: Value = serde_json::from_str(&read(&home.join(".claude.json"))).unwrap();
         assert_eq!(claude["mcpServers"]["mine"]["command"], "x");
-        assert_eq!(claude["mcpServers"]["demo"]["env"]["MY_API_KEY"], "${MY_API_KEY}");
+        assert_eq!(
+            claude["mcpServers"]["demo"]["env"]["MY_API_KEY"],
+            "${MY_API_KEY}"
+        );
         assert_eq!(claude["other"], 1);
         let codex = read(&home.join(".codex/config.toml"));
         assert!(codex.contains("[mcp_servers.mine]"), "{codex}");
@@ -1718,7 +1800,10 @@ mod tests {
         let results = sync_mcp_configs(home, &[s], &[]);
         assert!(results.iter().all(|r| r.ok), "{results:?}");
         let claude: Value = serde_json::from_str(&read(&home.join(".claude.json"))).unwrap();
-        assert_eq!(claude["mcpServers"]["remote"]["url"], "https://example.com/mcp");
+        assert_eq!(
+            claude["mcpServers"]["remote"]["url"],
+            "https://example.com/mcp"
+        );
         assert_eq!(
             claude["mcpServers"]["remote"]["headers"]["Authorization"],
             "${Authorization}"
@@ -1771,7 +1856,9 @@ mod tests {
             "---\nname: demo-skill\ndescription: Does demo things\n---\nBody\n",
         )
         .unwrap();
-        let metas = install_skill_from_folder(home, &src, None).unwrap().installed;
+        let metas = install_skill_from_folder(home, &src, None)
+            .unwrap()
+            .installed;
         assert_eq!(metas.len(), 1);
         assert_eq!(metas[0].name, "demo-skill");
         assert_eq!(metas[0].description, "Does demo things");
@@ -1820,11 +1907,12 @@ mod tests {
         let good = stored_zip("demo/SKILL.md", b"---\nname: demo\n---\n");
         let home = tmp.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
-        let metas = install_skill_from_zip(&home, &good, None).unwrap().installed;
+        let metas = install_skill_from_zip(&home, &good, None)
+            .unwrap()
+            .installed;
         assert_eq!(metas.len(), 1);
         assert_eq!(metas[0].name, "demo");
     }
-
 
     #[test]
     fn skill_multi_nested_folder_installs_all() {
@@ -1844,14 +1932,20 @@ mod tests {
         }
         std::fs::write(repo.join("README.md"), "hi").unwrap();
         // Name override must be ignored for a multi-skill source.
-        let metas = install_skill_from_folder(&home, &repo, Some("ponytail")).unwrap().installed;
+        let metas = install_skill_from_folder(&home, &repo, Some("ponytail"))
+            .unwrap()
+            .installed;
         let names: Vec<&str> = metas.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, ["ponytail", "ponytail-audit", "ponytail-review"]);
         for name in names {
-            assert!(home.join(format!(".saisoe/skills/{name}/SKILL.md")).exists());
+            assert!(home
+                .join(format!(".saisoe/skills/{name}/SKILL.md"))
+                .exists());
             let results = spread_skill(&home, name, true);
             assert!(results.iter().all(|r| r.ok), "{results:?}");
-            assert!(home.join(format!(".claude/skills/{name}/SKILL.md")).exists());
+            assert!(home
+                .join(format!(".claude/skills/{name}/SKILL.md"))
+                .exists());
         }
         assert_eq!(list_skills(&home).len(), 3);
     }
@@ -1892,7 +1986,9 @@ mod tests {
                 b"---\nname: ponytail-help\n---\n",
             ),
         ]);
-        let metas = install_skill_from_zip(&home, &zip, Some("ponytail")).unwrap().installed;
+        let metas = install_skill_from_zip(&home, &zip, Some("ponytail"))
+            .unwrap()
+            .installed;
         let names: Vec<&str> = metas.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, ["ponytail", "ponytail-help"]);
         assert!(home.join(".saisoe/skills/ponytail-help/SKILL.md").exists());
@@ -1956,7 +2052,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         let repo = tmp.path().join("repo");
-        let banner = "---\nname: banner-design\ndescription: >\n  Makes banners\n  nicely.\n---\nBody\n";
+        let banner =
+            "---\nname: banner-design\ndescription: >\n  Makes banners\n  nicely.\n---\nBody\n";
         for (rel, md) in [
             ("a/banner-design", banner),
             ("b/banner-design", banner),
@@ -1978,8 +2075,16 @@ mod tests {
         assert_eq!(names, ["banner-design", "logo-design"]);
         assert_eq!(outcome.skipped.len(), 2, "{:?}", outcome.skipped);
         assert!(outcome.skipped.iter().all(|k| k.name == "banner-design"));
-        assert!(outcome.skipped[0].reason.contains("identical"), "{:?}", outcome.skipped);
-        assert!(outcome.skipped[1].reason.contains("different"), "{:?}", outcome.skipped);
+        assert!(
+            outcome.skipped[0].reason.contains("identical"),
+            "{:?}",
+            outcome.skipped
+        );
+        assert!(
+            outcome.skipped[1].reason.contains("different"),
+            "{:?}",
+            outcome.skipped
+        );
         // First copy won, folded description parsed.
         let listed = list_skills(&home);
         let b = listed.iter().find(|s| s.name == "banner-design").unwrap();
@@ -2004,7 +2109,13 @@ mod tests {
         set_skill_enabled(home, "ponytail", false).unwrap();
         assert!(seed_bundled_skills(home).is_empty());
         let listed = list_skills(home);
-        assert!(!listed.iter().find(|s| s.name == "ponytail").unwrap().enabled);
+        assert!(
+            !listed
+                .iter()
+                .find(|s| s.name == "ponytail")
+                .unwrap()
+                .enabled
+        );
         // Delete is a tombstone: not re-seeded silently.
         delete_skill(home, "caveman").unwrap();
         assert!(seed_bundled_skills(home).is_empty());
@@ -2016,7 +2127,11 @@ mod tests {
         // A user-installed skill with a bundled name is left untouched.
         let src = tmp.path().join("mine");
         std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(src.join("SKILL.md"), "---\nname: ponytail\ndescription: mine\n---\n").unwrap();
+        std::fs::write(
+            src.join("SKILL.md"),
+            "---\nname: ponytail\ndescription: mine\n---\n",
+        )
+        .unwrap();
         install_skill_from_folder(home, &src, None).unwrap();
         assert!(seed_bundled_skills(home).is_empty());
         let listed = list_skills(home);
@@ -2043,7 +2158,8 @@ mod tests {
         s.command = script.to_string_lossy().to_string();
         s.args = vec![];
         s.env_names = vec![];
-        let result = test_mcp_server(&s, &HashMap::new(), &HashMap::new(), tmp.path(), tmp.path()).await;
+        let result =
+            test_mcp_server(&s, &HashMap::new(), &HashMap::new(), tmp.path(), tmp.path()).await;
         assert!(result.ok, "{result:?}");
         assert_eq!(result.tools, vec!["echo", "add"]);
     }
@@ -2056,7 +2172,12 @@ mod tests {
         std::fs::write(home.join(".claude/CLAUDE.md"), "# Mine\nkeep me\n").unwrap();
         let results = sync_browser_instruction_files(home);
         assert!(results.iter().all(|r| r.ok), "{results:?}");
-        for rel in [".claude/CLAUDE.md", ".codex/AGENTS.md", ".config/opencode/AGENTS.md", ".gemini/GEMINI.md"] {
+        for rel in [
+            ".claude/CLAUDE.md",
+            ".codex/AGENTS.md",
+            ".config/opencode/AGENTS.md",
+            ".gemini/GEMINI.md",
+        ] {
             let text = std::fs::read_to_string(home.join(rel)).unwrap();
             assert!(text.contains("BROWSER RULE"), "{rel}");
             assert!(text.contains("browser_open"), "{rel}");

@@ -496,6 +496,59 @@ export interface NineRouterStatus {
   applied?: NineRouterApplyResult[];
 }
 
+export interface ConnectorLastTest {
+  ok: boolean;
+  at: number;
+  reason: string;
+}
+
+export type ConnectorAccess = Record<string, boolean>;
+
+export interface ConnectorsStatus {
+  github: {
+    configured: boolean;
+    label: string;
+    last_test: ConnectorLastTest | null;
+    access: ConnectorAccess;
+  };
+  cloudflare: {
+    configured: boolean;
+    account_configured: boolean;
+    label: string;
+    last_test: ConnectorLastTest | null;
+    access: ConnectorAccess;
+  };
+}
+
+export interface ConnectorTestResult {
+  ok: boolean;
+  label: string;
+  message: string;
+  status: ConnectorsStatus;
+}
+
+export interface TeamMember {
+  engine: string;
+  label: string;
+  area: string;
+  session_id: string;
+  worktree_id: string;
+  branch: string;
+  start_error?: string | null;
+}
+
+export interface Team {
+  id: string;
+  project_id: string;
+  title: string;
+  brief: string;
+  members: TeamMember[];
+  board_doc: string;
+  warning?: string | null;
+  stopped: boolean;
+  created_at: string;
+}
+
 export interface ShellTestResult {
   ok: boolean;
   daemon_version: string;
@@ -745,6 +798,18 @@ export const api = {
       body: JSON.stringify({ prompt, context_from: contextFrom }),
     }),
   cancelTurn: (id: string) => req<{ ok: boolean }>(`/api/sessions/${id}/cancel`, { method: "POST" }),
+  listTeams: (projectId?: string) =>
+    req<Team[]>(`/api/teams${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`),
+  createTeam: (body: {
+    project_id: string;
+    title: string;
+    brief: string;
+    members: Array<{ engine: string; area: string }>;
+    auto_approve?: boolean;
+  }) =>
+    req<Team>("/api/teams", { method: "POST", body: JSON.stringify(body) }),
+  stopTeam: (id: string) =>
+    req<Team>(`/api/teams/${encodeURIComponent(id)}/stop`, { method: "POST" }),
   spawnWorker: (
     parentId: string,
     body: {
@@ -868,6 +933,32 @@ export const api = {
       body: JSON.stringify(body),
     }),
   getNvidiaBackup: () => req<NvidiaBackupStatus>("/api/nvidia-backup"),
+  getConnectors: () => req<ConnectorsStatus>("/api/connectors"),
+  updateGithubConnector: (body: { token?: string; clear?: boolean; access?: ConnectorAccess }) =>
+    req<ConnectorsStatus>("/api/connectors/github", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  testGithubConnector: (body: { token?: string } = {}) =>
+    req<ConnectorTestResult>("/api/connectors/github/test", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateCloudflareConnector: (body: {
+    token?: string;
+    account_id?: string;
+    clear?: boolean;
+    access?: ConnectorAccess;
+  }) =>
+    req<ConnectorsStatus>("/api/connectors/cloudflare", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  testCloudflareConnector: (body: { token?: string; account_id?: string } = {}) =>
+    req<ConnectorTestResult>("/api/connectors/cloudflare/test", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   scanNvidiaModels: (body: { api_keys?: string }) =>
     req<ModelScanResult>("/api/nvidia-backup/scan-models", {
       method: "POST",

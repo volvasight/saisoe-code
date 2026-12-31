@@ -13,7 +13,7 @@ use tar::{Archive, EntryType};
 use tokio::io::AsyncWriteExt;
 
 pub const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const CURRENT_VERSION_CODE: u64 = 33;
+pub const CURRENT_VERSION_CODE: u64 = 34;
 pub const DEFAULT_OTA_FEED_URL: &str = "volvasight/saisoe-code";
 
 pub const SETTING_OTA_FEED_URL: &str = "ota_feed_url";
@@ -165,7 +165,11 @@ pub fn resolve_feed_url(raw: &str) -> Result<String> {
             None
         };
         if let Some(path) = rest {
-            let clean = path.split(['?', '#']).next().unwrap_or(path).trim_matches('/');
+            let clean = path
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(path)
+                .trim_matches('/');
             let segs: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
             if segs.len() == 2 && is_valid_gh_segment(segs[0]) && is_valid_gh_segment(segs[1]) {
                 let repo = segs[1].strip_suffix(".git").unwrap_or(segs[1]);
@@ -304,7 +308,10 @@ pub async fn check_for_updates(feed_input: &str, web_dir: &Path) -> Result<OtaCh
         .await
         .with_context(|| format!("failed to fetch manifest from {resolved_feed_url}"))?;
     if !resp.status().is_success() {
-        bail!("Manifest request failed with HTTP {}", resp.status().as_u16());
+        bail!(
+            "Manifest request failed with HTTP {}",
+            resp.status().as_u16()
+        );
     }
     let manifest: OtaManifest = resp
         .json()
@@ -390,10 +397,20 @@ fn extract_web_tar_gz_safe(gz_bytes: &[u8], out_dir: &Path) -> Result<()> {
     for entry in archive.entries().context("failed reading tar.gz entries")? {
         let mut entry = entry.context("corrupt tar.gz entry")?;
         let etype = entry.header().entry_type();
-        if matches!(etype, EntryType::Symlink | EntryType::Link | EntryType::Char | EntryType::Block | EntryType::Fifo) {
+        if matches!(
+            etype,
+            EntryType::Symlink
+                | EntryType::Link
+                | EntryType::Char
+                | EntryType::Block
+                | EntryType::Fifo
+        ) {
             bail!("Refusing special/link entry in web bundle archive");
         }
-        let raw_path = entry.path().context("invalid path in archive")?.to_path_buf();
+        let raw_path = entry
+            .path()
+            .context("invalid path in archive")?
+            .to_path_buf();
         let rel = sanitize_archive_rel_path(&raw_path)?;
         if rel.as_os_str().is_empty() {
             continue;
@@ -446,7 +463,11 @@ where
     let expected_sha = normalize_sha256(&artifact.bundle_sha256)?;
     let url = resolve_asset_url(manifest_url, &artifact.bundle_url)?;
 
-    on_progress("downloading", 5, format!("Downloading Web UI v{}…", artifact.version));
+    on_progress(
+        "downloading",
+        5,
+        format!("Downloading Web UI v{}…", artifact.version),
+    );
     let client = http_client(120)?;
     let resp = client
         .get(&url)
@@ -454,7 +475,10 @@ where
         .await
         .with_context(|| format!("failed to download web bundle from {url}"))?;
     if !resp.status().is_success() {
-        bail!("Web bundle download failed with HTTP {}", resp.status().as_u16());
+        bail!(
+            "Web bundle download failed with HTTP {}",
+            resp.status().as_u16()
+        );
     }
 
     let total = resp.content_length().or(artifact.bundle_size).unwrap_or(0);
@@ -468,7 +492,10 @@ where
         let chunk = chunk.context("error while reading web bundle stream")?;
         downloaded = downloaded.saturating_add(chunk.len() as u64);
         if downloaded > MAX_WEB_BUNDLE_BYTES {
-            bail!("Web bundle exceeds max allowed size ({} MB)", MAX_WEB_BUNDLE_BYTES / (1024 * 1024));
+            bail!(
+                "Web bundle exceeds max allowed size ({} MB)",
+                MAX_WEB_BUNDLE_BYTES / (1024 * 1024)
+            );
         }
         hasher.update(&chunk);
         bytes.extend_from_slice(&chunk);
@@ -522,7 +549,11 @@ where
         return Err(anyhow!("failed to activate staged web bundle: {e}"));
     }
 
-    on_progress("done", 100, format!("Web UI updated to v{}", meta.web_version));
+    on_progress(
+        "done",
+        100,
+        format!("Web UI updated to v{}", meta.web_version),
+    );
     Ok(meta)
 }
 
@@ -589,7 +620,11 @@ where
     let final_path = updates_dir.join(&file_name);
 
     let _ = fs::remove_file(&part_path);
-    on_progress("downloading", 2, format!("Downloading SaIsoE Code v{}…", artifact.version));
+    on_progress(
+        "downloading",
+        2,
+        format!("Downloading SaIsoE Code v{}…", artifact.version),
+    );
 
     let client = http_client(300)?;
     let resp = client
@@ -619,7 +654,10 @@ where
         downloaded = downloaded.saturating_add(chunk.len() as u64);
         if downloaded > MAX_APK_BYTES {
             let _ = tokio::fs::remove_file(&part_path).await;
-            bail!("APK exceeds max allowed size ({} MB)", MAX_APK_BYTES / (1024 * 1024));
+            bail!(
+                "APK exceeds max allowed size ({} MB)",
+                MAX_APK_BYTES / (1024 * 1024)
+            );
         }
         hasher.update(&chunk);
         file.write_all(&chunk).await?;
@@ -656,7 +694,11 @@ where
     }
     fs::rename(&part_path, &final_path).context("failed to finalize downloaded APK")?;
 
-    on_progress("ready", 100, format!("SaIsoE Code v{} ready to install", artifact.version));
+    on_progress(
+        "ready",
+        100,
+        format!("SaIsoE Code v{} ready to install", artifact.version),
+    );
     Ok(DownloadedApkInfo {
         file_name,
         version: artifact.version.trim().to_string(),
@@ -755,7 +797,8 @@ mod tests {
             hdr.set_size(0);
             hdr.set_mode(0o777);
             hdr.set_cksum();
-            tb.append_link(&mut hdr, "index.html", "/etc/passwd").unwrap();
+            tb.append_link(&mut hdr, "index.html", "/etc/passwd")
+                .unwrap();
             tb.finish().unwrap();
         }
         assert!(extract_web_tar_gz_safe(&sym_buf, &tmp.path().join("out2")).is_err());

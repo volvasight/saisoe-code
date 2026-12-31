@@ -2,16 +2,18 @@ pub mod api;
 pub mod auth;
 pub mod browser;
 pub mod claude_terminal;
+pub mod connectors;
 pub mod github;
+pub mod handoff;
 pub mod mcp_skills;
 pub mod model_scan;
 pub mod nine_router;
 pub mod nvidia_proxy;
-pub mod handoff;
 pub mod orchestrator;
 pub mod ota;
 pub mod preview;
 pub mod state;
+pub mod team;
 
 pub use api::build_router;
 pub use auth::AuthState;
@@ -59,7 +61,8 @@ mod tests {
         std::fs::write(web_dir.join("index.html"), "<html>Saisoe</html>").unwrap();
 
         let db = DbHandle::open_in_memory().unwrap();
-        let auth = AuthState::load_or_generate(None, Some("a".repeat(64)), "127.0.0.1".into()).unwrap();
+        let auth =
+            AuthState::load_or_generate(None, Some("a".repeat(64)), "127.0.0.1".into()).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let daemon_url = format!("http://127.0.0.1:{port}");
@@ -131,7 +134,11 @@ mod tests {
         let tok = "a".repeat(64);
 
         // 1. Unauthenticated /api/projects returns 401
-        let unauth = http.get(format!("{daemon_url}/api/projects")).send().await.unwrap();
+        let unauth = http
+            .get(format!("{daemon_url}/api/projects"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(unauth.status(), 401);
 
         // 2. Authenticated /api/info returns 200
@@ -145,7 +152,10 @@ mod tests {
 
         // 3. Spawn worker in isolated Git worktree running mock LLM
         let worker_resp = http
-            .post(format!("{daemon_url}/api/sessions/{}/spawn-worker", coord.id))
+            .post(format!(
+                "{daemon_url}/api/sessions/{}/spawn-worker",
+                coord.id
+            ))
             .bearer_auth(&tok)
             .json(&json!({
                 "title": "Auth Worker",
@@ -167,7 +177,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(waited.len(), 1);
-        assert!(matches!(waited[0].status, SessionStatus::Done | SessionStatus::Idle));
+        assert!(matches!(
+            waited[0].status,
+            SessionStatus::Done | SessionStatus::Idle
+        ));
 
         // 4. Handoff worker -> another mock session
         let handoff_resp = http
@@ -192,7 +205,10 @@ mod tests {
         let summary = handoff_json["handoff"]["summary"].as_str().unwrap();
         assert!(summary.starts_with("Skeleton implemented"));
         assert!(summary.contains("**Original request:** Implement auth skeleton"));
-        let target_id = handoff_json["target_session"]["id"].as_str().unwrap().to_string();
+        let target_id = handoff_json["target_session"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
 
         // A short instruction alone still carries the context of the source session
         let short: serde_json::Value = http
@@ -225,8 +241,14 @@ mod tests {
             .unwrap();
         assert!(packet.contains("**Original request:** Implement auth skeleton"));
         assert!(packet.contains(&format!("`session_id`: `{}`", worker.id)));
-        assert!(packet.contains("Auth Worker"), "edited BOARD.md is included");
-        assert!(!packet.contains("# Project Plan"), "untouched PLAN.md is left out");
+        assert!(
+            packet.contains("Auth Worker"),
+            "edited BOARD.md is included"
+        );
+        assert!(
+            !packet.contains("# Project Plan"),
+            "untouched PLAN.md is left out"
+        );
 
         // An existing session can take the worker's context along with a message
         let send = |body: serde_json::Value| {
@@ -235,11 +257,17 @@ mod tests {
                 .json(&body)
                 .send()
         };
-        let unknown = send(json!({ "prompt": "Lanjutkan", "context_from": "nope" })).await.unwrap();
+        let unknown = send(json!({ "prompt": "Lanjutkan", "context_from": "nope" }))
+            .await
+            .unwrap();
         assert_eq!(unknown.status(), 400);
-        let sent = send(json!({ "prompt": "Lanjutkan", "context_from": worker.id })).await.unwrap();
+        let sent = send(json!({ "prompt": "Lanjutkan", "context_from": worker.id }))
+            .await
+            .unwrap();
         assert_eq!(sent.status(), 200);
-        orchestrator::wait_for_sessions(&state, &["sess-coord".into()], 10).await.unwrap();
+        orchestrator::wait_for_sessions(&state, &["sess-coord".into()], 10)
+            .await
+            .unwrap();
         let events = db.list_events("sess-coord".into(), 50).await.unwrap();
         let shown: Vec<_> = events
             .iter()
@@ -258,20 +286,27 @@ mod tests {
 
         // 5. Verify shared board updated when spawning worker
         let board_resp = http
-            .get(format!("{daemon_url}/api/projects/{}/board/BOARD.md", proj.id))
+            .get(format!(
+                "{daemon_url}/api/projects/{}/board/BOARD.md",
+                proj.id
+            ))
             .bearer_auth(&tok)
             .send()
             .await
             .unwrap();
         assert_eq!(board_resp.status(), 200);
         let board_json: serde_json::Value = board_resp.json().await.unwrap();
-        assert!(board_json["content"].as_str().unwrap().contains("Auth Worker"));
+        assert!(board_json["content"]
+            .as_str()
+            .unwrap()
+            .contains("Auth Worker"));
 
         // 6. Verify HandoffNotice recorded in target session
         let events = db.list_events(target_id, 20).await.unwrap();
-        assert!(events
-            .iter()
-            .any(|e| matches!(e.payload, saisoe_core::CanonicalEventKind::HandoffNotice { .. })));
+        assert!(events.iter().any(|e| matches!(
+            e.payload,
+            saisoe_core::CanonicalEventKind::HandoffNotice { .. }
+        )));
 
         // 7. Static HTML root served with 200
         let html = http.get(format!("{daemon_url}/")).send().await.unwrap();
@@ -286,7 +321,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         git::init_repo(&repo).unwrap();
-        for (key, value) in [("user.email", "test@saisoe.dev"), ("user.name", "Saisoe Test")] {
+        for (key, value) in [
+            ("user.email", "test@saisoe.dev"),
+            ("user.name", "Saisoe Test"),
+        ] {
             Command::new("git")
                 .args(["config", key, value])
                 .current_dir(&repo)
@@ -298,7 +336,8 @@ mod tests {
 
         let db = DbHandle::open_in_memory().unwrap();
         let host = "a".repeat(64);
-        let auth = AuthState::load_or_generate(None, Some(host.clone()), "127.0.0.1".into()).unwrap();
+        let auth =
+            AuthState::load_or_generate(None, Some(host.clone()), "127.0.0.1".into()).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
         let state = AppState::new(
@@ -363,7 +402,9 @@ mod tests {
         assert_ne!(asks, auto);
         assert_ne!(asks, host);
 
-        let env = state.child_env(Some("asks"), state::KNOWN_SECRET_KEYS, None).await;
+        let env = state
+            .child_env(Some("asks"), state::KNOWN_SECRET_KEYS, None)
+            .await;
         assert!(env.iter().any(|(k, v)| k == "SAISOE_TOKEN" && *v == asks));
         assert!(env.iter().all(|(_, v)| !v.contains(&host)));
 
@@ -374,7 +415,10 @@ mod tests {
         let http = reqwest::Client::new();
         let call = |method: &str, path: &str, token: &str, body: serde_json::Value| {
             let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
-            let req = http.request(method, format!("{url}{path}")).bearer_auth(token).json(&body);
+            let req = http
+                .request(method, format!("{url}{path}"))
+                .bearer_auth(token)
+                .json(&body);
             async move { req.send().await.unwrap() }
         };
 
@@ -383,7 +427,11 @@ mod tests {
             ("GET", "/api/sessions/auto", json!({})),
             ("GET", "/api/sessions/auto/events", json!({})),
             ("GET", "/api/projects/proj/board/PLAN.md", json!({})),
-            ("PUT", "/api/projects/proj/board/PLAN.md", json!({ "content": "# Plan" })),
+            (
+                "PUT",
+                "/api/projects/proj/board/PLAN.md",
+                json!({ "content": "# Plan" }),
+            ),
             ("GET", "/api/worktrees/wt/diff", json!({})),
         ] {
             let res = call(method, path, &asks, body).await;
@@ -407,9 +455,17 @@ mod tests {
             assert_eq!(res.status(), 403, "{method} {path}");
         }
         for path in ["/api/projects", "/api/approvals"] {
-            let by_query = http.get(format!("{url}{path}?token={asks}")).send().await.unwrap();
+            let by_query = http
+                .get(format!("{url}{path}?token={asks}"))
+                .send()
+                .await
+                .unwrap();
             assert_eq!(by_query.status(), 403, "{path}");
-            assert_eq!(call("GET", path, &host, json!({})).await.status(), 200, "{path}");
+            assert_eq!(
+                call("GET", path, &host, json!({})).await.status(),
+                200,
+                "{path}"
+            );
         }
 
         // Naming another session as the parent does not borrow its approval setting.
@@ -423,8 +479,18 @@ mod tests {
             assert_eq!(worker["auto_approve"], expected);
         }
 
-        assert_eq!(call("DELETE", "/api/sessions/asks", &host, json!({})).await.status(), 200);
-        assert_eq!(call("GET", "/api/sessions", &asks, json!({})).await.status(), 401);
+        assert_eq!(
+            call("DELETE", "/api/sessions/asks", &host, json!({}))
+                .await
+                .status(),
+            200
+        );
+        assert_eq!(
+            call("GET", "/api/sessions", &asks, json!({}))
+                .await
+                .status(),
+            401
+        );
     }
 
     #[tokio::test]
@@ -443,15 +509,18 @@ mod tests {
             3,
         );
         for key in state::KNOWN_SECRET_KEYS {
-            state.secrets.write().await.insert(key.to_string(), format!("value-of-{key}"));
+            state
+                .secrets
+                .write()
+                .await
+                .insert(key.to_string(), format!("value-of-{key}"));
         }
         // Keep the 9router preset inactive for the plain scoping checks below;
         // it is switched on explicitly further down.
-        state
-            .secrets
-            .write()
-            .await
-            .insert("NINEROUTER_BASE_URL".into(), "http://127.0.0.1:20128/v1/models".into());
+        state.secrets.write().await.insert(
+            "NINEROUTER_BASE_URL".into(),
+            "http://127.0.0.1:20128/v1/models".into(),
+        );
         let all = state::KNOWN_SECRET_KEYS.len();
         let keys_in = |env: Vec<(String, String)>| -> Vec<String> {
             env.into_iter()
@@ -460,10 +529,24 @@ mod tests {
                 .collect()
         };
 
+        // Connector env (default access on for every engine) rides along
+        // in child_env but never in secrets_for_turn.
+        let connector_env_keys = [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "CLOUDFLARE_API_TOKEN",
+            "CLOUDFLARE_ACCOUNT_ID",
+        ];
         for (kind, expected) in [
-            (AgentKind::ClaudeBridge, vec!["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"]),
+            (
+                AgentKind::ClaudeBridge,
+                vec!["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"],
+            ),
             (AgentKind::AgyCli, vec!["GEMINI_API_KEY"]),
-            (AgentKind::CodexCli, vec!["OPENAI_API_KEY", "NINEROUTER_API_KEY"]),
+            (
+                AgentKind::CodexCli,
+                vec!["OPENAI_API_KEY", "NINEROUTER_API_KEY"],
+            ),
             (AgentKind::RemovedCli, vec![]),
         ] {
             let env = state
@@ -472,8 +555,13 @@ mod tests {
             let mut got = keys_in(env);
             got.sort();
             let mut want: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+            if kind != AgentKind::RemovedCli {
+                want.extend(connector_env_keys.iter().map(|s| s.to_string()));
+            }
             want.sort();
             assert_eq!(got, want, "{kind:?}");
+            let mut want: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+            want.sort();
             let turn = state.secrets_for_turn(&kind).await;
             let mut turn_keys: Vec<String> = turn.keys().cloned().collect();
             turn_keys.sort();
@@ -483,27 +571,39 @@ mod tests {
         // but not the preset address/model (their configs already carry those)
         // and never the NVIDIA backup keys/model (daemon proxy only).
         let multi = state.secrets_for_turn(&AgentKind::OpenCodeAcp).await;
-        assert_eq!(multi.len(), all - 4);
+        assert_eq!(multi.len(), all - 13);
         assert!(!multi.contains_key("NVIDIA_API_KEYS"));
         let generic = state.secrets_for_turn(&AgentKind::GenericAcp).await;
         assert!(!generic.contains_key("NINEROUTER_API_KEY"));
         assert!(!generic.contains_key("NVIDIA_API_KEYS"));
-        assert_eq!(generic.len(), all - 5);
+        assert_eq!(generic.len(), all - 14);
 
         // The daemon needs the key to call the provider, but the agent's commands do not.
-        assert_eq!(state.secrets_for_turn(&AgentKind::DirectLlm).await.len(), all);
+        // Direct API gets everything except the two connector tokens.
+        assert_eq!(
+            state.secrets_for_turn(&AgentKind::DirectLlm).await.len(),
+            all - 2
+        );
         let direct = state::engine_secret_keys(&AgentKind::DirectLlm);
-        assert!(keys_in(state.child_env(None, direct, Some(&AgentKind::DirectLlm)).await).is_empty());
+        assert!(keys_in(
+            state
+                .child_env(None, direct, Some(&AgentKind::DirectLlm))
+                .await
+        )
+        .is_empty());
 
         // The user's terminal sees everything except the NVIDIA backup keys.
-        assert_eq!(state::terminal_secret_keys("").len(), all - 2);
-        assert_eq!(state::terminal_secret_keys("bash -l").len(), all - 2);
+        assert_eq!(state::terminal_secret_keys("").len(), all - 11);
+        assert_eq!(state::terminal_secret_keys("bash -l").len(), all - 11);
         assert!(!state::terminal_secret_keys("").contains(&"NVIDIA_API_KEYS"));
         assert_eq!(
             state::terminal_secret_keys("claude"),
             ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"]
         );
-        assert_eq!(state::terminal_secret_keys("dsh --profile tui").len(), all - 2);
+        assert_eq!(
+            state::terminal_secret_keys("dsh --profile tui").len(),
+            all - 11
+        );
         assert!(state::terminal_secret_keys("opencode").contains(&"NINEROUTER_API_KEY"));
         assert!(state::terminal_secret_keys("kimi").contains(&"NINEROUTER_API_KEY"));
 
@@ -524,7 +624,10 @@ mod tests {
             .await;
         // NVIDIA keys+model are present in this fixture, so Claude is routed
         // through the daemon proxy instead of straight at 9router.
-        assert!(env.contains(&("ANTHROPIC_BASE_URL".into(), "http://127.0.0.1:1/proxy".into())));
+        assert!(env.contains(&(
+            "ANTHROPIC_BASE_URL".into(),
+            "http://127.0.0.1:1/proxy".into()
+        )));
         let muse_env = state
             .child_env(
                 None,
@@ -558,7 +661,9 @@ mod tests {
                 Some(&AgentKind::RemovedCli),
             )
             .await;
-        assert!(env.iter().all(|(k, v)| k != "NINEROUTER_API_KEY" && v != "nine-key"));
+        assert!(env
+            .iter()
+            .all(|(k, v)| k != "NINEROUTER_API_KEY" && v != "nine-key"));
     }
 
     #[tokio::test]
@@ -603,7 +708,8 @@ for line in sys.stdin:
 
         let db = DbHandle::open_in_memory().unwrap();
         let tok = "b".repeat(64);
-        let auth = AuthState::load_or_generate(None, Some(tok.clone()), "127.0.0.1".into()).unwrap();
+        let auth =
+            AuthState::load_or_generate(None, Some(tok.clone()), "127.0.0.1".into()).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let daemon_url = format!("http://127.0.0.1:{port}");
@@ -699,7 +805,10 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(opts_resp.status(), 200);
         let opts_json: serde_json::Value = opts_resp.json().await.unwrap();
-        assert_eq!(opts_json["config_options"][0]["current_value"], "opencode/free-alpha");
+        assert_eq!(
+            opts_json["config_options"][0]["current_value"],
+            "opencode/free-alpha"
+        );
         let after_probe = db.get_session(sess.id.clone()).await.unwrap().unwrap();
         assert_eq!(after_probe.model, "opencode/free-alpha");
 
@@ -713,7 +822,10 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(set_resp.status(), 200);
         let set_json: serde_json::Value = set_resp.json().await.unwrap();
-        assert_eq!(set_json["config_options"][0]["current_value"], "opencode/free-beta");
+        assert_eq!(
+            set_json["config_options"][0]["current_value"],
+            "opencode/free-beta"
+        );
         let after_switch = db.get_session(sess.id.clone()).await.unwrap().unwrap();
         assert_eq!(after_switch.model, "opencode/free-beta");
 
@@ -857,7 +969,9 @@ echo '{"type":"result","subtype":"success","session_id":"claude-sid-1","is_error
         }
 
         // The terminal cannot resume the conversation while chat is using it.
-        let err = orchestrator::attach_session_tui(&state, &sid).await.unwrap_err();
+        let err = orchestrator::attach_session_tui(&state, &sid)
+            .await
+            .unwrap_err();
         assert_eq!(err.to_string(), orchestrator::AGENT_BUSY_IN_CHAT);
         assert!(pids(&tui_pids).is_empty());
 
@@ -873,9 +987,14 @@ echo '{"type":"result","subtype":"success","session_id":"claude-sid-1","is_error
 "#,
         )
         .unwrap();
-        orchestrator::attach_session_tui(&state, &sid).await.unwrap();
+        orchestrator::attach_session_tui(&state, &sid)
+            .await
+            .unwrap();
         eventually("terminal process", || alive(&pids(&tui_pids)) == 1).await;
-        eventually("terminal messages", || transcripts.join("claude-sid-2.jsonl").exists()).await;
+        eventually("terminal messages", || {
+            transcripts.join("claude-sid-2.jsonl").exists()
+        })
+        .await;
 
         // A new chat message closes the terminal before it resumes, and nothing restarts it.
         orchestrator::start_turn(state.clone(), sid.clone(), "quick".into(), true)
@@ -900,10 +1019,22 @@ echo '{"type":"result","subtype":"success","session_id":"claude-sid-1","is_error
             .collect();
         assert_eq!(
             messages,
-            ["slow 1", "slow 2", "slow 3", "typed in terminal", "typed after clear", "quick"]
+            [
+                "slow 1",
+                "slow 2",
+                "slow 3",
+                "typed in terminal",
+                "typed after clear",
+                "quick"
+            ]
         );
         // Chat continued the conversation the terminal had moved to.
-        assert_eq!(std::fs::read_to_string(home.join("resumed")).unwrap().trim(), "claude-sid-2");
+        assert_eq!(
+            std::fs::read_to_string(home.join("resumed"))
+                .unwrap()
+                .trim(),
+            "claude-sid-2"
+        );
     }
 
     #[tokio::test]
@@ -945,7 +1076,8 @@ echo '{"type":"result","subtype":"success","session_id":"claude-sid-77","is_erro
 
         let db = DbHandle::open_in_memory().unwrap();
         let tok = "c".repeat(64);
-        let auth = AuthState::load_or_generate(None, Some(tok.clone()), "127.0.0.1".into()).unwrap();
+        let auth =
+            AuthState::load_or_generate(None, Some(tok.clone()), "127.0.0.1".into()).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let daemon_url = format!("http://127.0.0.1:{port}");
@@ -1075,7 +1207,10 @@ echo '{"type":"result","subtype":"success","session_id":"claude-sid-77","is_erro
                 saisoe_core::CanonicalEventKind::ToolCall { .. } => saw_tool_call = true,
                 saisoe_core::CanonicalEventKind::ToolResult { .. } => saw_tool_result = true,
                 saisoe_core::CanonicalEventKind::SystemNotice { text, .. } => {
-                    assert!(!text.contains("Sent input to PTY"), "unexpected PTY fallback: {text}");
+                    assert!(
+                        !text.contains("Sent input to PTY"),
+                        "unexpected PTY fallback: {text}"
+                    );
                 }
                 _ => {}
             }
@@ -1084,7 +1219,9 @@ echo '{"type":"result","subtype":"success","session_id":"claude-sid-77","is_erro
         assert!(saw_tool_call);
         assert!(saw_tool_result);
         assert!(
-            assistant_texts.iter().any(|t| t.contains("Reply to Hello1 (resume=)")),
+            assistant_texts
+                .iter()
+                .any(|t| t.contains("Reply to Hello1 (resume=)")),
             "turn 1 missing: {assistant_texts:?}"
         );
         assert!(
@@ -1107,7 +1244,10 @@ echo '{"type":"result","subtype":"success","session_id":"claude-sid-77","is_erro
         assert_eq!(renamed.title, "Renamed Claude");
 
         let cc_json: serde_json::Value = http
-            .get(format!("{daemon_url}/api/sessions/{}/claude-config", sess.id))
+            .get(format!(
+                "{daemon_url}/api/sessions/{}/claude-config",
+                sess.id
+            ))
             .bearer_auth(&tok)
             .send()
             .await
@@ -1152,11 +1292,7 @@ echo '{"type":"result","subtype":"success","session_id":"claude-sid-77","is_erro
 
         // Mock opencode executable that echoes its CLI args and exits shortly after staying alive briefly
         let mock_oc = prefix.join("bin/opencode");
-        std::fs::write(
-            &mock_oc,
-            "#!/bin/sh\necho \"OC_ARGS:$*\"\nsleep 1\n",
-        )
-        .unwrap();
+        std::fs::write(&mock_oc, "#!/bin/sh\necho \"OC_ARGS:$*\"\nsleep 1\n").unwrap();
         let mut perms = std::fs::metadata(&mock_oc).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&mock_oc, perms).unwrap();
@@ -1195,7 +1331,8 @@ for line in sys.stdin:
 
         let db = DbHandle::open_in_memory().unwrap();
         let tok = "d".repeat(64);
-        let auth = AuthState::load_or_generate(None, Some(tok.clone()), "127.0.0.1".into()).unwrap();
+        let auth =
+            AuthState::load_or_generate(None, Some(tok.clone()), "127.0.0.1".into()).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let daemon_url = format!("http://127.0.0.1:{port}");
@@ -1285,7 +1422,10 @@ for line in sys.stdin:
             target_model_initial, "",
             "handoff across engines must NOT inherit claude-opus-5-6"
         );
-        let target_id = ho_json["target_session"]["id"].as_str().unwrap().to_string();
+        let target_id = ho_json["target_session"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
 
         // 2. Probe ACP options -> persists opencode_sid and syncs target model
         let probe_resp = http
@@ -1458,7 +1598,8 @@ else:
 
         let db = DbHandle::open_in_memory().unwrap();
         let tok = "e".repeat(64);
-        let auth = AuthState::load_or_generate(None, Some(tok.clone()), "127.0.0.1".into()).unwrap();
+        let auth =
+            AuthState::load_or_generate(None, Some(tok.clone()), "127.0.0.1".into()).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let daemon_url = format!("http://127.0.0.1:{port}");
@@ -1539,14 +1680,20 @@ else:
             .unwrap();
 
         let probe_resp = http
-            .get(format!("{daemon_url}/api/sessions/{}/acp/options", agy_sess.id))
+            .get(format!(
+                "{daemon_url}/api/sessions/{}/acp/options",
+                agy_sess.id
+            ))
             .bearer_auth(&tok)
             .send()
             .await
             .unwrap();
         assert_eq!(probe_resp.status(), 200);
         assert_eq!(
-            db.get_setting(format!("agy_sid:{}", agy_sess.id)).await.unwrap().as_deref(),
+            db.get_setting(format!("agy_sid:{}", agy_sess.id))
+                .await
+                .unwrap()
+                .as_deref(),
             Some("agy-conv-9")
         );
 
@@ -1564,16 +1711,17 @@ else:
         assert_eq!(agy_waited[0].status, SessionStatus::Done);
         let agy_events = db.list_events(agy_sess.id.clone(), 20).await.unwrap();
         assert!(agy_events.iter().any(|e| match &e.payload {
-            saisoe_core::CanonicalEventKind::AssistantMessage { text } => text.contains("AGY reply ok"),
+            saisoe_core::CanonicalEventKind::AssistantMessage { text } =>
+                text.contains("AGY reply ok"),
             _ => false,
         }));
         // Updates to a tool call extend the recorded event instead of adding more
         let calls: Vec<_> = agy_events
             .iter()
             .filter_map(|e| match &e.payload {
-                saisoe_core::CanonicalEventKind::ToolCall { tool_name, args, .. } => {
-                    Some((tool_name.as_str(), args))
-                }
+                saisoe_core::CanonicalEventKind::ToolCall {
+                    tool_name, args, ..
+                } => Some((tool_name.as_str(), args)),
                 _ => None,
             })
             .collect();
@@ -1598,7 +1746,10 @@ else:
         assert_eq!(messages.len(), 2, "{messages:?}");
 
         let agy_attach: serde_json::Value = http
-            .post(format!("{daemon_url}/api/sessions/{}/attach-tui", agy_sess.id))
+            .post(format!(
+                "{daemon_url}/api/sessions/{}/attach-tui",
+                agy_sess.id
+            ))
             .bearer_auth(&tok)
             .send()
             .await
@@ -1609,7 +1760,8 @@ else:
         let agy_pty_id = agy_attach["id"].as_str().unwrap().to_string();
         let mut agy_out = String::new();
         for _ in 0..20 {
-            agy_out = String::from_utf8_lossy(&state.pty.snapshot(&agy_pty_id).unwrap()).to_string();
+            agy_out =
+                String::from_utf8_lossy(&state.pty.snapshot(&agy_pty_id).unwrap()).to_string();
             if agy_out.contains("AGY_ARGS:") {
                 break;
             }
@@ -1681,12 +1833,17 @@ else:
             "codex turn 1 missing: {codex_texts:?}"
         );
         assert!(
-            codex_texts.iter().any(|t| t.contains("Codex reply to Two (resume=thr-codex-42)")),
+            codex_texts
+                .iter()
+                .any(|t| t.contains("Codex reply to Two (resume=thr-codex-42)")),
             "codex turn 2 did not resume: {codex_texts:?}"
         );
 
         let cfg_resp = http
-            .post(format!("{daemon_url}/api/sessions/{}/config", codex_sess.id))
+            .post(format!(
+                "{daemon_url}/api/sessions/{}/config",
+                codex_sess.id
+            ))
             .bearer_auth(&tok)
             .json(&json!({ "codex_sandbox": "workspace-write", "codex_effort": "high" }))
             .send()
@@ -1694,7 +1851,10 @@ else:
             .unwrap();
         assert_eq!(cfg_resp.status(), 200);
         let cx_cfg: serde_json::Value = http
-            .get(format!("{daemon_url}/api/sessions/{}/codex-config", codex_sess.id))
+            .get(format!(
+                "{daemon_url}/api/sessions/{}/codex-config",
+                codex_sess.id
+            ))
             .bearer_auth(&tok)
             .send()
             .await
@@ -1707,7 +1867,10 @@ else:
         assert_eq!(cx_cfg["codex_session_id"], "thr-codex-42");
 
         let codex_attach: serde_json::Value = http
-            .post(format!("{daemon_url}/api/sessions/{}/attach-tui", codex_sess.id))
+            .post(format!(
+                "{daemon_url}/api/sessions/{}/attach-tui",
+                codex_sess.id
+            ))
             .bearer_auth(&tok)
             .send()
             .await
@@ -1718,7 +1881,8 @@ else:
         let codex_pty_id = codex_attach["id"].as_str().unwrap().to_string();
         let mut codex_out = String::new();
         for _ in 0..20 {
-            codex_out = String::from_utf8_lossy(&state.pty.snapshot(&codex_pty_id).unwrap()).to_string();
+            codex_out =
+                String::from_utf8_lossy(&state.pty.snapshot(&codex_pty_id).unwrap()).to_string();
             if codex_out.contains("CODEX_ARGS:") {
                 break;
             }
@@ -1758,7 +1922,8 @@ else:
             hdr.set_size(new_html.len() as u64);
             hdr.set_mode(0o644);
             hdr.set_cksum();
-            tb.append_data(&mut hdr, "index.html", &new_html[..]).unwrap();
+            tb.append_data(&mut hdr, "index.html", &new_html[..])
+                .unwrap();
             tb.finish().unwrap();
         }
         let web_sha = hex::encode(Sha256::digest(&tar_gz));
@@ -1802,29 +1967,42 @@ else:
         let tar_gz_c = tar_gz.clone();
         let apk_c = fake_apk.clone();
         let mock_app = Router::new()
-            .route("/manifest.json", get(move || {
-                let m = manifest_good.clone();
-                async move { AxJson(m) }
-            }))
-            .route("/manifest-bad.json", get(move || {
-                let m = manifest_bad_sha.clone();
-                async move { AxJson(m) }
-            }))
-            .route("/saisoe-web-v99.0.1.tar.gz", get(move || {
-                let b = tar_gz_c.clone();
-                async move { b }
-            }))
-            .route("/SaIsoECode-v99.0.2-arm64.apk", get(move || {
-                let b = apk_c.clone();
-                async move { b }
-            }));
+            .route(
+                "/manifest.json",
+                get(move || {
+                    let m = manifest_good.clone();
+                    async move { AxJson(m) }
+                }),
+            )
+            .route(
+                "/manifest-bad.json",
+                get(move || {
+                    let m = manifest_bad_sha.clone();
+                    async move { AxJson(m) }
+                }),
+            )
+            .route(
+                "/saisoe-web-v99.0.1.tar.gz",
+                get(move || {
+                    let b = tar_gz_c.clone();
+                    async move { b }
+                }),
+            )
+            .route(
+                "/SaIsoECode-v99.0.2-arm64.apk",
+                get(move || {
+                    let b = apk_c.clone();
+                    async move { b }
+                }),
+            );
         let mock_srv = tokio::spawn(async move {
             let _ = axum::serve(mock_listener, mock_app).await;
         });
 
         let db = DbHandle::open_in_memory().unwrap();
         let tok = "e".repeat(64);
-        let auth = AuthState::load_or_generate(None, Some(tok.clone()), "127.0.0.1".into()).unwrap();
+        let auth =
+            AuthState::load_or_generate(None, Some(tok.clone()), "127.0.0.1".into()).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let daemon_url = format!("http://127.0.0.1:{port}");
@@ -1875,7 +2053,10 @@ else:
             .await
             .unwrap();
         assert_eq!(cfg["auto_check"], true);
-        assert_eq!(cfg["resolved_feed_url"], format!("{mock_base}/manifest.json"));
+        assert_eq!(
+            cfg["resolved_feed_url"],
+            format!("{mock_base}/manifest.json")
+        );
 
         // 2. Check updates
         let check: serde_json::Value = http
@@ -1909,8 +2090,15 @@ else:
             .get("cache-control")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        assert!(cc.contains("no-cache"), "expected no-cache header, got: {cc}");
-        assert!(html_resp.text().await.unwrap().contains("Saisoe Web OTA v99.0.1"));
+        assert!(
+            cc.contains("no-cache"),
+            "expected no-cache header, got: {cc}"
+        );
+        assert!(html_resp
+            .text()
+            .await
+            .unwrap()
+            .contains("Saisoe Web OTA v99.0.1"));
 
         // 4. Verify backup rollback reverts to original HTML
         let rb: serde_json::Value = http
@@ -1923,7 +2111,14 @@ else:
             .await
             .unwrap();
         assert_eq!(rb["ok"], true);
-        let html_after_rb = http.get(format!("{daemon_url}/")).send().await.unwrap().text().await.unwrap();
+        let html_after_rb = http
+            .get(format!("{daemon_url}/"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
         assert!(html_after_rb.contains("Saisoe v1.2.1"));
 
         // 5. Re-check good manifest and download APK with verified SHA-256
@@ -1944,7 +2139,10 @@ else:
             .unwrap();
         assert_eq!(dl["file_name"], "SaIsoECode-v99.0.2-arm64.apk");
         assert_eq!(dl["sha256"], apk_sha);
-        assert!(tmp.path().join("data/updates/SaIsoECode-v99.0.2-arm64.apk").is_file());
+        assert!(tmp
+            .path()
+            .join("data/updates/SaIsoECode-v99.0.2-arm64.apk")
+            .is_file());
 
         // 6. Verify SHA-256 mismatch is rejected
         let _ = http
@@ -1977,7 +2175,8 @@ else:
 
         let db = DbHandle::open_in_memory().unwrap();
         let tok = "f".repeat(64);
-        let auth = AuthState::load_or_generate(None, Some(tok.clone()), "127.0.0.1".into()).unwrap();
+        let auth =
+            AuthState::load_or_generate(None, Some(tok.clone()), "127.0.0.1".into()).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let daemon_url = format!("http://127.0.0.1:{port}");
@@ -2028,7 +2227,9 @@ else:
         assert_eq!(info["engines"].as_array().unwrap().len(), 5);
 
         // Installing a removed engine is rejected like an unknown one.
-        for gone in ["kilo", "qwen", "kimi", "minimax", "deepseek", "openclaw", "hermes", "zcode"] {
+        for gone in [
+            "kilo", "qwen", "kimi", "minimax", "deepseek", "openclaw", "hermes", "zcode",
+        ] {
             let bad_install = http
                 .post(format!("{daemon_url}/api/engines/{gone}/install"))
                 .bearer_auth(&tok)
@@ -2049,11 +2250,7 @@ else:
             .await
             .unwrap();
         let pid = proj["project"]["id"].as_str().unwrap().to_string();
-        let wid = state
-            .db
-            .list_worktrees(Some(pid.clone()))
-            .await
-            .unwrap()[0]
+        let wid = state.db.list_worktrees(Some(pid.clone())).await.unwrap()[0]
             .id
             .clone();
 
@@ -2105,7 +2302,9 @@ else:
         assert_eq!(got["agent_kind"], "removed_cli");
         assert_eq!(got["title"], "Kilo lama");
         let turn = http
-            .post(format!("{daemon_url}/api/sessions/old-removed-session/turns"))
+            .post(format!(
+                "{daemon_url}/api/sessions/old-removed-session/turns"
+            ))
             .bearer_auth(&tok)
             .json(&json!({ "prompt": "hello" }))
             .send()
@@ -2113,7 +2312,9 @@ else:
             .unwrap();
         assert_eq!(turn.status(), 400);
         let tui = http
-            .post(format!("{daemon_url}/api/sessions/old-removed-session/attach-tui"))
+            .post(format!(
+                "{daemon_url}/api/sessions/old-removed-session/attach-tui"
+            ))
             .bearer_auth(&tok)
             .send()
             .await
@@ -2141,7 +2342,8 @@ else:
         let daemon_url = format!("http://{addr}");
         let tok = "wave1-token-0123456789abcdef0123456789abcdef".to_string();
         let db = DbHandle::open(&data.join("saisoe.db")).unwrap();
-        let auth = AuthState::load_or_generate(None, Some(tok.clone()), "127.0.0.1".into()).unwrap();
+        let auth =
+            AuthState::load_or_generate(None, Some(tok.clone()), "127.0.0.1".into()).unwrap();
         let state = AppState::new(
             db,
             PtyManager::new(),
@@ -2156,7 +2358,9 @@ else:
         );
         let state_srv = state.clone();
         let server = tokio::spawn(async move {
-            axum::serve(listener, build_router(state_srv)).await.unwrap();
+            axum::serve(listener, build_router(state_srv))
+                .await
+                .unwrap();
         });
 
         let http = reqwest::Client::new();
@@ -2202,7 +2406,10 @@ else:
             .unwrap();
         assert_eq!(cx_ws["auto_approve"], false);
         let cx_ws_cfg: serde_json::Value = http
-            .get(format!("{daemon_url}/api/sessions/{}/codex-config", cx_ws["id"].as_str().unwrap()))
+            .get(format!(
+                "{daemon_url}/api/sessions/{}/codex-config",
+                cx_ws["id"].as_str().unwrap()
+            ))
             .bearer_auth(&tok)
             .send()
             .await
@@ -2223,7 +2430,10 @@ else:
             .await
             .unwrap();
         let cl_ws_cfg: serde_json::Value = http
-            .get(format!("{daemon_url}/api/sessions/{}/claude-config", cl_ws["id"].as_str().unwrap()))
+            .get(format!(
+                "{daemon_url}/api/sessions/{}/claude-config",
+                cl_ws["id"].as_str().unwrap()
+            ))
             .bearer_auth(&tok)
             .send()
             .await
@@ -2246,7 +2456,10 @@ else:
             .unwrap();
         assert_eq!(s_ask["permission_profile"], "ask");
         let cx_ask_cfg: serde_json::Value = http
-            .get(format!("{daemon_url}/api/sessions/{}/codex-config", cx_ws["id"].as_str().unwrap()))
+            .get(format!(
+                "{daemon_url}/api/sessions/{}/codex-config",
+                cx_ws["id"].as_str().unwrap()
+            ))
             .bearer_auth(&tok)
             .send()
             .await
@@ -2256,7 +2469,10 @@ else:
             .unwrap();
         assert_eq!(cx_ask_cfg["sandbox_mode"], "read-only");
         let cl_ask_cfg: serde_json::Value = http
-            .get(format!("{daemon_url}/api/sessions/{}/claude-config", cl_ws["id"].as_str().unwrap()))
+            .get(format!(
+                "{daemon_url}/api/sessions/{}/claude-config",
+                cl_ws["id"].as_str().unwrap()
+            ))
             .bearer_auth(&tok)
             .send()
             .await
@@ -2285,7 +2501,10 @@ else:
             .unwrap();
         assert_eq!(cx_full["auto_approve"], true);
         let cx_full_cfg: serde_json::Value = http
-            .get(format!("{daemon_url}/api/sessions/{}/codex-config", cx_full["id"].as_str().unwrap()))
+            .get(format!(
+                "{daemon_url}/api/sessions/{}/codex-config",
+                cx_full["id"].as_str().unwrap()
+            ))
             .bearer_auth(&tok)
             .send()
             .await
@@ -2301,7 +2520,9 @@ else:
             .db
             .append_event(
                 sid.clone(),
-                saisoe_core::CanonicalEventKind::UserMessage { text: "first".into() },
+                saisoe_core::CanonicalEventKind::UserMessage {
+                    text: "first".into(),
+                },
             )
             .await
             .unwrap();
@@ -2309,12 +2530,17 @@ else:
             .db
             .append_event(
                 sid.clone(),
-                saisoe_core::CanonicalEventKind::UserMessage { text: "second".into() },
+                saisoe_core::CanonicalEventKind::UserMessage {
+                    text: "second".into(),
+                },
             )
             .await
             .unwrap();
         let replayed: serde_json::Value = http
-            .get(format!("{daemon_url}/api/sessions/{sid}/events?since_seq={}", ev1.seq))
+            .get(format!(
+                "{daemon_url}/api/sessions/{sid}/events?since_seq={}",
+                ev1.seq
+            ))
             .bearer_auth(&tok)
             .send()
             .await
@@ -2405,7 +2631,8 @@ else:
         let daemon_url = format!("http://{daemon_addr}");
         let tok = "wave2-token-0123456789abcdef0123456789abcdef".to_string();
         let db = DbHandle::open(&data.join("saisoe.db")).unwrap();
-        let auth = AuthState::load_or_generate(None, Some(tok.clone()), "127.0.0.1".into()).unwrap();
+        let auth =
+            AuthState::load_or_generate(None, Some(tok.clone()), "127.0.0.1".into()).unwrap();
         let state = AppState::new(
             db,
             PtyManager::new(),
@@ -2489,7 +2716,10 @@ else:
                 .status(),
             200
         );
-        assert!(proj_dir.join("scratch.txt").exists(), "staged_only commit must leave scratch.txt untouched");
+        assert!(
+            proj_dir.join("scratch.txt").exists(),
+            "staged_only commit must leave scratch.txt untouched"
+        );
 
         assert_eq!(
             http.post(format!("{daemon_url}/api/worktrees/{wt_id}/discard"))
@@ -2575,7 +2805,9 @@ else:
             .unwrap();
         assert_eq!(proxied.status(), 200);
         let body = proxied.text().await.unwrap();
-        assert!(body.contains(&format!("<base href=\"/api/preview/proxy/{preview_port}/\">")));
+        assert!(body.contains(&format!(
+            "<base href=\"/api/preview/proxy/{preview_port}/\">"
+        )));
         assert!(body.contains("saisoe:design-mode"));
 
         server.abort();

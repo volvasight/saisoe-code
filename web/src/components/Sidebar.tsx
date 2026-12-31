@@ -8,6 +8,7 @@ import {
   Plus,
   Settings,
   SlidersHorizontal,
+  Square,
   SquarePen,
   Sun,
   Trash2,
@@ -20,6 +21,7 @@ import {
   ResolvedTheme,
   Session,
   SessionStatus,
+  Team,
   Worktree,
 } from "../api/client";
 
@@ -43,6 +45,8 @@ interface SidebarProps {
   onResolveApproval: (id: string, approved: boolean) => void;
   onOpenSettings: () => void;
   hasUpdate?: boolean;
+  teams?: Team[];
+  onStopTeam?: (teamId: string) => void;
 }
 
 const STATUS_LABEL: Record<SessionStatus, string> = {
@@ -96,6 +100,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onResolveApproval,
   onOpenSettings,
   hasUpdate,
+  teams,
+  onStopTeam,
 }) => {
   const [confirmDeleteProj, setConfirmDeleteProj] = useState(false);
   const [confirmDeleteSessId, setConfirmDeleteSessId] = useState<string | null>(null);
@@ -321,6 +327,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     </div>
                     <div className="session-row-sub truncate">{metaParts.join(" · ")}</div>
                   </div>
+                  {(() => {
+                    const team = (teams || []).find(
+                      (t) => !t.stopped && t.members[0]?.session_id === session.id
+                    );
+                    return team && onStopTeam ? (
+                      <button
+                        type="button"
+                        className="session-del-btn"
+                        title={`Stop team ${team.title} (all ${team.members.length} sessions)`}
+                        aria-label={`Stop team ${team.title}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onStopTeam(team.id);
+                        }}
+                      >
+                        <Square size={14} />
+                      </button>
+                    ) : null;
+                  })()}
                   <button
                     type="button"
                     className={`session-del-btn ${isConfirming ? "confirm" : ""}`}

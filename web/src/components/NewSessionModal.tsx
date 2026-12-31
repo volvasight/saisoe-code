@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { ChevronDown, ChevronRight, X } from "lucide-react";
-import { AgentKind, BridgeConfig, NativeEngineStatus, Worktree } from "../api/client";
+import { AgentKind, BridgeConfig, NativeEngineStatus, Team, Worktree } from "../api/client";
 import {
   defaultConfigForKind,
   engineSpecForKind,
@@ -18,6 +18,13 @@ interface NewSessionModalProps {
   nativeCodexInstalled: boolean;
   opencodeAvailable: boolean;
   onClose: () => void;
+  onCreateTeam: (payload: {
+    project_id: string;
+    title: string;
+    brief: string;
+    members: Array<{ engine: string; area: string }>;
+    auto_approve: boolean;
+  }) => Promise<Team>;
   onCreate: (payload: {
     project_id: string;
     worktree_id: string;
@@ -60,6 +67,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   opencodeAvailable,
   onClose,
   onCreate,
+  onCreateTeam,
 }) => {
   const readyFor = (kind: AgentKind): boolean => {
     const found = engines?.find((e) => e.agent_kind === kind);
@@ -88,6 +96,22 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [customBridge, setCustomBridge] = useState(false);
+  const [mode, setMode] = useState<"single" | "team">("single");
+  const TEAM_ENGINES: Array<[string, string]> = [
+    ["claude", "Claude Code"],
+    ["codex", "Codex CLI"],
+    ["agy", "AGY CLI"],
+    ["opencode", "OpenCode"],
+    ["muse", "Muse Code"],
+  ];
+  const [teamPicked, setTeamPicked] = useState<Record<string, boolean>>({
+    claude: true,
+    codex: true,
+  });
+  const [teamAreas, setTeamAreas] = useState<Record<string, string>>({});
+  const [teamBrief, setTeamBrief] = useState("");
+  const [teamTitle, setTeamTitle] = useState("");
+  const teamCount = TEAM_ENGINES.filter(([id]) => teamPicked[id]).length;
 
   const nativeCards = NATIVE_ENGINE_SPECS.map((s) => ({
     kind: s.kind,
@@ -120,6 +144,23 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     setBusy(true);
     setErr("");
     try {
+      if (mode === "team") {
+        const members = TEAM_ENGINES.filter(([id]) => teamPicked[id]).map(([id]) => ({
+          engine: id,
+          area: (teamAreas[id] || "").trim(),
+        }));
+        if (members.length === 0) throw new Error("Pick at least one engine for the team.");
+        if (!teamBrief.trim()) throw new Error("Write the team brief first.");
+        await onCreateTeam({
+          project_id: projectId,
+          title: teamTitle.trim() || "Team",
+          brief: teamBrief.trim(),
+          members,
+          auto_approve: autoApprove,
+        });
+        onClose();
+        return;
+      }
       await onCreate({
         project_id: projectId,
         worktree_id: worktreeId || worktrees[0]?.id || "",
@@ -155,6 +196,92 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
 
         <form className="modal-body" onSubmit={submit}>
           {err && <div className="error-banner">{err}</div>}
+
+          <div className="secret-input-row" style={{ gap: 8 }}>
+            <button
+              type="button"
+              className={`btn-sm ${mode === "single" ? "btn-primary" : "btn-secondary"}`}
+              onClick={() => setMode("single")}
+            >
+              Single engine
+            </button>
+            <button
+              type="button"
+              className={`btn-sm ${mode === "team" ? "btn-primary" : "btn-secondary"}`}
+              onClick={() => setMode("team")}
+            >
+              Team (multi-engine)
+            </button>
+          </div>
+
+          {mode === "team" && (
+            <>
+              <p className="modal-desc">
+                Each picked engine gets its own connected session and git
+                worktree/branch, one shared brief, and a TEAM.md handoff
+                board stating who owns which area. Engines must not edit
+                another engine's area. Connector tokens follow the
+                per-engine toggles in Settings → Connectors.
+              </p>
+              {teamCount > 2 && (
+                <div className="error-banner">
+                  {teamCount} engines in parallel can be heavy on RAM on this
+                  phone. Consider 2 at a time if it slows down.
+                </div>
+              )}
+              <label className="field">
+                <span>Team title</span>
+                <input
+                  value={teamTitle}
+                  onChange={(e) => setTeamTitle(e.target.value)}
+                  placeholder="e.g. Fitur login"
+                />
+              </label>
+              {TEAM_ENGINES.map(([id, label]) => (
+                <div key={id} className="secret-input-row" style={{ gap: 8 }}>
+                  <label
+                    className="check-label"
+                    style={{ minWidth: 140 }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={!!teamPicked[id]}
+                      onChange={(e) =>
+                        setTeamPicked((v) => ({ ...v, [id]: e.target.checked }))
+                      }
+                    />
+                    <span>{label}</span>
+                  </label>
+                  <input
+                    value={teamAreas[id] || ""}
+                    disabled={!teamPicked[id]}
+                    onChange={(e) => setTeamAreas((v) => ({ ...v, [id]: e.target.value }))}
+                    placeholder="Area, e.g. backend/ (optional)"
+                  />
+                </div>
+              ))}
+              <label className="field">
+                <span>Brief (once, for the whole team)</span>
+                <textarea
+                  value={teamBrief}
+                  onChange={(e) => setTeamBrief(e.target.value)}
+                  placeholder="What the team must build, constraints, done criteria…"
+                  rows={5}
+                />
+              </label>
+              <label className="check-label">
+                <input
+                  type="checkbox"
+                  checked={autoApprove}
+                  onChange={(e) => setAutoApprove(e.target.checked)}
+                />
+                <span>Auto-approve tool calls</span>
+              </label>
+            </>
+          )}
+
+          {mode === "single" && (
+            <>
 
           <div className="agent-card-grid">
             {agentCards.map((c) => (
@@ -331,12 +458,15 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
             </div>
           )}
 
+            </>
+          )}
+
           <div className="modal-footer">
             <button type="button" className="btn-secondary" onClick={onClose}>
               Cancel
             </button>
             <button type="submit" className="btn-primary" disabled={busy}>
-              {busy ? "Starting…" : "Start Session"}
+              {busy ? "Starting…" : mode === "team" ? `Start team (${teamCount})` : "Start Session"}
             </button>
           </div>
         </form>

@@ -4,6 +4,53 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.14] - 2026-12-31
+
+### Added
+- **Connectors tab** in Settings: GitHub personal access token and
+  Cloudflare API token + Account ID, entered once and stored in
+  AndroidKeyStore (masked, never shown again, never written to engine
+  configs or `.gitconfig`). Test connection shows the GitHub username
+  / Cloudflare account; status and last-test time are kept. Sessions
+  and terminals receive `GH_TOKEN`/`GITHUB_TOKEN` (git https via an
+  env-reading credential helper) and `CLOUDFLARE_API_TOKEN` /
+  `CLOUDFLARE_ACCOUNT_ID`, so git clone/push and wrangler work
+  without re-typing or a browser login. Deleting a connector clears
+  the vault entries.
+
+- **Multi-engine team**: New Session → Team mode — tick engines
+  (Claude, Codex, AGY, OpenCode, Muse), optional area per engine,
+  one brief. Each engine gets a connected session in its own git
+  worktree/branch (grouped in the sidebar), a shared TEAM.md handoff
+  board stating the brief, division of work and the rule not to edit
+  another engine's area, and a starting prompt with the roster.
+  Connector tokens follow the per-engine toggles. The parallel
+  worker cap is respected, >2 engines warns about RAM, and Stop
+  team in the sidebar cancels every member session.
+
+### Fixed
+- **Recorded-but-broken packages reinstall for real**: installed status
+  now verifies the payload binary exists and is >0 bytes (cloudflared
+  was recorded while its binary was 0 bytes/missing, so install said
+  "already installed" and installed nothing). Broken records log a
+  reinstall line, the Packages catalog no longer shows them installed,
+  and a fresh extract whose payload is missing/0 bytes is never
+  recorded. Applies to every preset, not just cloudflared.
+- **Node/npm OpenSSL config**: prefix node has the Termux
+  `etc/tls/openssl.cnf` path compiled in, which is another app's
+  private directory here, so npm died with `OpenSSL configuration
+  error: Permission denied` (wrangler install). `OPENSSL_CONF` now
+  points at `$PREFIX/etc/tls/openssl.cnf` (minimal config created when
+  absent, `/dev/null` fallback) and `SSL_CERT_FILE` at the prefix CA
+  bundle, in the daemon child env, bash shim/launcher, shell-env,
+  bashrc, MCP stdio test, and the wrangler install/wrapper.
+- **`profilX: Permission denied` noise**: the embedded bash
+  `SYS_BASHRC`/`SYS_PROFILE` paths are now patched to `/dev/null`
+  instead of nonexistent names inside the inaccessible Termux
+  directory (traversal there is denied before ENOENT). Binaries
+  already patched to `bash.bashrX`/`profilX` by earlier versions heal
+  on daemon start.
+
 ## [1.4.13] - 2026-12-31
 
 ### Added

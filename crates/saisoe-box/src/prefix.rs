@@ -12,7 +12,6 @@ pub const TERMUX_PKG: &str = "com.termux";
 /// binary files keep their embedded strings (see `rewrite_file_bytes`).
 pub const DEFAULT_SAISOE_PKG: &str = "id.volvasight.saisoecode";
 
-
 /// Shell snippet that puts the prefix libraries back on `LD_LIBRARY_PATH`.
 ///
 /// The glibc engine wrappers must `unset LD_LIBRARY_PATH` before exec, or the
@@ -26,12 +25,71 @@ pub const DEFAULT_SAISOE_PKG: &str = "id.volvasight.saisoecode";
 /// prefix lib dir is only prepended when it is not already present.
 pub const LD_LIBRARY_PATH_SNIPPET: &str = "if [ -n \"${PREFIX:-}\" ] && [ -d \"$PREFIX/lib\" ]; then\n  case \":${LD_LIBRARY_PATH:-}:\" in\n    *\":$PREFIX/lib:\"*) ;;\n    *) export LD_LIBRARY_PATH=\"$PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\" ;;\n  esac\nfi\n";
 
+/// Shell snippet pointing OpenSSL at the prefix config. Termux node/npm
+/// binaries have `/data/data/com.termux/files/usr/etc/tls/openssl.cnf`
+/// compiled in; on a SaIsoE install that is another app's private dir, so
+/// node dies at startup with `OpenSSL configuration error: ... Permission
+/// denied` (wrangler install, v1.4.13 phone report). `OPENSSL_CONF`
+/// overrides the compiled-in path. Falls back to `/dev/null` (valid empty
+/// config) when the prefix file is absent; never overrides a config the
+/// caller already chose that is readable. Also points `SSL_CERT_FILE` at
+/// the prefix CA bundle when present. Builtins only.
+pub const OPENSSL_ENV_SNIPPET: &str = concat!(
+    "if [ -n \"${PREFIX:-}\" ] && [ -r \"$PREFIX/etc/tls/openssl.cnf\" ]; then\n",
+    "  export OPENSSL_CONF=\"$PREFIX/etc/tls/openssl.cnf\"\n",
+    "elif [ -z \"${OPENSSL_CONF:-}\" ] || [ ! -r \"${OPENSSL_CONF:-}\" ]; then\n",
+    "  export OPENSSL_CONF=/dev/null\n",
+    "fi\n",
+    "if [ -n \"${PREFIX:-}\" ] && [ -r \"$PREFIX/etc/tls/cert.pem\" ]; then\n",
+    "  export SSL_CERT_FILE=\"$PREFIX/etc/tls/cert.pem\"\n",
+    "fi\n",
+);
+
+/// Ensures `$PREFIX/etc/tls/openssl.cnf` exists (minimal valid config,
+/// created only when missing/empty; a package-provided file is kept) and
+/// returns its path. See [`OPENSSL_ENV_SNIPPET`] for why this matters.
+pub fn ensure_openssl_config(prefix: &Path) -> PathBuf {
+    let path = prefix.join("etc/tls/openssl.cnf");
+    let empty = std::fs::metadata(&path)
+        .map(|m| m.len() == 0)
+        .unwrap_or(true);
+    if empty {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(
+            &path,
+            "# [SaIsoE Code] Minimal OpenSSL config; the compiled-in Termux\n             # path is unreachable from this app, so OPENSSL_CONF points here.\n",
+        );
+    }
+    path
+}
+
+/// `OPENSSL_CONF`/`SSL_CERT_FILE` pairs for child processes that run
+/// prefix node/npm/OpenSSL binaries directly (daemon env, MCP stdio,
+/// wrangler install). Creates the minimal config when absent.
+pub fn openssl_env(prefix: &Path) -> Vec<(String, String)> {
+    let mut env = vec![(
+        "OPENSSL_CONF".to_string(),
+        ensure_openssl_config(prefix).to_string_lossy().to_string(),
+    )];
+    let cert = prefix.join("etc/tls/cert.pem");
+    if cert.is_file() {
+        env.push((
+            "SSL_CERT_FILE".to_string(),
+            cert.to_string_lossy().to_string(),
+        ));
+    }
+    env
+}
+
 /// Content of `etc/shell-env.sh`, sourced by shells the glibc engines spawn.
 pub const SHELL_ENV_SCRIPT: &str = concat!(
     "# [SaIsoE Code] Sourced via BASH_ENV/ENV by shells spawned from glibc engines.\n",
-    "if [ -n \"${PREFIX:-}\" ] && [ -d \"$PREFIX/lib\" ]; then\n  case \":${LD_LIBRARY_PATH:-}:\" in\n    *\":$PREFIX/lib:\"*) ;;\n    *) export LD_LIBRARY_PATH=\"$PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\" ;;\n  esac\nfi\n"
+    "if [ -n \"${PREFIX:-}\" ] && [ -d \"$PREFIX/lib\" ]; then\n  case \":${LD_LIBRARY_PATH:-}:\" in\n    *\":$PREFIX/lib:\"*) ;;\n    *) export LD_LIBRARY_PATH=\"$PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\" ;;\n  esac\nfi\n",
+    "if [ -n \"${PREFIX:-}\" ] && [ -r \"$PREFIX/etc/tls/openssl.cnf\" ]; then\n  export OPENSSL_CONF=\"$PREFIX/etc/tls/openssl.cnf\"\nelif [ -z \"${OPENSSL_CONF:-}\" ] || [ ! -r \"${OPENSSL_CONF:-}\" ]; then\n  export OPENSSL_CONF=/dev/null\nfi\n",
+    "if [ -n \"${PREFIX:-}\" ] && [ -r \"$PREFIX/etc/tls/cert.pem\" ]; then\n  export SSL_CERT_FILE=\"$PREFIX/etc/tls/cert.pem\"\nfi\n"
 );
-
 
 /// Shell snippet resolving `PREFIX_DIR` for a wrapper script living
 /// `rel` below the prefix (e.g. `..` for `bin/<engine>`, `../../..` for
@@ -101,6 +159,8 @@ pub const SAISOE_SHELL_SCRIPT: &str = concat!(
     "  done\n",
     "fi\n",
     "export PREFIX=\"$PREFIX_DIR\"\n",
+    "if [ -r \"$PREFIX_DIR/etc/tls/openssl.cnf\" ]; then export OPENSSL_CONF=\"$PREFIX_DIR/etc/tls/openssl.cnf\"; elif [ -z \"${OPENSSL_CONF:-}\" ] || [ ! -r \"${OPENSSL_CONF:-}\" ]; then export OPENSSL_CONF=/dev/null; fi\n",
+    "if [ -r \"$PREFIX_DIR/etc/tls/cert.pem\" ]; then export SSL_CERT_FILE=\"$PREFIX_DIR/etc/tls/cert.pem\"; fi\n",
     "if [ -d \"$PREFIX_DIR/lib\" ]; then\n",
     "  case \":${LD_LIBRARY_PATH:-}:\" in\n",
     "    *\":$PREFIX_DIR/lib:\"*) ;;\n",
@@ -113,7 +173,7 @@ pub const SAISOE_SHELL_SCRIPT: &str = concat!(
     "# interactive start. --rcfile alone does not suppress SYS_BASHRC\n",
     "# (bash reads it first; only --norc suppresses both, including the\n",
     "# rcfile), so ensure_bash_shim also patches that embedded path in\n",
-    "# bash.real to a same-length nonexistent name (silent ENOENT).\n",
+    "# bash.real to /dev/null (silent).\n",
     "# Respect a caller-supplied --rcfile/--init-file/--norc/--noprofile;\n",
     "# stop scanning at -c, --, or the first script operand.\n",
     "_rc=1\n",
@@ -196,6 +256,8 @@ pub const BASH_SHIM_SCRIPT: &str = concat!(
     "  if [ -n \"${PREFIX:-}\" ] && [ -x \"$PREFIX/bin/bash.real\" ]; then PREFIX_DIR=\"$PREFIX\"; fi\n",
     "fi\n",
     "export PREFIX=\"$PREFIX_DIR\"\n",
+    "if [ -r \"$PREFIX_DIR/etc/tls/openssl.cnf\" ]; then export OPENSSL_CONF=\"$PREFIX_DIR/etc/tls/openssl.cnf\"; elif [ -z \"${OPENSSL_CONF:-}\" ] || [ ! -r \"${OPENSSL_CONF:-}\" ]; then export OPENSSL_CONF=/dev/null; fi\n",
+    "if [ -r \"$PREFIX_DIR/etc/tls/cert.pem\" ]; then export SSL_CERT_FILE=\"$PREFIX_DIR/etc/tls/cert.pem\"; fi\n",
     "if [ -d \"$PREFIX_DIR/lib\" ]; then\n",
     "  case \":${LD_LIBRARY_PATH:-}:\" in\n",
     "    *\":$PREFIX_DIR/lib:\"*) ;;\n",
@@ -208,7 +270,7 @@ pub const BASH_SHIM_SCRIPT: &str = concat!(
     "# interactive start. --rcfile alone does not suppress SYS_BASHRC\n",
     "# (bash reads it first; only --norc suppresses both, including the\n",
     "# rcfile), so ensure_bash_shim also patches that embedded path in\n",
-    "# bash.real to a same-length nonexistent name (silent ENOENT).\n",
+    "# bash.real to /dev/null (silent).\n",
     "# Respect a caller-supplied --rcfile/--init-file/--norc/--noprofile;\n",
     "# stop scanning at -c, --, or the first script operand.\n",
     "_rc=1\n",
@@ -257,6 +319,7 @@ fn write_executable_atomic(path: &Path, content: &str) -> Result<()> {
 
 /// Marker for the LD_LIBRARY_PATH block we append to `etc/bash.bashrc`.
 const BASHRC_LD_MARKER: &str = "# [SaIsoE Code] restore prefix libraries";
+const BASHRC_OPENSSL_MARKER: &str = "# [SaIsoE Code] prefix OpenSSL config";
 
 /// Makes the shell startup files under `$PREFIX/etc` readable and ensures
 /// `etc/bash.bashrc` restores `LD_LIBRARY_PATH`.
@@ -268,6 +331,7 @@ const BASHRC_LD_MARKER: &str = "# [SaIsoE Code] restore prefix libraries";
 /// no such block); a missing `bash.bashrc` gets a minimal one. Called on
 /// daemon start and after package installs via `ensure_bash_shim`.
 pub fn ensure_shell_startup_readable(prefix: &Path) {
+    ensure_openssl_config(prefix);
     let etc = prefix.join("etc");
     if std::fs::create_dir_all(&etc).is_err() {
         return;
@@ -286,16 +350,27 @@ pub fn ensure_shell_startup_readable(prefix: &Path) {
     let bashrc = etc.join("bash.bashrc");
     if !bashrc.exists() {
         let content = format!(
-            "# [SaIsoE Code] Minimal bash startup; replaced when the bash package is installed.\n{BASHRC_LD_MARKER}\n{LD_LIBRARY_PATH_SNIPPET}"
+            "# [SaIsoE Code] Minimal bash startup; replaced when the bash package is installed.\n{BASHRC_LD_MARKER}\n{LD_LIBRARY_PATH_SNIPPET}{BASHRC_OPENSSL_MARKER}\n{OPENSSL_ENV_SNIPPET}"
         );
         let _ = std::fs::write(&bashrc, content);
     } else if let Ok(existing) = std::fs::read_to_string(&bashrc) {
-        if !existing.contains(BASHRC_LD_MARKER) {
-            let mut content = existing;
+        let mut content = existing;
+        let mut dirty = false;
+        if !content.contains(BASHRC_LD_MARKER) {
             if !content.ends_with('\n') {
                 content.push('\n');
             }
             content.push_str(&format!("\n{BASHRC_LD_MARKER}\n{LD_LIBRARY_PATH_SNIPPET}"));
+            dirty = true;
+        }
+        if !content.contains(BASHRC_OPENSSL_MARKER) {
+            if !content.ends_with('\n') {
+                content.push('\n');
+            }
+            content.push_str(&format!("\n{BASHRC_OPENSSL_MARKER}\n{OPENSSL_ENV_SNIPPET}"));
+            dirty = true;
+        }
+        if dirty {
             let _ = std::fs::write(&bashrc, content);
         }
     }
@@ -316,24 +391,26 @@ pub fn ensure_shell_startup_readable(prefix: &Path) {
 /// help because bash never opens our file). `--rcfile` does not suppress
 /// `SYS_BASHRC` — bash reads it first, and only `--norc` suppresses it,
 /// which also suppresses the rcfile — so the embedded strings are
-/// patched in place to same-length nonexistent names: bash then gets a
-/// silent ENOENT for the system file and reads our `--rcfile` instead.
+/// patched in place to `/dev/null` (early NUL, rest zeroed): bash reads
+/// an empty accessible file silently and then our `--rcfile`. A
+/// same-length nonexistent name inside the Termux dir (v1.4.10-1.4.13)
+/// still printed `profilX: Permission denied`, because traversing
+/// another app's private dir is denied before ENOENT can happen.
 /// Same length, NUL-terminated exact matches only, idempotent; a bash
 /// package update extracts a fresh ELF over the shim and the next
 /// `ensure_bash_shim` re-patches it.
-const BASH_SYS_STARTUP_PATCHES: &[(&[u8], &[u8])] = &[
-    (
-        b"/data/data/com.termux/files/usr/etc/bash.bashrc\0",
-        b"/data/data/com.termux/files/usr/etc/bash.bashrX\0",
-    ),
-    (
-        b"/data/data/com.termux/files/usr/etc/profile\0",
-        b"/data/data/com.termux/files/usr/etc/profilX\0",
-    ),
+const BASH_SYS_STARTUP_PATHS: &[&[u8]] = &[
+    b"/data/data/com.termux/files/usr/etc/bash.bashrc\0",
+    b"/data/data/com.termux/files/usr/etc/profile\0",
+    // Already patched by v1.4.10-1.4.13 to nonexistent names in the same
+    // inaccessible directory; heal those binaries too.
+    b"/data/data/com.termux/files/usr/etc/bash.bashrX\0",
+    b"/data/data/com.termux/files/usr/etc/profilX\0",
 ];
 
 /// Patches the embedded Termux `SYS_BASHRC`/`SYS_PROFILE` paths in the
-/// real bash ELF at `real`. Returns true when bytes changed.
+/// real bash ELF at `real` to `/dev/null` (same byte length, early NUL,
+/// remainder zeroed). Returns true when bytes changed.
 pub fn patch_bash_sys_startup_paths(real: &Path) -> bool {
     if !is_elf_file(real) {
         return false;
@@ -342,12 +419,13 @@ pub fn patch_bash_sys_startup_paths(real: &Path) -> bool {
         return false;
     };
     let mut changed = false;
-    for (from, to) in BASH_SYS_STARTUP_PATCHES {
-        debug_assert_eq!(from.len(), to.len());
+    for from in BASH_SYS_STARTUP_PATHS {
+        let mut to = vec![0u8; from.len()];
+        to[..9].copy_from_slice(b"/dev/null");
         let mut i = 0;
         while i + from.len() <= bytes.len() {
             if &bytes[i..i + from.len()] == *from {
-                bytes[i..i + to.len()].copy_from_slice(to);
+                bytes[i..i + to.len()].copy_from_slice(&to);
                 changed = true;
                 i += to.len();
             } else {
@@ -469,7 +547,9 @@ pub fn parse_target_pkg(pkg: &str) -> Result<String> {
                 && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         });
     if !valid {
-        return Err(anyhow!("target package ID `{pkg}` is not a valid Android package ID"));
+        return Err(anyhow!(
+            "target package ID `{pkg}` is not a valid Android package ID"
+        ));
     }
     Ok(pkg.to_string())
 }
@@ -478,7 +558,10 @@ pub fn parse_target_pkg(pkg: &str) -> Result<String> {
 /// when `target_pkg` is also exactly 10 bytes, so ELF headers, section offsets
 /// and string tables stay structurally valid. Returns 0 for other lengths.
 pub fn rewrite_bytes_in_place(buf: &mut [u8], target_pkg: &str) -> usize {
-    if target_pkg == TERMUX_PKG || target_pkg.len() != TERMUX_PKG.len() || buf.len() < TERMUX_PKG.len() {
+    if target_pkg == TERMUX_PKG
+        || target_pkg.len() != TERMUX_PKG.len()
+        || buf.len() < TERMUX_PKG.len()
+    {
         return 0;
     }
     let needle = TERMUX_PKG.as_bytes();
@@ -623,7 +706,9 @@ mod tests {
 
     #[test]
     fn rewrites_exact_10_byte_prefix_without_shifting_offsets() {
-        let mut buf = b"#!/data/data/com.termux/files/usr/bin/sh\0\x7fELF/data/data/com.termux/files/usr/lib".to_vec();
+        let mut buf =
+            b"#!/data/data/com.termux/files/usr/bin/sh\0\x7fELF/data/data/com.termux/files/usr/lib"
+                .to_vec();
         let orig_len = buf.len();
         let count = rewrite_bytes_in_place(&mut buf, "id.saisoe.x");
         assert_eq!(count, 0, "11-byte id cannot be patched in place");
@@ -670,7 +755,11 @@ mod tests {
     fn patches_directory_files_and_symlinks() {
         let tmp = tempfile::tempdir().unwrap();
         let script = tmp.path().join("hello.sh");
-        std::fs::write(&script, "#!/data/data/com.termux/files/usr/bin/bash\necho hi\n").unwrap();
+        std::fs::write(
+            &script,
+            "#!/data/data/com.termux/files/usr/bin/bash\necho hi\n",
+        )
+        .unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(
             "/data/data/com.termux/files/usr/bin/bash",
@@ -736,8 +825,11 @@ mod tests {
         // "bash.bashrc: Permission denied" at every session start.
         std::fs::write(etc.join("bash.bashrc"), "# user bashrc\n").unwrap();
         std::fs::set_permissions(&etc, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(etc.join("bash.bashrc"), std::fs::Permissions::from_mode(0o000))
-            .unwrap();
+        std::fs::set_permissions(
+            etc.join("bash.bashrc"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
         ensure_shell_startup_readable(prefix);
         assert_eq!(
             std::fs::metadata(&etc).unwrap().permissions().mode() & 0o777,
@@ -757,7 +849,10 @@ mod tests {
         assert!(content.contains(BASHRC_LD_MARKER), "{content}");
         assert!(content.contains("LD_LIBRARY_PATH"), "{content}");
         ensure_shell_startup_readable(prefix);
-        assert_eq!(std::fs::read_to_string(etc.join("bash.bashrc")).unwrap(), content);
+        assert_eq!(
+            std::fs::read_to_string(etc.join("bash.bashrc")).unwrap(),
+            content
+        );
         // Missing bash.bashrc gets a minimal readable one; idempotent.
         let dir2 = tempfile::tempdir().unwrap();
         ensure_shell_startup_readable(dir2.path());
@@ -821,7 +916,11 @@ mod tests {
         write_saisoe_shell_launcher(prefix).unwrap();
         ensure_bash_shim(prefix).unwrap();
 
-        let path_env = format!("{}:{}/bin:/usr/bin:/bin", fakebin.display(), prefix.display());
+        let path_env = format!(
+            "{}:{}/bin:/usr/bin:/bin",
+            fakebin.display(),
+            prefix.display()
+        );
         for (label, script) in [
             ("shim absolute", prefix.join("bin/bash")),
             ("launcher saisoe/bash", prefix.join("bin/saisoe/bash")),
@@ -899,9 +998,18 @@ mod tests {
         assert_eq!(run(&[]), format!("ARGS={rc}"));
         assert_eq!(run(&["-l"]), format!("ARGS={rc} -l"));
         // Caller choices are never overridden.
-        assert_eq!(run(&["--rcfile", "/tmp/mine", "-i"]), "ARGS=--rcfile /tmp/mine -i");
-        assert_eq!(run(&["--rcfile=/tmp/mine", "-i"]), "ARGS=--rcfile=/tmp/mine -i");
-        assert_eq!(run(&["--init-file", "/tmp/mine"]), "ARGS=--init-file /tmp/mine");
+        assert_eq!(
+            run(&["--rcfile", "/tmp/mine", "-i"]),
+            "ARGS=--rcfile /tmp/mine -i"
+        );
+        assert_eq!(
+            run(&["--rcfile=/tmp/mine", "-i"]),
+            "ARGS=--rcfile=/tmp/mine -i"
+        );
+        assert_eq!(
+            run(&["--init-file", "/tmp/mine"]),
+            "ARGS=--init-file /tmp/mine"
+        );
         assert_eq!(run(&["--norc", "-i"]), "ARGS=--norc -i");
         assert_eq!(run(&["--noprofile", "-l"]), "ARGS=--noprofile -l");
         // A --rcfile inside the -c command string or after a script
@@ -917,7 +1025,7 @@ mod tests {
     }
 
     #[test]
-    fn patch_bash_sys_startup_paths_same_length_idempotent() {
+    fn patch_bash_sys_startup_paths_to_dev_null_idempotent() {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().join("bash.real");
         let mut bytes = b"\x7fELF".to_vec();
@@ -929,17 +1037,53 @@ mod tests {
         let patched = std::fs::read(&real).unwrap();
         assert_eq!(patched.len(), bytes.len());
         let text = String::from_utf8_lossy(&patched);
-        assert!(text.contains("etc/bash.bashrX"), "{text}");
-        assert!(text.contains("etc/profilX"), "{text}");
-        assert!(!text.contains("etc/bash.bashrc"), "{text}");
+        assert_eq!(text.matches("/dev/null").count(), 2, "{text}");
+        assert!(!text.contains("bash.bashr"), "{text}");
+        assert!(!text.contains("profil"), "{text}");
         // Other embedded Termux paths are untouched.
-        assert!(text.contains("/data/data/com.termux/files/usr/lib"), "{text}");
+        assert!(
+            text.contains("/data/data/com.termux/files/usr/lib"),
+            "{text}"
+        );
         // Idempotent, and non-ELF files are left alone.
         assert!(!patch_bash_sys_startup_paths(&real));
         assert_eq!(std::fs::read(&real).unwrap(), patched);
         let script = dir.path().join("bash");
         std::fs::write(&script, "#!/bin/sh\n").unwrap();
         assert!(!patch_bash_sys_startup_paths(&script));
+    }
+
+    #[test]
+    fn patch_heals_v1413_profilx_and_openssl_config_created() {
+        // Binary already patched by v1.4.10-1.4.13 (profilX/bash.bashrX
+        // inside the inaccessible Termux dir) must heal to /dev/null.
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("bash.real");
+        let mut bytes = b"\x7fELF".to_vec();
+        bytes.extend_from_slice(b"pad\0/data/data/com.termux/files/usr/etc/bash.bashrX\0");
+        bytes.extend_from_slice(b"/data/data/com.termux/files/usr/etc/profilX\0");
+        std::fs::write(&real, &bytes).unwrap();
+        assert!(patch_bash_sys_startup_paths(&real));
+        let patched = std::fs::read(&real).unwrap();
+        assert_eq!(patched.len(), bytes.len());
+        let text = String::from_utf8_lossy(&patched);
+        assert_eq!(text.matches("/dev/null").count(), 2, "{text}");
+        assert!(!text.contains("profilX"), "{text}");
+        assert!(!patch_bash_sys_startup_paths(&real));
+
+        // Minimal openssl.cnf is created once and never clobbered.
+        let conf = ensure_openssl_config(dir.path());
+        assert!(conf.is_file() && std::fs::metadata(&conf).unwrap().len() > 0);
+        std::fs::write(&conf, "# user config\n").unwrap();
+        ensure_openssl_config(dir.path());
+        assert_eq!(std::fs::read_to_string(&conf).unwrap(), "# user config\n");
+        let env = openssl_env(dir.path());
+        assert!(env
+            .iter()
+            .any(|(k, v)| k == "OPENSSL_CONF" && v.ends_with("etc/tls/openssl.cnf")));
+        assert!(BASH_SHIM_SCRIPT.contains("OPENSSL_CONF"));
+        assert!(SAISOE_SHELL_SCRIPT.contains("OPENSSL_CONF"));
+        assert!(SHELL_ENV_SCRIPT.contains("OPENSSL_CONF"));
     }
 
     fn fake_bash_elf(tag: u8) -> Vec<u8> {
@@ -956,7 +1100,10 @@ mod tests {
         std::fs::write(bin.join("bash"), fake_bash_elf(1)).unwrap();
 
         assert!(ensure_bash_shim(dir.path()).unwrap());
-        assert_eq!(std::fs::read(bin.join("bash.real")).unwrap(), fake_bash_elf(1));
+        assert_eq!(
+            std::fs::read(bin.join("bash.real")).unwrap(),
+            fake_bash_elf(1)
+        );
         let shim = std::fs::read_to_string(bin.join("bash")).unwrap();
         assert!(shim.starts_with("#!/system/bin/sh\n"));
         assert!(shim.contains(BASH_SHIM_MARKER));
@@ -966,14 +1113,21 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
-                std::fs::metadata(bin.join("bash")).unwrap().permissions().mode() & 0o777,
+                std::fs::metadata(bin.join("bash"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
                 0o755
             );
         }
 
         // Idempotent: second run keeps the same real bash.
         assert!(ensure_bash_shim(dir.path()).unwrap());
-        assert_eq!(std::fs::read(bin.join("bash.real")).unwrap(), fake_bash_elf(1));
+        assert_eq!(
+            std::fs::read(bin.join("bash.real")).unwrap(),
+            fake_bash_elf(1)
+        );
     }
 
     #[test]
@@ -987,7 +1141,10 @@ mod tests {
         // pkg reinstall/update extracts a newer bash ELF over the shim.
         std::fs::write(bin.join("bash"), fake_bash_elf(2)).unwrap();
         assert!(ensure_bash_shim(dir.path()).unwrap());
-        assert_eq!(std::fs::read(bin.join("bash.real")).unwrap(), fake_bash_elf(2));
+        assert_eq!(
+            std::fs::read(bin.join("bash.real")).unwrap(),
+            fake_bash_elf(2)
+        );
         assert!(is_bash_shim(&bin.join("bash")));
     }
 

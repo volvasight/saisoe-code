@@ -1,7 +1,7 @@
 use anyhow::Result;
 use saisoe_box::{
-    bootstrap_prefix, ensure_bash_shim, parse_target_pkg, refresh_claude_native_wrapper,
-    refresh_all_engine_wrappers, refresh_codex_native_wrapper, refresh_muse_native_wrapper,
+    bootstrap_prefix, ensure_bash_shim, parse_target_pkg, refresh_all_engine_wrappers,
+    refresh_claude_native_wrapper, refresh_codex_native_wrapper, refresh_muse_native_wrapper,
     write_saisoe_shell_launcher, DEFAULT_SAISOE_PKG,
 };
 use saisoe_core::{DbHandle, SessionStatus};
@@ -173,11 +173,18 @@ async fn main() -> Result<()> {
     // app update). Results never contain the key.
     for applied in saisoe_daemon::api::apply_nine_router_configs(&state).await {
         if !applied.ok {
-            tracing::warn!("9router preset: {} config not applied: {}", applied.engine, applied.detail);
+            tracing::warn!(
+                "9router preset: {} config not applied: {}",
+                applied.engine,
+                applied.detail
+            );
         }
     }
     // Re-sync shared MCP servers + skills into engine configs/folders.
     saisoe_daemon::api::refresh_mcp_and_skills(&state).await;
+    // GitHub connector: credential helper reads GH_TOKEN from session
+    // env; .gitconfig only gains the helper path, never the token.
+    saisoe_daemon::connectors::ensure_git_credential_helper(&prefix_dir, &state.home_dir());
 
     // Wire OSC 7501 status updates from PTY sessions back into SQLite + WebSocket feed.
     let state_for_pty = state.clone();
@@ -186,9 +193,18 @@ async fn main() -> Result<()> {
         let st = state_for_pty.clone();
         rt_handle.spawn(async move {
             if let Ok(sessions) = st.db.list_sessions(None).await {
-                if let Some(sess) = sessions.into_iter().find(|s| s.pty_id.as_deref() == Some(&pty_id)) {
-                    let unread = matches!(status, SessionStatus::Blocked | SessionStatus::Done | SessionStatus::Error);
-                    let _ = st.db.update_session_status(sess.id.clone(), status, Some(unread)).await;
+                if let Some(sess) = sessions
+                    .into_iter()
+                    .find(|s| s.pty_id.as_deref() == Some(&pty_id))
+                {
+                    let unread = matches!(
+                        status,
+                        SessionStatus::Blocked | SessionStatus::Done | SessionStatus::Error
+                    );
+                    let _ = st
+                        .db
+                        .update_session_status(sess.id.clone(), status, Some(unread))
+                        .await;
                     if let Ok(Some(updated)) = st.db.get_session(sess.id).await {
                         st.emit(WsBroadcast::SessionUpdated { session: updated });
                     }
@@ -198,7 +214,11 @@ async fn main() -> Result<()> {
     }));
 
     let addr = format!("{host}:{port}");
-    tracing::info!("saisoe-daemon listening on http://{addr} (data={}, web={})", data_dir.display(), web_dir.display());
+    tracing::info!(
+        "saisoe-daemon listening on http://{addr} (data={}, web={})",
+        data_dir.display(),
+        web_dir.display()
+    );
     if token_file.is_none() && !has_env_token {
         tracing::info!("SAISOE_HOST_TOKEN generated (ephemeral session)");
     }
@@ -206,9 +226,17 @@ async fn main() -> Result<()> {
     // Terminals closed with the previous daemon, for example by an app update.
     let state_for_terminals = state.clone();
     tokio::spawn(async move {
-        for session in state_for_terminals.db.list_sessions(None).await.unwrap_or_default() {
+        for session in state_for_terminals
+            .db
+            .list_sessions(None)
+            .await
+            .unwrap_or_default()
+        {
             if let Err(e) = claude_terminal::sync(&state_for_terminals, &session.id).await {
-                tracing::warn!("could not read the Claude terminal of {}: {e:#}", session.id);
+                tracing::warn!(
+                    "could not read the Claude terminal of {}: {e:#}",
+                    session.id
+                );
             }
         }
     });

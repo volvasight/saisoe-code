@@ -18,24 +18,27 @@ pub use claude_native::{
 };
 pub use codex_native::{
     detect_codex_target, inspect_native_codex_status, install_official_codex_native,
-    refresh_codex_native_wrapper, write_codex_native_wrapper, NativeCodexInstallResult, NativeCodexStatus, CODEX_RELEASES_BASE,
-};
-pub use muse_native::{
-    inspect_native_muse_status, install_official_muse_native, refresh_muse_native_wrapper,
-    write_muse_native_wrapper, NativeMuseInstallResult, NativeMuseStatus, MUSE_CHANNEL_URL,
+    refresh_codex_native_wrapper, write_codex_native_wrapper, NativeCodexInstallResult,
+    NativeCodexStatus, CODEX_RELEASES_BASE,
 };
 pub use engines::{
     inspect_all_native_engines, install_native_engine_by_id, is_known_engine_id,
     refresh_all_engine_wrappers, NativeEngineInstallResult, NativeEngineStatus,
 };
+pub use muse_native::{
+    inspect_native_muse_status, install_official_muse_native, refresh_muse_native_wrapper,
+    write_muse_native_wrapper, NativeMuseInstallResult, NativeMuseStatus, MUSE_CHANNEL_URL,
+};
 pub use pkg::{
-    bootstrap_prefix, ensure_dns_files, InstalledPackage, PackageRecord, PkgManager,
-    DEFAULT_GLIBC_REPO, DEFAULT_TERMUX_REPO, PRESETS,
+    bootstrap_prefix, ensure_dns_files, package_payload_ok, verified_installed_set,
+    InstalledPackage, PackageRecord, PkgManager, DEFAULT_GLIBC_REPO, DEFAULT_TERMUX_REPO, PRESETS,
+};
+pub use prefix::{
+    bash_shim_status, ensure_bash_shim, ensure_openssl_config, ensure_shell_startup_readable,
+    fix_tree_paths, openssl_env, parse_target_pkg, rewrite_bytes_in_place, rewrite_file_bytes,
+    write_saisoe_shell_launcher, DEFAULT_SAISOE_PKG, OPENSSL_ENV_SNIPPET, TERMUX_PKG,
 };
 pub use wrangler::{
     install_wrangler, installed_wrangler_version, write_wrangler_wrappers, WranglerInfo,
     WRANGLER_DESCRIPTION,
-};
-pub use prefix::{
-    bash_shim_status, ensure_bash_shim, ensure_shell_startup_readable, fix_tree_paths, parse_target_pkg, write_saisoe_shell_launcher, rewrite_bytes_in_place, rewrite_file_bytes, DEFAULT_SAISOE_PKG, TERMUX_PKG,
 };

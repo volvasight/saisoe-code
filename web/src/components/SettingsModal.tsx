@@ -27,6 +27,7 @@ import {
   NativeClaudeStatus,
   NativeCodexStatus,
   BrowserStatus,
+  ConnectorsStatus,
   McpListResult,
   McpPreset,
   McpServerInfo,
@@ -49,7 +50,7 @@ import {
 } from "../api/client";
 import { FLAGSHIP_ENGINE_IDS } from "../api/engines";
 
-export type SettingsTab = "engines" | "models" | "mcp" | "skills" | "browser" | "packages" | "system";
+export type SettingsTab = "engines" | "models" | "connectors" | "mcp" | "skills" | "browser" | "packages" | "system";
 
 interface SettingsModalProps {
   initialTab?: SettingsTab;
@@ -199,6 +200,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [nvidiaMsg, setNvidiaMsg] = useState("");
   const [nvidiaErr, setNvidiaErr] = useState("");
   const [nvidiaScan, setNvidiaScan] = useState<ModelScanState>(emptyScan);
+
+  const [connStatus, setConnStatus] = useState<ConnectorsStatus | null>(null);
+  const [ghToken, setGhToken] = useState("");
+  const [cfToken, setCfToken] = useState("");
+  const [cfAccount, setCfAccount] = useState("");
+  const [connBusy, setConnBusy] = useState("");
+  const [connMsg, setConnMsg] = useState("");
+  const [connErr, setConnErr] = useState("");
 
   const [mcpData, setMcpData] = useState<McpListResult | null>(null);
   const [mcpMsg, setMcpMsg] = useState("");
@@ -368,7 +377,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const loadAll = async () => {
     try {
-      const [i, sec, cat, br, set, cn, ag, cx, engs, nine, nvidia] = await Promise.all([
+      const [i, sec, cat, br, set, cn, ag, cx, engs, nine, nvidia, conn] = await Promise.all([
         api.getInfo(),
         api.getSecrets(),
         api.pkgCatalog(),
@@ -380,7 +389,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         api.getEnginesStatus(),
         api.getNineRouter(),
         api.getNvidiaBackup(),
+        api.getConnectors(),
       ]);
+      setConnStatus(conn);
       setNvidiaStatus(nvidia);
       setNvidiaModel(nvidia.model || "");
       setNineStatus(nine);
@@ -545,6 +556,195 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setBrowserMsg("Browser stopped.");
     } catch (e: unknown) {
       setBrowserMsg(e instanceof Error ? e.message : "Failed stopping browser");
+    }
+  };
+
+  const connLastTest = (t: ConnectorsStatus["github"]["last_test"]) =>
+    t
+      ? `Last test ${t.ok ? "passed" : "failed"} ${new Date(t.at * 1000).toLocaleString()}${t.reason ? ` — ${t.reason}` : ""}`
+      : "Not tested yet";
+
+  const CONNECTOR_ACCESS_ENGINES: Array<[string, string]> = [
+    ["claude", "Claude"],
+    ["codex", "Codex"],
+    ["agy", "AGY"],
+    ["opencode", "OpenCode"],
+    ["muse", "Muse"],
+    ["terminal", "Terminal"],
+  ];
+
+  const toggleConnectorAccess = async (
+    which: "github" | "cloudflare",
+    id: string,
+    on: boolean
+  ) => {
+    setConnErr("");
+    try {
+      const status =
+        which === "github"
+          ? await api.updateGithubConnector({ access: { [id]: on } })
+          : await api.updateCloudflareConnector({ access: { [id]: on } });
+      setConnStatus(status);
+      // Persist the disabled list in the vault (empty = all on).
+      const access = status[which].access || {};
+      const disabled = CONNECTOR_ACCESS_ENGINES.map(([eid]) => eid).filter(
+        (eid) => access[eid] === false
+      );
+      const vaultKey =
+        which === "github" ? "CONNECTOR_GITHUB_ACCESS" : "CONNECTOR_CLOUDFLARE_ACCESS";
+      if (disabled.length) saveHostSecret(vaultKey, disabled.join(","));
+      else deleteHostSecret(vaultKey);
+      setConnMsg(
+        `${which === "github" ? "GitHub" : "Cloudflare"} access for ${id} ${on ? "on" : "off"} — applies to new sessions.`
+      );
+    } catch (e: unknown) {
+      setConnErr(e instanceof Error ? e.message : "Failed updating connector access");
+    }
+  };
+
+  const connectorAccessRow = (which: "github" | "cloudflare") => (
+    <div className="provider-row">
+      <div className="provider-meta">
+        <span className="provider-name">Engine access</span>
+        <span className="provider-desc">
+          Token is only injected into sessions whose toggle is on.
+        </span>
+      </div>
+      <div className="secret-input-row" style={{ flexWrap: "wrap", gap: 12 }}>
+        {CONNECTOR_ACCESS_ENGINES.map(([id, label]) => (
+          <label key={id} style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
+            <input
+              type="checkbox"
+              checked={connStatus?.[which].access?.[id] !== false}
+              onChange={(e) => void toggleConnectorAccess(which, id, e.target.checked)}
+            />
+            {label}
+          </label>
+        ))}
+      </div>
+    </div>
+  );
+
+  const saveGithubConnector = async () => {
+    setConnBusy("github");
+    setConnErr("");
+    setConnMsg("");
+    try {
+      const token = ghToken.trim();
+      const status = await api.updateGithubConnector({ token: token || undefined });
+      if (token) saveHostSecret("CONNECTOR_GITHUB_TOKEN", token);
+      setConnStatus(status);
+      setGhToken("");
+      setConnMsg("GitHub token saved to AndroidKeyStore. Testing…");
+      const res = await api.testGithubConnector();
+      setConnStatus(res.status);
+      if (res.status.github.label) saveHostSecret("CONNECTOR_GITHUB_LABEL", res.status.github.label);
+      if (res.ok) setConnMsg(res.message);
+      else setConnErr(res.message);
+    } catch (e: unknown) {
+      setConnErr(e instanceof Error ? e.message : "Failed saving GitHub token");
+    } finally {
+      setConnBusy("");
+    }
+  };
+
+  const testGithubConnector = async () => {
+    setConnBusy("github-test");
+    setConnErr("");
+    setConnMsg("");
+    try {
+      const res = await api.testGithubConnector({ token: ghToken.trim() || undefined });
+      setConnStatus(res.status);
+      if (res.ok) setConnMsg(res.message);
+      else setConnErr(res.message);
+    } catch (e: unknown) {
+      setConnErr(e instanceof Error ? e.message : "GitHub test failed");
+    } finally {
+      setConnBusy("");
+    }
+  };
+
+  const clearGithubConnector = async () => {
+    setConnBusy("github");
+    setConnErr("");
+    try {
+      setConnStatus(await api.updateGithubConnector({ clear: true }));
+      deleteHostSecret("CONNECTOR_GITHUB_TOKEN");
+      deleteHostSecret("CONNECTOR_GITHUB_LABEL");
+      deleteHostSecret("CONNECTOR_GITHUB_LAST_TEST");
+      setGhToken("");
+      setConnMsg("GitHub connector removed.");
+    } catch (e: unknown) {
+      setConnErr(e instanceof Error ? e.message : "Failed removing GitHub connector");
+    } finally {
+      setConnBusy("");
+    }
+  };
+
+  const saveCloudflareConnector = async () => {
+    setConnBusy("cloudflare");
+    setConnErr("");
+    setConnMsg("");
+    try {
+      const token = cfToken.trim();
+      const account = cfAccount.trim();
+      const status = await api.updateCloudflareConnector({
+        token: token || undefined,
+        account_id: account,
+      });
+      if (token) saveHostSecret("CONNECTOR_CLOUDFLARE_API_TOKEN", token);
+      if (account) saveHostSecret("CONNECTOR_CLOUDFLARE_ACCOUNT_ID", account);
+      setConnStatus(status);
+      setCfToken("");
+      setConnMsg("Cloudflare token saved to AndroidKeyStore. Testing…");
+      const res = await api.testCloudflareConnector();
+      setConnStatus(res.status);
+      if (res.status.cloudflare.label)
+        saveHostSecret("CONNECTOR_CLOUDFLARE_LABEL", res.status.cloudflare.label);
+      if (res.ok) setConnMsg(res.message);
+      else setConnErr(res.message);
+    } catch (e: unknown) {
+      setConnErr(e instanceof Error ? e.message : "Failed saving Cloudflare token");
+    } finally {
+      setConnBusy("");
+    }
+  };
+
+  const testCloudflareConnector = async () => {
+    setConnBusy("cloudflare-test");
+    setConnErr("");
+    setConnMsg("");
+    try {
+      const res = await api.testCloudflareConnector({
+        token: cfToken.trim() || undefined,
+        account_id: cfAccount.trim() || undefined,
+      });
+      setConnStatus(res.status);
+      if (res.ok) setConnMsg(res.message);
+      else setConnErr(res.message);
+    } catch (e: unknown) {
+      setConnErr(e instanceof Error ? e.message : "Cloudflare test failed");
+    } finally {
+      setConnBusy("");
+    }
+  };
+
+  const clearCloudflareConnector = async () => {
+    setConnBusy("cloudflare");
+    setConnErr("");
+    try {
+      setConnStatus(await api.updateCloudflareConnector({ clear: true }));
+      deleteHostSecret("CONNECTOR_CLOUDFLARE_API_TOKEN");
+      deleteHostSecret("CONNECTOR_CLOUDFLARE_ACCOUNT_ID");
+      deleteHostSecret("CONNECTOR_CLOUDFLARE_LABEL");
+      deleteHostSecret("CONNECTOR_CLOUDFLARE_LAST_TEST");
+      setCfToken("");
+      setCfAccount("");
+      setConnMsg("Cloudflare connector removed.");
+    } catch (e: unknown) {
+      setConnErr(e instanceof Error ? e.message : "Failed removing Cloudflare connector");
+    } finally {
+      setConnBusy("");
     }
   };
 
@@ -1071,6 +1271,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             onClick={() => setTab("models")}
           >
             <Layers size={14} /> Models
+          </button>
+          <button
+            className={tab === "connectors" ? "active" : ""}
+            onClick={() => setTab("connectors")}
+          >
+            <Plug size={14} /> Connectors
           </button>
           <button
             className={tab === "mcp" ? "active" : ""}
@@ -1806,6 +2012,159 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 />
               </div>
 
+            </div>
+          )}
+
+          {tab === "connectors" && (
+            <div className="settings-stack">
+              <p className="modal-desc">
+                Tokens entered once, stored encrypted in AndroidKeyStore,
+                never shown again and never written to engine config files
+                or .gitconfig. Every engine and terminal session receives
+                them as environment variables, so git, GitHub API calls
+                and wrangler work without re-typing.
+              </p>
+              {connMsg && <div className="inspector-banner">{connMsg}</div>}
+              {connErr && <div className="error-banner">{connErr}</div>}
+
+              <div className="section-split-head">
+                <span className="section-label">GitHub</span>
+                <span className={`status-pill ${connStatus?.github.configured ? "ok" : ""}`}>
+                  {connStatus?.github.configured
+                    ? `Connected${connStatus.github.label ? ` as ${connStatus.github.label}` : ""}`
+                    : "Not connected"}
+                </span>
+              </div>
+              <div className="settings-group">
+                <div className="provider-row">
+                  <div className="provider-meta">
+                    <span className="provider-name">Personal access token</span>
+                    <span className="provider-desc">
+                      {connStatus?.github.configured
+                        ? "Saved — leave empty to keep it. "
+                        : "Classic or fine-grained PAT. "}
+                      Injected as GH_TOKEN / GITHUB_TOKEN; git https uses a
+                      credential helper that reads the env, so clone/push
+                      just work. {connLastTest(connStatus?.github.last_test ?? null)}
+                    </span>
+                  </div>
+                  <div className="secret-input-row">
+                    <input
+                      type="password"
+                      placeholder={connStatus?.github.configured ? "••••••••" : "Paste GitHub PAT…"}
+                      value={ghToken}
+                      onChange={(e) => setGhToken(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn-sm btn-primary"
+                      disabled={connBusy !== "" || (!ghToken.trim() && !connStatus?.github.configured)}
+                      onClick={() => void saveGithubConnector()}
+                    >
+                      {connBusy === "github" ? "Saving…" : "Save"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-sm btn-secondary"
+                      disabled={connBusy !== "" || (!ghToken.trim() && !connStatus?.github.configured)}
+                      onClick={() => void testGithubConnector()}
+                    >
+                      {connBusy === "github-test" ? "Testing…" : "Test connection"}
+                    </button>
+                    {connStatus?.github.configured && (
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label="Remove GitHub connector"
+                        disabled={connBusy !== ""}
+                        onClick={() => void clearGithubConnector()}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="settings-group">{connectorAccessRow("github")}</div>
+
+              <div className="section-split-head">
+                <span className="section-label">Cloudflare</span>
+                <span className={`status-pill ${connStatus?.cloudflare.configured ? "ok" : ""}`}>
+                  {connStatus?.cloudflare.configured
+                    ? `Connected${connStatus.cloudflare.label ? ` — ${connStatus.cloudflare.label}` : ""}`
+                    : "Not connected"}
+                </span>
+              </div>
+              <div className="settings-group">
+                <div className="provider-row">
+                  <div className="provider-meta">
+                    <span className="provider-name">API token</span>
+                    <span className="provider-desc">
+                      {connStatus?.cloudflare.configured
+                        ? "Saved — leave empty to keep it. "
+                        : "Cloudflare API token (not the global key). "}
+                      Injected as CLOUDFLARE_API_TOKEN so wrangler runs
+                      without a browser login. {connLastTest(connStatus?.cloudflare.last_test ?? null)}
+                    </span>
+                  </div>
+                  <div className="secret-input-row">
+                    <input
+                      type="password"
+                      placeholder={connStatus?.cloudflare.configured ? "••••••••" : "Paste Cloudflare API token…"}
+                      value={cfToken}
+                      onChange={(e) => setCfToken(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div className="provider-row">
+                  <div className="provider-meta">
+                    <span className="provider-name">Account ID</span>
+                    <span className="provider-desc">
+                      {connStatus?.cloudflare.account_configured
+                        ? "Saved — leave empty to keep it. "
+                        : ""}
+                      Injected as CLOUDFLARE_ACCOUNT_ID.
+                    </span>
+                  </div>
+                  <div className="secret-input-row">
+                    <input
+                      type="text"
+                      placeholder="Cloudflare account ID"
+                      value={cfAccount}
+                      onChange={(e) => setCfAccount(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn-sm btn-primary"
+                      disabled={connBusy !== "" || (!cfToken.trim() && !connStatus?.cloudflare.configured)}
+                      onClick={() => void saveCloudflareConnector()}
+                    >
+                      {connBusy === "cloudflare" ? "Saving…" : "Save"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-sm btn-secondary"
+                      disabled={connBusy !== "" || (!cfToken.trim() && !connStatus?.cloudflare.configured)}
+                      onClick={() => void testCloudflareConnector()}
+                    >
+                      {connBusy === "cloudflare-test" ? "Testing…" : "Test connection"}
+                    </button>
+                    {connStatus?.cloudflare.configured && (
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label="Remove Cloudflare connector"
+                        disabled={connBusy !== ""}
+                        onClick={() => void clearCloudflareConnector()}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+              <div className="settings-group">{connectorAccessRow("cloudflare")}</div>
             </div>
           )}
 

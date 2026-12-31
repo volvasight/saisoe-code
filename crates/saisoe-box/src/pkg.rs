@@ -12,27 +12,48 @@ use tokio::sync::Semaphore;
 pub const DEFAULT_TERMUX_REPO: &str = "https://packages.termux.dev/apt/termux-main";
 pub const DEFAULT_GLIBC_REPO: &str = "https://packages.termux.dev/apt/termux-glibc";
 pub const PRESETS: &[(&str, &str)] = &[
-    ("dash", "POSIX /bin/sh shell required by Termux wrapper scripts (opencode, git)"),
-    ("ca-certificates", "Mozilla TLS root CA bundle for HTTPS/git/curl"),
+    (
+        "dash",
+        "POSIX /bin/sh shell required by Termux wrapper scripts (opencode, git)",
+    ),
+    (
+        "ca-certificates",
+        "Mozilla TLS root CA bundle for HTTPS/git/curl",
+    ),
     ("git", "Distributed version control for parallel worktrees"),
     ("ripgrep", "Fast regex code search engine (rg)"),
     ("bash", "GNU Bourne-Again shell"),
-    ("opencode", "OpenCode CLI & ACP v1 coding agent (Bun + ripgrep)"),
-    ("glibc", "GNU C Library + ld-linux-aarch64.so.1 for Native Claude Code"),
+    (
+        "opencode",
+        "OpenCode CLI & ACP v1 coding agent (Bun + ripgrep)",
+    ),
+    (
+        "glibc",
+        "GNU C Library + ld-linux-aarch64.so.1 for Native Claude Code",
+    ),
     ("nodejs", "Node.js JavaScript runtime for MCP/tooling"),
     ("nodejs-lts", "Node.js 24 LTS native Bionic runtime"),
     ("python", "Python 3 interpreter"),
     ("uv", "Fast Rust Python package installer"),
     ("bun", "Fast JavaScript/TypeScript runtime"),
     ("openssh", "SSH client for optional remote host sessions"),
-    ("clang", "C/C++ compiler (clang + cc) for building native code on-device"),
-    ("npm", "Node package manager (uses installed nodejs-lts/nodejs)"),
+    (
+        "clang",
+        "C/C++ compiler (clang + cc) for building native code on-device",
+    ),
+    (
+        "npm",
+        "Node package manager (uses installed nodejs-lts/nodejs)",
+    ),
     ("jq", "Command-line JSON processor"),
     ("make", "GNU Make build tool"),
     ("sqlite", "SQLite database CLI (sqlite3)"),
     ("wget", "File downloader (HTTP/HTTPS/FTP)"),
     ("ffmpeg", "Audio/video converter and processor (large)"),
-    ("cloudflared", "Cloudflare Tunnel daemon (quick tunnels + named tunnels)"),
+    (
+        "cloudflared",
+        "Cloudflare Tunnel daemon (quick tunnels + named tunnels)",
+    ),
 ];
 
 /// Termux's clang package may not ship a `cc` driver name. After clang is
@@ -52,6 +73,87 @@ pub fn ensure_cc_symlink(prefix: &Path) -> Result<bool> {
     #[cfg(not(unix))]
     std::fs::copy(&clang, &cc)?;
     Ok(true)
+}
+
+/// Payload files that must exist and be non-empty for a package to count
+/// as installed. A record in installed.json alone is not proof: Kyra's
+/// phone had cloudflared recorded while the binary was 0 bytes/missing,
+/// so install said "already installed" and installed nothing (v1.4.13).
+/// Any one candidate present and non-empty counts (symlinks followed).
+fn package_payload_candidates(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "dash" => &["bin/dash"],
+        "ca-certificates" => &["etc/tls/cert.pem"],
+        "git" => &["bin/git"],
+        "ripgrep" => &["bin/rg"],
+        "bash" => &["bin/bash.real", "bin/bash"],
+        "opencode" => &["bin/opencode"],
+        "glibc" => &["glibc/lib/ld-linux-aarch64.so.1"],
+        "nodejs" | "nodejs-lts" => &["bin/node"],
+        "python" => &["bin/python3", "bin/python"],
+        "uv" => &["bin/uv"],
+        "bun" => &["bin/bun"],
+        "openssh" => &["bin/ssh"],
+        "clang" => &["bin/clang"],
+        "npm" => &["bin/npm"],
+        "jq" => &["bin/jq"],
+        "make" => &["bin/make"],
+        "sqlite" => &["bin/sqlite3"],
+        "wget" => &["bin/wget"],
+        "ffmpeg" => &["bin/ffmpeg"],
+        "cloudflared" => &["bin/cloudflared"],
+        _ => return None,
+    })
+}
+
+/// Whether a recorded package's payload is really on disk. `None` means
+/// no known payload to check (library/dependency packages): trust the
+/// record. Known payloads must exist and be >0 bytes.
+pub fn package_payload_ok(prefix: &Path, name: &str) -> Option<bool> {
+    if name == "bash" {
+        // bin/bash is our shim script once installed (always >0, proves
+        // nothing); the real payload is bash.real, or a freshly
+        // extracted bash ELF not yet moved aside by ensure_bash_shim.
+        let real_ok = std::fs::metadata(prefix.join("bin/bash.real"))
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false);
+        let fresh_elf = std::fs::read(prefix.join("bin/bash"))
+            .map(|b| b.len() > 4 && b[..4] == [0x7f, b'E', b'L', b'F'])
+            .unwrap_or(false);
+        return Some(real_ok || fresh_elf);
+    }
+    if let Some(candidates) = package_payload_candidates(name) {
+        return Some(candidates.iter().any(|rel| {
+            std::fs::metadata(prefix.join(rel))
+                .map(|m| m.is_file() && m.len() > 0)
+                .unwrap_or(false)
+        }));
+    }
+    // Unknown package: a 0-byte bin/<name> is still proof of a broken
+    // install; absence proves nothing (libraries ship no binary).
+    match std::fs::metadata(prefix.join("bin").join(name)) {
+        Ok(m) if m.is_file() => Some(m.len() > 0),
+        _ => None,
+    }
+}
+
+/// Split recorded installs into (verified set, broken names). Broken =
+/// recorded but payload missing/0 bytes; those must reinstall for real.
+pub fn verified_installed_set(
+    prefix: &Path,
+    installed: &[InstalledPackage],
+) -> (HashSet<String>, Vec<String>) {
+    let mut ok = HashSet::new();
+    let mut broken = Vec::new();
+    for item in installed {
+        match package_payload_ok(prefix, &item.package) {
+            Some(false) => broken.push(item.package.clone()),
+            _ => {
+                ok.insert(item.package.clone());
+            }
+        }
+    }
+    (ok, broken)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -204,7 +306,10 @@ pub fn resolve_dependencies(
         // alternative present in the index.
         if name.contains('|') {
             let alts: Vec<&str> = name.split('|').collect();
-            if alts.iter().any(|a| installed.contains(*a) || visited.contains(*a)) {
+            if alts
+                .iter()
+                .any(|a| installed.contains(*a) || visited.contains(*a))
+            {
                 return Ok(());
             }
             if let Some(first) = alts.iter().find(|a| index.contains_key(**a)) {
@@ -220,7 +325,9 @@ pub fn resolve_dependencies(
         }
         let Some(rec) = index.get(name) else {
             if is_root {
-                return Err(anyhow!("package `{name}` not found in index (try `pkg update`)"));
+                return Err(anyhow!(
+                    "package `{name}` not found in index (try `pkg update`)"
+                ));
             }
             return Ok(()); // Skip missing virtual/optional transitive deps
         };
@@ -235,7 +342,15 @@ pub fn resolve_dependencies(
     }
 
     for name in requested {
-        dfs(name, index, installed, &mut visiting, &mut visited, &mut order, true)?;
+        dfs(
+            name,
+            index,
+            installed,
+            &mut visiting,
+            &mut visited,
+            &mut order,
+            true,
+        )?;
     }
 
     Ok(order)
@@ -347,18 +462,16 @@ pub fn bootstrap_prefix(prefix: &Path, target_pkg: &str) -> Result<()> {
 /// Extracts a `.deb` archive (`ar` -> `data.tar.{xz,gz,zst}`) into `prefix` with
 /// path remapping (`./data/data/com.termux/files/usr/...` -> `$PREFIX/...`) and
 /// on-the-fly prefix rewriting (see `prefix::rewrite_file_bytes`).
-pub fn extract_deb_bytes(
-    deb_bytes: &[u8],
-    prefix: &Path,
-    target_pkg: &str,
-) -> Result<usize> {
+pub fn extract_deb_bytes(deb_bytes: &[u8], prefix: &Path, target_pkg: &str) -> Result<usize> {
     let mut archive = ar::Archive::new(Cursor::new(deb_bytes));
     let mut data_entry_name = String::new();
     let mut data_bytes = Vec::new();
 
     while let Some(entry_res) = archive.next_entry() {
         let mut entry = entry_res.context("read ar entry in .deb")?;
-        let name = String::from_utf8_lossy(entry.header().identifier()).trim().to_string();
+        let name = String::from_utf8_lossy(entry.header().identifier())
+            .trim()
+            .to_string();
         if name.starts_with("data.tar") {
             data_entry_name = name;
             entry.read_to_end(&mut data_bytes)?;
@@ -373,7 +486,8 @@ pub fn extract_deb_bytes(
     let tar_bytes: Vec<u8> = if data_entry_name.ends_with(".gz") {
         let mut dec = GzDecoder::new(Cursor::new(&data_bytes));
         let mut out = Vec::new();
-        dec.read_to_end(&mut out).context("decompress data.tar.gz")?;
+        dec.read_to_end(&mut out)
+            .context("decompress data.tar.gz")?;
         out
     } else if data_entry_name.ends_with(".xz") {
         let mut out = Vec::new();
@@ -384,12 +498,15 @@ pub fn extract_deb_bytes(
         let mut dec = ruzstd::StreamingDecoder::new(Cursor::new(&data_bytes))
             .map_err(|e| anyhow!("init zstd decoder: {e}"))?;
         let mut out = Vec::new();
-        dec.read_to_end(&mut out).context("decompress data.tar.zst")?;
+        dec.read_to_end(&mut out)
+            .context("decompress data.tar.zst")?;
         out
     } else if data_entry_name.ends_with(".tar") {
         data_bytes
     } else {
-        return Err(anyhow!("unsupported .deb data archive format: {data_entry_name}"));
+        return Err(anyhow!(
+            "unsupported .deb data archive format: {data_entry_name}"
+        ));
     };
 
     let mut tar_archive = tar::Archive::new(Cursor::new(&tar_bytes));
@@ -458,7 +575,8 @@ pub fn extract_deb_bytes(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode & 0o7777));
+                let _ =
+                    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode & 0o7777));
             }
             extracted_files += 1;
         }
@@ -551,7 +669,10 @@ impl PkgManager {
             .await
             .with_context(|| format!("fetch {url}"))?;
         if !resp.status().is_success() {
-            return Err(anyhow!("APT index returned HTTP {} for {url}", resp.status()));
+            return Err(anyhow!(
+                "APT index returned HTTP {} for {url}",
+                resp.status()
+            ));
         }
         let gz_bytes = resp.bytes().await?;
         if gz_bytes.is_empty() {
@@ -561,7 +682,9 @@ impl PkgManager {
         }
         let mut decoder = GzDecoder::new(Cursor::new(&gz_bytes));
         let mut text = String::new();
-        decoder.read_to_string(&mut text).context("gunzip Packages.gz")?;
+        decoder
+            .read_to_string(&mut text)
+            .context("gunzip Packages.gz")?;
         if parse_packages_index(&text).is_empty() {
             return Err(anyhow!(
                 "APT index parsed to 0 packages; keeping the previous index"
@@ -649,6 +772,16 @@ impl PkgManager {
             .unwrap_or_default()
     }
 
+    /// Recorded installs whose payload is verified on disk (catalog UI
+    /// must not show a 0-byte/missing binary as installed).
+    pub fn verified_installed(&self) -> Vec<InstalledPackage> {
+        let list = self.list_installed();
+        let (ok, _) = verified_installed_set(&self.prefix, &list);
+        list.into_iter()
+            .filter(|i| ok.contains(&i.package))
+            .collect()
+    }
+
     fn save_installed(&self, items: &[InstalledPackage]) -> Result<()> {
         std::fs::create_dir_all(self.state_dir())?;
         let json = serde_json::to_string_pretty(items)?;
@@ -661,9 +794,7 @@ impl PkgManager {
         F: FnMut(String) + Send,
     {
         bootstrap_prefix(&self.prefix, &self.target_pkg)?;
-        let needs_glibc_index = names
-            .iter()
-            .any(|n| n == "glibc" || n.ends_with("-glibc"))
+        let needs_glibc_index = names.iter().any(|n| n == "glibc" || n.ends_with("-glibc"))
             && !self.glibc_index_path().exists();
         if !self.index_path().exists() || needs_glibc_index {
             on_log("Refreshing Termux package index (main + glibc)...".to_string());
@@ -673,8 +804,15 @@ impl PkgManager {
 
         let index = self.load_index_map()?;
         let mut installed_list = self.list_installed();
-        let installed_set: HashSet<String> =
-            installed_list.iter().map(|i| i.package.clone()).collect();
+        // A record alone is not installed: payload must exist and be
+        // >0 bytes, otherwise reinstall for real instead of reporting
+        // "already installed" over a missing/0-byte binary.
+        let (installed_set, broken) = verified_installed_set(&self.prefix, &installed_list);
+        for name in &broken {
+            on_log(format!(
+                "{name} is recorded as installed but its binary is missing or 0 bytes; reinstalling."
+            ));
+        }
 
         let mut effective_names: Vec<String> = Vec::new();
         for essential in ["dash", "ca-certificates"] {
@@ -700,7 +838,10 @@ impl PkgManager {
         on_log(format!(
             "Installing {} package(s): {}",
             plan.len(),
-            plan.iter().map(|p| p.package.as_str()).collect::<Vec<_>>().join(", ")
+            plan.iter()
+                .map(|p| p.package.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
 
         // Download up to 4 .deb packages concurrently.
@@ -756,7 +897,10 @@ impl PkgManager {
         let mut downloaded: HashMap<String, Vec<u8>> = HashMap::new();
         for t in tasks {
             let (name, bytes) = t.await.context("download task join")??;
-            on_log(format!("Downloaded & verified {name} ({} KB)", bytes.len() / 1024));
+            on_log(format!(
+                "Downloaded & verified {name} ({} KB)",
+                bytes.len() / 1024
+            ));
             downloaded.insert(name, bytes);
         }
 
@@ -774,16 +918,14 @@ impl PkgManager {
                     rec.package
                 ));
             }
-            // If the package ships bin/<name>, it must not be a 0-byte stub.
-            let bin_path = self.prefix.join("bin").join(&rec.package);
-            if let Ok(meta) = std::fs::metadata(&bin_path) {
-                if meta.is_file() && meta.len() == 0 {
-                    return Err(anyhow!(
-                        "installed {} but {} is 0 bytes; package not recorded as installed, reinstall it",
-                        rec.package,
-                        bin_path.display()
-                    ));
-                }
+            // Known payload must be on disk and non-empty afterwards;
+            // never record a missing/0-byte binary as installed.
+            if package_payload_ok(&self.prefix, &rec.package) == Some(false) {
+                return Err(anyhow!(
+                    "installed {} but its binary is missing or 0 bytes under {}; package not recorded as installed, reinstall it",
+                    rec.package,
+                    self.prefix.join("bin").display()
+                ));
             }
             on_log(format!(
                 "Installed {} {} ({count} entries, prefix rewritten)",
@@ -887,7 +1029,9 @@ Description: Cycle test
             let mut builder = tar::Builder::new(&mut tar_buf);
             let payload = b"#!/data/data/com.termux/files/usr/bin/sh\necho ok\n";
             let mut header = tar::Header::new_gnu();
-            header.set_path("data/data/com.termux/files/usr/bin/demo").unwrap();
+            header
+                .set_path("data/data/com.termux/files/usr/bin/demo")
+                .unwrap();
             header.set_size(payload.len() as u64);
             header.set_mode(0o755);
             header.set_cksum();
@@ -917,8 +1061,19 @@ Description: Cycle test
 
     #[test]
     fn common_tool_presets_present() {
-        for name in ["npm", "jq", "make", "sqlite", "wget", "ffmpeg", "cloudflared"] {
-            assert!(PRESETS.iter().any(|(n, _)| *n == name), "missing preset {name}");
+        for name in [
+            "npm",
+            "jq",
+            "make",
+            "sqlite",
+            "wget",
+            "ffmpeg",
+            "cloudflared",
+        ] {
+            assert!(
+                PRESETS.iter().any(|(n, _)| *n == name),
+                "missing preset {name}"
+            );
         }
     }
 
@@ -938,6 +1093,51 @@ Description: Cycle test
         let order = resolve_dependencies(&map, &["npm".into()], &HashSet::new()).unwrap();
         let names: Vec<_> = order.iter().map(|r| r.package.as_str()).collect();
         assert_eq!(names, vec!["nodejs", "npm"]);
+    }
+
+    #[test]
+    fn recorded_but_missing_or_zero_binary_is_not_installed() {
+        // Kyra's cloudflared: recorded, binary 0 bytes -> broken, must
+        // reinstall; missing binary likewise; real binary verified;
+        // library package without known payload trusts the record.
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("cloudflared"), b"").unwrap();
+        std::fs::write(bin.join("jq"), b"fake-jq").unwrap();
+        let rec = |name: &str| InstalledPackage {
+            package: name.into(),
+            version: "1".into(),
+            files_count: 1,
+            installed_at: "0".into(),
+        };
+        let list = vec![rec("cloudflared"), rec("ffmpeg"), rec("jq"), rec("libc++")];
+        let (ok, broken) = verified_installed_set(dir.path(), &list);
+        assert_eq!(
+            broken,
+            vec!["cloudflared".to_string(), "ffmpeg".to_string()]
+        );
+        assert!(ok.contains("jq") && ok.contains("libc++"));
+        assert_eq!(package_payload_ok(dir.path(), "cloudflared"), Some(false));
+        std::fs::write(bin.join("cloudflared"), b"fake-cloudflared").unwrap();
+        assert_eq!(package_payload_ok(dir.path(), "cloudflared"), Some(true));
+        // Resolver with the verified set plans a real reinstall.
+        let index_text = "Package: cloudflared\nVersion: 1\nFilename: pool/c.deb\nSize: 1\nSHA256: aa\nDescription: tunnel\n";
+        let recs = parse_packages_index(index_text);
+        let map: HashMap<_, _> = recs.into_iter().map(|r| (r.package.clone(), r)).collect();
+        let (ok2, _) = verified_installed_set(dir.path(), &[rec("cloudflared")]);
+        assert!(resolve_dependencies(&map, &["cloudflared".into()], &ok2)
+            .unwrap()
+            .is_empty());
+        std::fs::write(bin.join("cloudflared"), b"").unwrap();
+        let (ok3, broken3) = verified_installed_set(dir.path(), &[rec("cloudflared")]);
+        assert_eq!(broken3.len(), 1);
+        assert_eq!(
+            resolve_dependencies(&map, &["cloudflared".into()], &ok3)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

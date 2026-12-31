@@ -38,6 +38,7 @@ import {
   ResolvedTheme,
   Session,
   syncHostTheme,
+  Team,
   ThemePreference,
   Worktree,
   WsMessage,
@@ -158,6 +159,7 @@ export const App: React.FC = () => {
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [worktrees, setWorktrees] = useState<Worktree[]>([]);
   const [sessions, setSessions] = useState<Session[]>([]);
+  const [teams, setTeams] = useState<Team[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [events, setEvents] = useState<CanonicalEvent[]>([]);
   const [streamBuffers, setStreamBuffers] = useState<Record<string, StreamBuffer>>({});
@@ -556,6 +558,14 @@ export const App: React.FC = () => {
     () => projects.find((p) => p.id === activeProjectId) || null,
     [projects, activeProjectId]
   );
+
+  useEffect(() => {
+    if (!activeProjectId) {
+      setTeams([]);
+      return;
+    }
+    api.listTeams(activeProjectId).then(setTeams).catch(() => {});
+  }, [activeProjectId, sessions.length]);
 
   const activeSession = useMemo(
     () => sessions.find((s) => s.id === activeSessionId) || null,
@@ -1562,6 +1572,16 @@ export const App: React.FC = () => {
           onResolveApproval={handleResolveApproval}
           onOpenSettings={() => openSettings("engines")}
           hasUpdate={!!(otaCheck?.web_update_available || otaCheck?.app_update_available)}
+          teams={teams}
+          onStopTeam={async (teamId) => {
+            try {
+              const team = await api.stopTeam(teamId);
+              setTeams((prev) => prev.map((t) => (t.id === team.id ? team : t)));
+              notify(`Team "${team.title}" stopped (${team.members.length} sessions).`);
+            } catch (e: unknown) {
+              notify(e instanceof Error ? e.message : "Failed stopping team");
+            }
+          }}
         />
       </div>
 
@@ -2091,6 +2111,26 @@ export const App: React.FC = () => {
           nativeCodexInstalled={nativeCodexInstalled}
           opencodeAvailable={!!daemonInfo?.opencode_available}
           onClose={() => setShowNewSession(false)}
+          onCreateTeam={async (payload) => {
+            const team = await api.createTeam(payload);
+            setTeams((prev) => [team, ...prev.filter((t) => t.id !== team.id)]);
+            if (activeProjectId) {
+              const [sess, wts] = await Promise.all([
+                api.listSessions(activeProjectId),
+                api.listWorktrees(activeProjectId),
+              ]);
+              setSessions(dedupeSessions(sess));
+              setWorktrees(wts);
+            }
+            const first = team.members[0];
+            if (first) handleSelectSession(first.session_id);
+            notify(
+              team.warning
+                ? `Team "${team.title}" started. ${team.warning}`
+                : `Team "${team.title}" started (${team.members.length} engines).`
+            );
+            return team;
+          }}
           onCreate={async (payload) => {
             const s = await api.createSession(payload);
             setSessions((prev) => upsertSession(prev, s));
