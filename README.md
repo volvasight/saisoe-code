@@ -5,211 +5,381 @@
 [![Platform](https://img.shields.io/badge/platform-Android%20ARM64-2ea44f)](https://github.com/volvasight/saisoe-code/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](LICENSE-MIT)
 
-> **SaIsoE Code** is a fork based on **Prabu Code** v1.3.1
-> ([suhendararyadi/prabu-code](https://github.com/suhendararyadi/prabu-code)),
-> rebranded (package `id.volvasight.saisoecode`, own icon, `.saisoe` context
-> board, `saisoe-ctl` MCP, `SAISOE_*` environment, OTA from this fork) and
-> extended with a one-time **9router preset**. Original copyright and the
-> MIT/Apache-2.0 license texts are kept unchanged; see [License](#license).
+**SaIsoE Code** adalah lingkungan pengembangan multi-agen untuk Android
+ARM64 yang menjalankan CLI coding agent resmi langsung di ponsel atau
+tablet — tanpa PRoot, tanpa emulasi container, dan tanpa bergantung pada
+Termux.
 
-**SaIsoE Code** is a native Android ARM64 Multi-Agent Development Environment (ADE) that runs official coding agent CLIs directly on your phone or tablet — **zero PRoot, zero container emulation, zero Termux dependency**.
+Lima engine dapat dipasang dan dijalankan dari satu aplikasi: **Claude
+Code**, **Codex CLI**, **AGY CLI**, **OpenCode**, dan **Muse Code**.
+Engine dapat diarahkan ke **9router** melalui preset satu kali isi, dengan
+**NVIDIA NIM** sebagai cadangan multi-key. Tersedia pula mode tim
+multi-engine, browser agent bawaan, konektor GitHub dan Cloudflare, MCP dan
+skill bersama, serta pembaruan OTA dari GitHub Releases.
 
-Orchestrate **5 native Android ARM64 coding agent CLIs** — **Claude Code**, **OpenCode**, **AGY CLI**, **Codex CLI**, and **Muse Code** — plus Direct API models and remote SSH hosts inside a calm, mobile-first workspace with connected sessions, Git worktree isolation, an integrated terminal, and automatic Hybrid 2-Tier OTA updates.
-
----
-
-## Highlights
-
-- **100% Native Android ARM64 Runtime** — Runs Rust binaries directly on Android Bionic (compiled with 16 KB page alignment for Android 15/16), static ARM64 musl binaries, native Bionic Node.js 24 LTS & Python 3.14 + `uv`, plus a native `glibc` loader for unmodified Linux ARM64 CLIs. No PRoot overhead.
-- **5 Unified Native Engines** — Install, filter, update, and launch all 5 CLI engines alongside BYOK **Direct API** providers and **Remote SSH Hosts** from a single `Engines` tab.
-- **Connected Multi-Agent Sessions** — Hand off context, decisions, and git diffs between any of the 12 agents, spawn parallel child workers in isolated Git worktrees, inspect a shared Markdown Context Board (`.saisoe/context/{PLAN,DECISIONS,BOARD}.md`), and coordinate agents via the built-in `saisoe-ctl` MCP server (9 tools).
-- **Mobile-First Agent UI & Power Composer** — Calm monochrome design with `Dark`, `Light`, and `System` themes, edge-swipe navigation drawer, single-row header, grouped/humanized tool activity timeline, `@file` mentions, `/` slash commands, image attachments, native voice dictation, lightweight syntax highlighting, Android native Back-button integration, global `Ctrl/Cmd+K` Command Palette, and a 1-tap toggle (or side-by-side Split View on tablets) to an interactive `@xterm/xterm` terminal with soft modifier keys (`Esc`, `Tab`, `S-Tab`, `Ctrl`, `Alt`, arrows, `^C`, `^D`).
-- **Git, PR, Issues & Live Preview** — Full worktree Git inspector (stage/unstage, discard, branch switch/create, pull/push/merge, offline Conventional Commit draft, inline PR creation, batch diff review, GitHub Issues tab with **Work on Issue**), plus an embedded loopback Live Preview proxy with auto-discovered dev servers and **Design Mode** visual element picking.
-- **Automatic Hybrid 2-Tier OTA Updates** — Out of the box, installs check [`volvasight/saisoe-code`](https://github.com/volvasight/saisoe-code/releases/latest) automatically:
-  - **Web Hot-OTA** (~215 KB `.tar.gz`): SHA-256 verified, atomically swapped with automatic rollback backup, zero Android install prompt.
-  - **In-App APK Updater**: SHA-256 verified download served via a pure-platform `ApkFileProvider` to trigger Android's 1-tap in-place update without losing sessions or installed engines.
+> SaIsoE Code adalah fork dari **Prabu Code** v1.3.1
+> ([suhendararyadi/prabu-code](https://github.com/suhendararyadi/prabu-code))
+> yang diganti nama dan dikembangkan lebih lanjut (package
+> `id.volvasight.saisoecode`, ikon sendiri, context board `.saisoe`, MCP
+> `saisoe-ctl`, environment `SAISOE_*`, OTA dari fork ini). Kredit Prabu
+> Code serta teks lisensi MIT/Apache-2.0 asli dipertahankan; lihat
+> [Lisensi](#lisensi).
 
 ---
 
-## Supported Native Engines (5)
+## Unduh dan pasang
 
-| Engine | Kind | Runtime | Chat Protocol | TUI Command |
-| --- | --- | --- | --- | --- |
-| **Claude Code** | `claude_bridge` | Native `glibc` | `stream-json` | `claude` |
-| **OpenCode** | `open_code_acp` | Bionic pkg | ACP v1 | `opencode` |
-| **AGY CLI** | `agy_cli` | Standalone Bionic | ACP v1 | `agy` |
-| **Codex CLI** | `codex_cli` | Static musl | `exec --json` | `codex` |
-| **Muse Code** | `muse_code_cli` | Static (large download) | `exec --json` | `muse` |
+1. Unduh APK ARM64 terbaru dari
+   [**GitHub Releases**](https://github.com/volvasight/saisoe-code/releases/latest)
+   (`SaIsoECode-vX.Y.Z-arm64.apk`).
+2. Syarat: **Android 9.0+ (API 28+)** pada perangkat **ARM64
+   (`arm64-v8a`)**. APK dipasang secara sideload; izinkan pemasangan dari
+   sumber tersebut bila Android memintanya.
+3. Buka **Settings → Engines** untuk memasang engine yang ingin dipakai.
+   Binary engine diunduh dari sumber resminya dengan verifikasi checksum dan
+   tidak dibundel di dalam APK. Muse Code berukuran ratusan MB.
+4. Pembaruan berikutnya tersedia dari dalam aplikasi (OTA, lihat
+   [Pembaruan](#pembaruan-ota)) dan menimpa instalasi lama tanpa
+   menghilangkan sesi, engine, atau pengaturan.
 
----
-
-## Download & Install
-
-1. Grab the latest signed ARM64 APK from [**GitHub Releases**](https://github.com/volvasight/saisoe-code/releases/latest) (`SaIsoECode-vX.Y.Z-arm64.apk`).
-2. Requires **Android 9.0+ (API 28+)** on an **ARM64 (`arm64-v8a`)** device.
-3. Open **Settings → Engines** to install whichever native CLI engines you use (all official binaries are downloaded directly from upstream with checksum verification — never bundled or patched).
-4. **Auto-updates** are enabled by default and point to `volvasight/saisoe-code`. You can override the feed URL (e.g., to your own fork or self-hosted `manifest.json`) or disable auto-check in **Settings → System → Updates**.
-
-> **Note:** For reliable background sessions while switching apps, set Android's battery setting for SaIsoE Code to **Unrestricted**.
+Agar sesi latar tetap berjalan saat berpindah aplikasi, atur baterai
+SaIsoE Code ke **Tidak dibatasi** (Unrestricted) di pengaturan Android.
 
 ---
 
-## Architecture
+## Engine
 
-| Component | Path | Purpose |
+| Engine | Runtime | Protokol chat | Perintah TUI |
+| --- | --- | --- | --- |
+| **Claude Code** | Native `glibc` | `stream-json` | `claude` |
+| **Codex CLI** | Static musl | `exec --json` | `codex` |
+| **AGY CLI** | Standalone Bionic | ACP v1 | `agy` |
+| **OpenCode** | Bionic pkg | ACP v1 | `opencode` |
+| **Muse Code** | Static (unduhan besar) | `exec --json` | `muse` |
+
+Selain engine CLI, tersedia provider **Direct API** dan host **Remote SSH**
+dari tab Engines yang sama.
+
+### Tim multi-engine
+
+Satu proyek dapat digarap beberapa engine sekaligus. Pada **New Session →
+Team**, pilih engine yang ikut, isi brief satu kali, dan tentukan wilayah
+kerja tiap engine bila perlu. Setiap engine mendapat sesi terhubung serta
+worktree dan branch Git sendiri (`saisoe/team-<id>-<engine>`), menerima
+brief, daftar pembagian wilayah, dan aturan untuk tidak mengedit wilayah
+engine lain. Papan bersama `TEAM.md` di context board memuat brief,
+pembagian, dan session/branch tiap anggota. Tombol **Stop team**
+menghentikan semua sesi anggota; sesi dan worktree tetap tersimpan untuk
+ditinjau. Batas worker paralel yang diatur di aplikasi tetap dihormati, dan
+memilih lebih dari dua engine memunculkan peringatan RAM.
+
+---
+
+## Models: 9router dan NVIDIA NIM
+
+Tab **Settings → Models** menampung pengaturan model:
+
+- **Scan models** — setelah alamat dan key diisi, daftar model yang
+  tersedia dapat dipindai dari server dan dipilih dari daftar yang bisa
+  dicari, tanpa mengetik nama model manual. Mengetik manual tetap bisa.
+- **Preset 9router** — isi alamat 9router (localhost atau host Tailscale,
+  dengan atau tanpa `/v1`; akhiran endpoint seperti `/v1/messages`
+  dinormalkan, awalan reverse-proxy dipertahankan), API key 9router milik
+  sendiri, dan model/combo bawaan yang mendukung tool calling. Preset
+  mengarahkan Claude Code, Codex, OpenCode, AGY, Muse Code, dan Direct
+  API ke 9router tersebut.
+- **NVIDIA NIM (backup 9router)** — menerima banyak key `nvapi-` (satu per
+  baris) dan satu model NIM hosted. Bila terisi, engine preset (Claude
+  Code, Codex, OpenCode, Muse Code, Direct API) melewati proxy daemon
+  yang mencoba 9router lebih dulu, lalu beralih ke NVIDIA NIM saat 429/5xx
+  atau koneksi gagal, dengan rotasi key round-robin dan cooldown 60 detik
+  untuk key yang terkena rate limit. Format Anthropic Messages dan OpenAI
+  Responses diterjemahkan ke Chat Completions dan sebaliknya, termasuk
+  streaming dan tool call. AGY tidak melewati proxy ini.
+
+Key disimpan di AndroidKeyStore dan hanya diberikan ke proses engine yang
+bersangkutan; berkas konfigurasi engine mereferensikan nama environment
+variable, bukan berisi key. Konfigurasi yang sudah ada digabungkan, bukan
+ditimpa membabi buta; berkas yang tidak dapat diurai dibiarkan dan
+dilaporkan. Mengosongkan preset hanya menghapus entri milik preset itu.
+
+Catatan kejujuran: jalur AGY melalui 9router dan cadangan NVIDIA NIM belum
+terbukti ujung ke ujung di perangkat nyata; keduanya ditandai apa adanya di
+aplikasi.
+
+---
+
+## MCP dan Skills
+
+**Settings → MCP** — tambahkan server MCP satu kali, stdio
+(command/args/env) atau HTTP/SSE (URL/headers), uji koneksinya dari daemon
+(initialize + tools/list), lalu server tersebut digabungkan ke konfigurasi
+Claude Code, Codex, OpenCode, dan AGY dengan mempertahankan entri milik
+pengguna. Nilai env/header rahasia disimpan di AndroidKeyStore dan
+direferensikan dengan nama. Preset satu klik tersedia untuk Context7,
+GitHub, Tavily, Fetch, Sequential Thinking, Memory, SQLite, dan browser
+bawaan SaIsoE. Format MCP Muse Code belum terbukti dan ditandai belum
+didukung; format AGY belum terbukti di perangkat nyata.
+
+**Settings → Skills** — pasang skill satu kali dari URL GitHub, berkas zip,
+atau folder di ponsel, termasuk repositori yang berisi banyak skill
+sekaligus. Skill disimpan terpusat (`~/.saisoe/skills`), divalidasi
+(`SKILL.md` wajib; symlink keluar, path traversal, dan pohon berkas
+kelewat besar ditolak; script skill tidak pernah dijalankan), lalu disebar
+ke folder skill Claude Code, Codex, dan OpenCode. Folder skill AGY dan
+Muse belum terbukti. Menonaktifkan atau menghapus skill memperbarui semua
+engine, dan folder yang diletakkan sendiri tidak pernah ditimpa.
+
+Skill **ponytail** dan **caveman** (29 skill) sudah termasuk sebagai
+bawaan: terpasang aktif sejak pertama kali, dapat dinonaktifkan, dan dapat
+dipulihkan dari tombol **Restore bundled skills**. Sumber, commit, dan
+lisensinya tercatat di [`third_party/NOTICE.md`](third_party/NOTICE.md).
+
+---
+
+## Packages
+
+**Settings → Packages** menyediakan preset perkakas yang dipasang ke prefix
+aplikasi, antara lain clang, npm, jq, make, sqlite, wget, ffmpeg,
+**cloudflared**, dan **wrangler**. Versi dan ukuran ditampilkan dari index
+paket. Unduhan yang kosong, terpotong, atau tidak cocok ukurannya menjadi
+error yang jelas, bukan tercatat terpasang; paket yang tercatat tetapi
+binary-nya hilang atau nol byte akan dipasang ulang.
+
+Wrangler dipasang melalui npm dengan wrapper yang menjalankan binary glibc
+pendampingnya (workerd/esbuild) melalui loader prefix, dan token dari
+konektor Cloudflare membuatnya dapat dipakai tanpa login browser.
+`wrangler deploy` adalah jalur yang didukung; `wrangler dev` bersifat
+best-effort karena workerd bawaan dapat crash pada sebagian kernel
+Android.
+
+---
+
+## Browser agent
+
+Browser bawaan memakai WebView Android dengan profil dan cookie sendiri.
+Engine dapat membuka situs, membaca teks dan tautan, mengeklik, mengisi
+formulir, menjalankan JavaScript, dan mengambil screenshot PNG ke workspace
+melalui tool `browser_*` pada MCP `saisoe-ctl`, yang tersedia untuk semua
+engine. Engine diinstruksikan memakai browser bawaan lebih dulu; browser
+eksternal hanya bila diminta pengguna atau browser bawaan gagal.
+
+Ikon Globe di header dan tab **Settings → Browser** membuka halaman agent
+yang sama, lengkap dengan kolom URL, Go, dan Stop untuk pengambilalihan
+manual. Tombol **Back** dan **Minimize** kembali ke aplikasi utama tanpa
+menutup halaman; membuka lagi menampilkan halaman yang sama persis. Hanya
+Stop yang benar-benar menutup. Hanya URL http/https yang diterima;
+`file://`, URL berisi kredensial, dan port daemon lokal ditolak. Karena
+berbasis WebView, situs yang memblokir WebView dapat gagal dibuka.
+
+---
+
+## Connectors
+
+Tab **Settings → Connectors** menampung token layanan yang dimasukkan satu
+kali dan dipakai bersama:
+
+- **GitHub** — personal access token, dengan tombol tes koneksi yang
+  menampilkan username. Token disuntikkan ke sesi sebagai
+  `GH_TOKEN`/`GITHUB_TOKEN` dan dibaca git credential helper, sehingga
+  clone/push HTTPS berjalan tanpa mengetik ulang.
+- **Cloudflare** — API token dan Account ID, dengan tes koneksi yang
+  menampilkan nama akun. Token disuntikkan sebagai
+  `CLOUDFLARE_API_TOKEN`/`CLOUDFLARE_ACCOUNT_ID` agar wrangler langsung
+  dapat dipakai.
+
+Setiap konektor memiliki **toggle akses per engine** (Claude, Codex, AGY,
+OpenCode, Muse) dan Terminal; bawaan semua menyala. Engine yang dimatikan
+tidak menerima token sama sekali. Perubahan toggle berlaku untuk sesi baru;
+sesi yang sudah berjalan tetap memegang token yang diterimanya saat mulai,
+jadi tutup dan buka sesi baru untuk menerapkan perubahan atau pencabutan.
+
+Token disimpan di vault AndroidKeyStore, tidak pernah ditampilkan lagi
+setelah disimpan, dan tidak ditulis ke berkas konfigurasi, `.gitconfig`,
+atau log. Menghapus konektor membersihkan vault-nya.
+
+---
+
+## Fitur lain
+
+- **Runtime native ARM64** — binary Rust langsung di Android Bionic
+  (penyelarasan halaman 16 KB untuk Android 15/16), binary musl statis,
+  Node.js 24 LTS dan Python 3.14 + `uv` native Bionic, serta loader
+  `glibc` untuk CLI Linux ARM64 tanpa modifikasi. Tanpa overhead PRoot.
+- **Sesi terhubung dan context board** — serah terima konteks, keputusan,
+  dan diff Git antar-engine, worker paralel di worktree Git terisolasi,
+  context board Markdown bersama
+  (`.saisoe/context/{PLAN,DECISIONS,BOARD}.md`), dan koordinasi melalui
+  MCP `saisoe-ctl` bawaan.
+- **UI mobile-first** — tema Dark/Light/System, drawer geser tepi, header
+  satu baris, linimasa aktivitas tool yang dikelompokkan, mention `@file`,
+  slash command `/`, lampiran gambar, dikte suara, tombol Back Android,
+  Command Palette `Ctrl/Cmd+K`, dan terminal `@xterm/xterm` interaktif
+  dengan tombol modifier lunak.
+- **Git, PR, Issues, dan Live Preview** — inspector worktree (stage/
+  unstage, discard, ganti/buat branch, pull/push/merge, draf commit
+  Conventional secara offline, pembuatan PR, tinjauan diff batch, tab
+  GitHub Issues dengan **Work on Issue**), serta proxy Live Preview
+  loopback dengan penemuan dev server otomatis dan Design Mode.
+
+## Pembaruan OTA
+
+Instalasi memeriksa
+[`volvasight/saisoe-code`](https://github.com/volvasight/saisoe-code/releases/latest)
+secara otomatis dalam dua tingkat:
+
+- **Web Hot-OTA** (`.tar.gz` sekitar 250 KB): terverifikasi SHA-256,
+  ditukar secara atomik dengan cadangan rollback otomatis, tanpa prompt
+  pemasangan Android.
+- **Pembaruan APK dalam aplikasi**: unduhan terverifikasi SHA-256 yang
+  memicu pembaruan di tempat satu ketukan tanpa menghilangkan sesi atau
+  engine terpasang.
+
+Feed dapat diganti (fork sendiri atau `manifest.json` self-hosted) atau
+pemeriksaan otomatis dimatikan di **Settings → System → Updates**.
+
+---
+
+## Keamanan
+
+Baca bagian ini sebelum memasang:
+
+- **SaIsoE Code bukan sandbox.** Engine berjalan dengan izin aplikasi yang
+  sama dan dapat mengakses berkas yang dapat diakses aplikasi. Profil izin
+  bawaan dan mode Full Auto menentukan seberapa bebas engine bertindak;
+  perlakukan kode asing dan prompt dari sumber tak dikenal dengan
+  hati-hati.
+- **Izin aplikasi luas**, termasuk akses berkas dan pemasangan paket,
+  karena aplikasi memasang engine dan perkakas. Pasang hanya APK dari
+  rilis resmi repositori ini.
+- **Token dan key** (9router, NVIDIA, MCP, konektor) disimpan di vault
+  AndroidKeyStore, tidak ditampilkan lagi setelah disimpan, dan hanya
+  disuntikkan ke proses engine yang diizinkan. Jangan membagikan token
+  kepada siapa pun; setiap pengguna memasukkan tokennya sendiri.
+- Daemon lokal hanya mendengarkan loopback (`127.0.0.1:45207`) dengan
+  penjagaan auth/CSRF. Browser agent menolak URL `file://`, kredensial di
+  URL, dan port daemon.
+
+Lihat [`SECURITY.md`](SECURITY.md) untuk pelaporan kerentanan dan model
+keamanan selengkapnya.
+
+## Lapor bug
+
+Buat issue di
+[github.com/volvasight/saisoe-code/issues](https://github.com/volvasight/saisoe-code/issues)
+dengan menyertakan:
+
+- Versi aplikasi (Settings → System) dan model perangkat serta versi
+  Android.
+- Engine dan langkah persis untuk mengulang masalah.
+- Screenshot atau teks error apa adanya. Sembunyikan token/key sebelum
+  membagikan tangkapan layar atau log.
+
+---
+
+## Arsitektur
+
+| Komponen | Path | Kegunaan |
 | --- | --- | --- |
-| Core DB, Git & Board | [`crates/saisoe-core`](crates/saisoe-core) | SQLite WAL store, Git worktree lifecycle (`diff`, `commit`, `merge`), shared Context Board |
-| Bionic-Safe PTY | [`crates/saisoe-pty`](crates/saisoe-pty) | Pure POSIX PTY manager (`posix_openpt`), 2 MiB scrollback buffer, OSC 7501 status detection |
-| Agent Drivers | [`crates/saisoe-agents`](crates/saisoe-agents) | ACP v1 stdio client, Claude stream-json driver, Codex JSONL driver, Direct LLM tool loop, SSH/TUI launcher |
-| Package & Binary Manager | [`crates/saisoe-box`](crates/saisoe-box) | Termux prefix rewriter (text/symlinks get the full package ID; see note below), dual-repo `.deb` installer, verified CLI downloaders |
-| MCP Orchestrator | [`crates/saisoe-mcp`](crates/saisoe-mcp) | `saisoe-ctl` MCP JSON-RPC 2.0 server & CLI exposing 9 inter-agent orchestration tools |
-| Local Daemon & OTA | [`crates/saisoe-daemon`](crates/saisoe-daemon) | Loopback Axum REST/WS daemon (`127.0.0.1:45207`), auth/CSRF guards, Hybrid 2-Tier OTA engine |
-| Mobile-First Web UI | [`web/`](web) | React 18, TypeScript, Vite, Vanilla CSS, `@xterm/xterm`, `react-markdown` |
-| Thin Android Shell | [`android/`](android) | Pure platform Java (zero AndroidX), ForegroundService, `AndroidKeyStore` vault, DNS sync, `ApkFileProvider` |
+| Core DB, Git & Board | [`crates/saisoe-core`](crates/saisoe-core) | Penyimpanan SQLite WAL, siklus worktree Git (`diff`, `commit`, `merge`), context board bersama |
+| PTY aman Bionic | [`crates/saisoe-pty`](crates/saisoe-pty) | Manajer PTY POSIX murni (`posix_openpt`), scrollback 2 MiB, deteksi status OSC 7501 |
+| Driver agen | [`crates/saisoe-agents`](crates/saisoe-agents) | Klien ACP v1 stdio, driver Claude stream-json, driver Codex JSONL, loop tool Direct LLM, peluncur SSH/TUI |
+| Manajer paket & binary | [`crates/saisoe-box`](crates/saisoe-box) | Penulis ulang prefix Termux, pemasang `.deb` dua repositori, pengunduh CLI terverifikasi |
+| Orkestrator MCP | [`crates/saisoe-mcp`](crates/saisoe-mcp) | Server dan CLI MCP JSON-RPC 2.0 `saisoe-ctl` untuk orkestrasi antar-agen dan browser |
+| Daemon lokal & OTA | [`crates/saisoe-daemon`](crates/saisoe-daemon) | Daemon REST/WS Axum loopback (`127.0.0.1:45207`), penjagaan auth/CSRF, mesin OTA dua tingkat |
+| Web UI mobile-first | [`web/`](web) | React 18, TypeScript, Vite, Vanilla CSS, `@xterm/xterm`, `react-markdown` |
+| Shell Android tipis | [`android/`](android) | Java platform murni (tanpa AndroidX), ForegroundService, vault `AndroidKeyStore`, sinkronisasi DNS, `ApkFileProvider` |
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full design deep dive.
+Lihat [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) untuk pembahasan
+desain selengkapnya.
 
----
+> **Catatan package ID:** paket Termux menanam path
+> `/data/data/com.termux/...`. Package ID `id.volvasight.saisoecode` lebih
+> panjang daripada ID upstream, sehingga berkas teks dan symlink ditulis
+> ulang dengan ID penuh, sedangkan binary mempertahankan string tertanamnya
+> dan menemukan library prefix melalui `LD_LIBRARY_PATH` atau loader
+> wrapper. Jalur startup shell yang tertanam dinetralkan agar tidak
+> menimbulkan error izin.
 
-## 9router Preset
+## Membangun dari sumber
 
-**Settings → Models → 9router**: fill in the 9router address (localhost or
-Tailscale host, with or without `/v1` — endpoint suffixes such as
-`/v1/messages` are canonicalised away, a reverse-proxy prefix is kept), your
-own 9router API key, and the default model/combo (it must support tool
-calling). The preset then drives:
+### Prasyarat
 
-| Engine | How |
-| --- | --- |
-| Claude Code | `ANTHROPIC_BASE_URL` = root, `ANTHROPIC_AUTH_TOKEN` = 9router key, `ANTHROPIC_API_KEY` cleared, `ANTHROPIC_MODEL` = combo |
-| Codex | `nine_router` provider in `~/.codex/config.toml`, `base_url` = root + `/v1`, `wire_api = "responses"`, key via `env_key` |
-| OpenCode | `@ai-sdk/openai-compatible` provider `nine-router`, `baseURL` = root + `/v1`, `apiKey` = `{env:NINEROUTER_API_KEY}` |
-| AGY | `modelProvider = "gemini"`, `GOOGLE_GEMINI_BASE_URL` = root, `GEMINI_API_KEY` = 9router key, custom model `gemini-api://<combo>` — **not yet proven end-to-end** |
-| Direct API | Provider **9router** in the provider picker |
+- **Rust** (stable) + target `aarch64-linux-android`
+  (`rustup target add aarch64-linux-android`)
+- **Node.js 22+** dan `npm`
+- **JDK 17** (kompilasi menargetkan bytecode Java 11)
+- **Android SDK** (`platforms;android-35`, `build-tools;35.0.0`) dan
+  **Android NDK** (atur `ANDROID_HOME` dan bila perlu `ANDROID_NDK_HOME`)
 
-The key lives in AndroidKeyStore and is handed only to those engines'
-processes; config files reference `NINEROUTER_API_KEY` instead of containing
-it, are merged with your existing config (other providers/settings are
-preserved; an unparseable file is left untouched and reported), and are
-written with `0600` permissions. Clearing the preset removes only its own
-entries.
-
-### NVIDIA NIM backup
-
-Settings → Models → **NVIDIA NIM (backup 9router)** takes many `nvapi-`
-keys (one per line) and a hosted NIM model. When set, the preset engines
-(Claude Code, Codex, OpenCode, Muse Code, Direct API) go through a daemon proxy that tries 9router first and falls
-back to NVIDIA NIM on 429/5xx or connection failure, rotating keys
-round-robin with a 60-second cooldown for rate-limited keys. Anthropic
-Messages and OpenAI Responses are translated to Chat Completions and back,
-including streaming and tool calls. NVIDIA keys never reach engine configs
-or environments. AGY is not proxied. Not yet tested on a phone.
-
-### MCP servers & skills (shared by every engine)
-
-**Settings → MCP**: add an MCP server once — stdio (command/args/env) or
-HTTP/SSE (URL/headers) — test it from the daemon (initialize + tools/list),
-and it is merged into Claude Code, Codex, OpenCode and AGY configs,
-preserving your own entries. Env/header values live in AndroidKeyStore and
-are referenced by name, not written in plain text where the engine supports
-references. Muse Code has no proven MCP config format yet and is shown as
-not yet supported; AGY's format is not yet proven on a phone.
-
-**Settings → Skills**: install a skill once from a GitHub URL, a zip file,
-or a folder on the phone. It is stored centrally (`~/.saisoe/skills`),
-validated (SKILL.md required; symlinks, path traversal and oversized trees
-refused; scripts never executed), and spread to the Claude Code, Codex and
-OpenCode skills folders. AGY and Muse skills folders are not yet proven. Disable/delete updates every engine, and a
-folder you placed yourself is never overwritten.
-
-### Muse Code
-
-Meta's `muse` CLI is available as a native engine. Installing it downloads
-the official ARM64 artifact (hundreds of MB) from Meta's stable channel
-with SHA-256 verification; auto-update is disabled. With the 9router preset
-on, it runs through the daemon proxy and the NVIDIA backup applies;
-`--disable-sandbox` is passed because bubblewrap cannot run inside an
-Android app. Not yet tested on a phone.
-
-> **Package-ID note:** Termux packages hardcode `/data/data/com.termux/...`.
-> The upstream 10-byte package ID allowed zero-shift in-place ELF string
-> rewriting; `id.volvasight.saisoecode` is longer, so text files and symlinks
-> are rewritten with the full ID while binary files keep their embedded
-> strings. Bionic binaries use `/system/bin/linker64` and find prefix
-> libraries via `LD_LIBRARY_PATH`, and glibc binaries start through the
-> loader wrapper — but engine installs still need an on-device check.
-
-## Building from Source
-
-### Prerequisites
-
-- **Rust** (stable) + `aarch64-linux-android` target (`rustup target add aarch64-linux-android`)
-- **Node.js 22+** and `npm`
-- **JDK 17** (compiles targeting Java 11 bytecode)
-- **Android SDK** (`platforms;android-35`, `build-tools;35.0.0`) and **Android NDK** (set `ANDROID_HOME` and optionally `ANDROID_NDK_HOME`)
-
-### Commands
+### Perintah
 
 ```bash
-# Run all Rust workspace tests
+# Jalankan semua tes workspace Rust
 cargo test --workspace
 
-# Typecheck and build the Web UI
+# Typecheck dan bangun Web UI
 bash scripts/build-web.sh
 
-# Build signed ARM64 APK (package: id.volvasight.saisoecode)
+# Bangun APK ARM64 bertanda tangan (package: id.volvasight.saisoecode)
 bash scripts/build-apk.sh
 
-# Build side-by-side dev APK (package: id.volvasight.saisoecode.dev)
+# Bangun APK dev berdampingan (package: id.volvasight.saisoecode.dev)
 bash scripts/build-apk.sh --dev
 
-# Build full OTA release bundle (APK + web tar.gz + manifest.json)
+# Bangun bundel rilis OTA penuh (APK + web tar.gz + manifest.json)
 bash scripts/build-ota.sh --repo <owner/repo>
 
-# Build Web Hot-OTA bundle only (no APK rebuild)
+# Bangun bundel Web Hot-OTA saja (tanpa membangun ulang APK)
 bash scripts/build-ota.sh --repo <owner/repo> --skip-apk
 ```
 
-Build outputs are written to `dist/` (git-ignored).
+Hasil build ditulis ke `dist/` (diabaikan Git).
 
 ---
 
-## Releasing & Self-Hosting OTA
+## Rilis dan self-hosting OTA
 
-Every push of a `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds `SaIsoECode-vX.Y.Z-arm64.apk`, `saisoe-web-vX.Y.Z.tar.gz`, and `manifest.json` and publishes them to **GitHub Releases**.
+Setiap push tag `v*` memicu
+[`.github/workflows/release.yml`](.github/workflows/release.yml), yang
+membangun `SaIsoECode-vX.Y.Z-arm64.apk`, `saisoe-web-vX.Y.Z.tar.gz`, dan
+`manifest.json`, lalu menerbitkannya ke **GitHub Releases**.
 
-To keep in-place upgrades working seamlessly for all users, configure these **4 repository secrets** under **Settings → Secrets and variables → Actions** before pushing release tags:
+Agar pembaruan di tempat tetap bekerja untuk semua pengguna, atur **4
+secret repositori** berikut di **Settings → Secrets and variables →
+Actions** sebelum push tag rilis:
 
-- `SAISOE_KEYSTORE_BASE64` — base64-encoded RSA signing keystore (`.jks`)
-- `SAISOE_KEY_ALIAS` — key alias inside the keystore
-- `SAISOE_KEYSTORE_PASS` — keystore password
-- `SAISOE_KEY_PASS` — key password
+- `SAISOE_KEYSTORE_BASE64` — keystore penandatanganan RSA (`.jks`) dalam
+  base64
+- `SAISOE_KEY_ALIAS` — alias key di dalam keystore
+- `SAISOE_KEYSTORE_PASS` — kata sandi keystore
+- `SAISOE_KEY_PASS` — kata sandi key
 
-> The release workflow refuses to build APK releases if `SAISOE_KEYSTORE_BASE64` is missing, preventing accidental signature mismatches.
+> Workflow rilis menolak membangun APK bila `SAISOE_KEYSTORE_BASE64` tidak
+> ada, untuk mencegah ketidakcocokan tanda tangan yang tidak disengaja.
 
-To host OTA updates from a fork or custom server, enter `owner/repo` or any full `https://.../manifest.json` URL in **Settings → System → Updates**.
+Untuk meng-host OTA dari fork atau server sendiri, masukkan `owner/repo`
+atau URL `https://.../manifest.json` penuh di **Settings → System →
+Updates**.
 
 ---
 
-## Contributing
+## Kontribusi
 
-Contributions, bug reports, and pull requests are welcome! Please read:
+Kontribusi, laporan bug, dan pull request diterima. Silakan baca:
 
-- [`CONTRIBUTING.md`](CONTRIBUTING.md) — workflow, coding conventions, and PR checklist
-- [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) — community guidelines
-- [`CHANGELOG.md`](CHANGELOG.md) — release history
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — alur kerja, konvensi kode, dan
+  daftar periksa PR
+- [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) — pedoman komunitas
+- [`CHANGELOG.md`](CHANGELOG.md) — riwayat rilis
 
-## Security
+## Lisensi
 
-Please review [`SECURITY.md`](SECURITY.md) for responsible disclosure instructions and an overview of SaIsoE Code's security model.
-
-## License
-
-Dual-licensed under either of:
+Berlisensi ganda di bawah salah satu dari:
 
 - **MIT License** ([`LICENSE-MIT`](LICENSE-MIT))
 - **Apache License, Version 2.0** ([`LICENSE-APACHE`](LICENSE-APACHE))
 
-at your option. SaIsoE Code is based on Prabu Code; the original copyright
-notice in [`LICENSE-MIT`](LICENSE-MIT) and the Apache-2.0 text in
-[`LICENSE-APACHE`](LICENSE-APACHE) are retained as-is.
+sesuai pilihan pengguna. SaIsoE Code berbasis Prabu Code; pemberitahuan hak
+cipta asli di [`LICENSE-MIT`](LICENSE-MIT) dan teks Apache-2.0 di
+[`LICENSE-APACHE`](LICENSE-APACHE) dipertahankan apa adanya.
