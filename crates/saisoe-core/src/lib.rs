@@ -264,7 +264,7 @@ mod tests {
             AgentKind::ClaudeBridge,
             AgentKind::AgyCli,
             AgentKind::CodexCli,
-            AgentKind::MuseCodeCli,
+            AgentKind::HermesCli,
             AgentKind::RemovedCli,
         ];
         assert_eq!(all.len(), 9);
@@ -277,8 +277,8 @@ mod tests {
         // kind instead of crashing or silently becoming another engine.
         for old in [
             "kilo_cli", "qwen_cli", "kimi_cli", "minimax_cli", "deepseek_cli",
-            "openclaw_cli", "hermes_cli", "zcode_cli", "kilocode", "mcode",
-            "dsh", "hermes_agent", "zcode",
+            "openclaw_cli", "zcode_cli", "kilocode", "mcode",
+            "dsh", "zcode", "muse_code_cli", "muse_code",
         ] {
             let kind = AgentKind::parse(old);
             assert_eq!(kind, AgentKind::RemovedCli, "{old}");
@@ -292,7 +292,7 @@ mod tests {
         assert!(AgentKind::AgyCli.is_acp());
         assert!(!AgentKind::CodexCli.is_acp());
         assert!(!AgentKind::ClaudeBridge.is_acp());
-        assert!(!AgentKind::MuseCodeCli.is_acp());
+        assert!(AgentKind::HermesCli.is_acp());
         assert_eq!(AgentKind::DirectLlm.session_id_setting_prefix(), None);
         assert_eq!(AgentKind::OpenCodeAcp.default_command(), Some("opencode acp"));
         assert_eq!(AgentKind::AgyCli.default_command(), Some("agy acp"));

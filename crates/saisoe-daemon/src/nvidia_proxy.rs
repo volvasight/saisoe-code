@@ -1460,11 +1460,9 @@ pub async fn proxy_gemini_models(State(state): State<AppState>, headers: HeaderM
     Json(json!({ "models": models })).into_response()
 }
 
-/// Model catalog served locally: the configured 9router combo plus the
-/// NVIDIA backup model. Muse Code requires the proprietary `muse-code`
-/// metadata envelope (name/reasoning/limit) or it discards the metadata, so
-/// both `/proxy/v1/models` and `/proxy/muse-code/models` return this shape.
-/// Context/output limits are conservative defaults, not provider data.
+/// Model catalog served locally at `/proxy/v1/models`: the configured
+/// 9router combo plus the NVIDIA backup model. Context/output limits
+/// are conservative defaults, not provider data.
 pub fn model_catalog(preset_model: &str, nvidia_model: Option<&str>) -> Value {
     fn entry(id: &str, owned_by: &str) -> Value {
         json!({
@@ -1480,13 +1478,7 @@ pub fn model_catalog(preset_model: &str, nvidia_model: Option<&str>) -> Value {
             "supportsReasoningEffort": true,
             "contextWindow": 200000,
             "maxCompletionTokens": 32000,
-            "metadata": {
-                "muse-code": {
-                    "name": id,
-                    "reasoning": true,
-                    "limit": { "context": 200000, "output": 32000 }
-                }
-            }
+            "limit": { "context": 200000, "output": 32000 }
         })
     }
     let mut data = Vec::new();
@@ -1527,16 +1519,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn model_catalog_has_muse_metadata() {
+    fn model_catalog_lists_combo_and_backup() {
         let catalog = model_catalog("Buddy", Some("nvidia/model-x"));
         let data = catalog["data"].as_array().unwrap();
         assert_eq!(data.len(), 2);
         assert_eq!(catalog["default_model_id"], json!("Buddy"));
         for entry in data {
-            let meta = &entry["metadata"]["muse-code"];
-            assert_eq!(meta["name"], entry["id"]);
-            assert_eq!(meta["limit"]["context"], json!(200000));
-            assert_eq!(meta["limit"]["output"], json!(32000));
+            assert_eq!(entry["limit"]["context"], json!(200000));
+            assert_eq!(entry["limit"]["output"], json!(32000));
         }
         let solo = model_catalog("Buddy", None);
         assert_eq!(solo["data"].as_array().unwrap().len(), 1);

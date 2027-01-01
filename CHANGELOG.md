@@ -4,6 +4,45 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.21] - 2027-01-01
+
+### Added
+- **Hermes Agent engine** (Nous Research) replaces Muse Code as the
+  fifth engine. Installed from a pinned upstream commit with the
+  tested `[termux]` extra into a prefix venv (python + uv + git
+  auto-installed); chat sessions run over ACP (`hermes-acp`), the TUI
+  is `hermes`. The 9router preset writes the documented custom
+  provider into `~/.hermes/config.yaml` (key via `key_env`, never in
+  the file), MCP servers sync into the same file, and skills spread
+  to `~/.hermes/skills`.
+- **Built-in 9router** at the top of Settings -> Models: install the
+  pinned npm package into the prefix, Start/Stop/Restart, status,
+  optional auto-start, and Open dashboard in the built-in browser.
+  Binds 127.0.0.1:20128 only, data in `~/.9router`, generated
+  JWT/password (never the upstream default). No more Termux
+  dependency: copy `~/.9router` from Termux once, stop the Termux
+  instance, start the built-in one, and point the preset below at
+  `http://localhost:20128`. A port conflict is a clear error.
+
+### Removed
+- **Muse Code engine**: its static binary is killed by Android's
+  seccomp filter (SIGSYS) even after the rseq tunable. Old Muse
+  sessions stay readable as removed-engine tombstones, and the
+  ~500 MB artifact is cleaned up automatically on first start.
+
+### Fixed
+- **MCP presets Fetch/SQLite/Memory/Sequential Thinking failed on
+  Android**: Fetch/SQLite via `uvx` built native deps (lxml,
+  pydantic-core) from source and failed; Memory/Sequential Thinking
+  via `npx` hit "Permission denied" on the npx cache bin. Fetch and
+  SQLite are now a small built-in Node MCP server shipped with the
+  daemon; Memory and Sequential Thinking install once into the prefix
+  and run via `node` directly. Existing preset entries are migrated
+  automatically.
+- **Raw `[acp]` engine logs flooded the chat**: routine OpenCode/AGY
+  log lines stay in the daemon log; an MCP server that fails to start
+  becomes one short notice per server, and only real errors surface.
+
 ## [1.4.20] - 2027-01-01
 
 ### Fixed

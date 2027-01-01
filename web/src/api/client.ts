@@ -2,7 +2,7 @@ export type AgentKind =
   | "open_code_acp"
   | "agy_cli"
   | "codex_cli"
-  | "muse_code_cli"
+  | "hermes_cli"
   | "removed_cli"
   | "generic_acp"
   | "direct_llm"
@@ -486,6 +486,17 @@ export interface ModelScanResult {
   count: number;
 }
 
+export interface NineRouterServiceStatus {
+  installed: boolean;
+  version: string | null;
+  running: boolean;
+  pid: number | null;
+  port: number;
+  dashboard_url: string;
+  autostart: boolean;
+  log_tail: string[];
+}
+
 export interface NineRouterStatus {
   configured: boolean;
   base_url: string;
@@ -932,6 +943,21 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  getNineRouterService: () =>
+    req<NineRouterServiceStatus>("/api/nine-router/service"),
+  installNineRouterService: () =>
+    req<NineRouterServiceStatus>("/api/nine-router/service/install", { method: "POST" }),
+  startNineRouterService: () =>
+    req<NineRouterServiceStatus>("/api/nine-router/service/start", { method: "POST" }),
+  stopNineRouterService: () =>
+    req<NineRouterServiceStatus>("/api/nine-router/service/stop", { method: "POST" }),
+  restartNineRouterService: () =>
+    req<NineRouterServiceStatus>("/api/nine-router/service/restart", { method: "POST" }),
+  setNineRouterAutostart: (autostart: boolean) =>
+    req<NineRouterServiceStatus>("/api/nine-router/service", {
+      method: "POST",
+      body: JSON.stringify({ autostart }),
+    }),
   scanNineRouterModels: (body: { base_url?: string; api_key?: string }) =>
     req<ModelScanResult>("/api/nine-router/scan-models", {
       method: "POST",
@@ -1090,8 +1116,8 @@ export function agentLabel(kind: AgentKind): string {
       return "AGY CLI";
     case "codex_cli":
       return "Codex CLI";
-    case "muse_code_cli":
-      return "Muse Code";
+    case "hermes_cli":
+      return "Hermes Agent";
     case "removed_cli":
       return "Engine removed";
     case "generic_acp":

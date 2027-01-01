@@ -46,6 +46,44 @@ async fn terminate_acp_child(child: &mut Child) {
     let _ = child.kill().await;
 }
 
+/// Turns one raw ACP stderr line into at most one short chat notice.
+/// Engine logs (OpenCode PRINT_LOGS, AGY google.Init, MCP stack dumps)
+/// stay in the daemon log; chat only sees actionable summaries, one
+/// per failed MCP server. Returns None for routine log noise.
+fn classify_acp_stderr(line: &str) -> Option<String> {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("mcp connect failed")
+        || lower.contains("mcp transport error")
+        || lower.contains("mcp server process exited")
+    {
+        let name = line
+            .split("server=")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or("unknown")
+            .trim_matches('"');
+        return Some(format!(
+            "MCP server '{name}' failed to start; continuing without it. Check Settings -> MCP."
+        ));
+    }
+    if lower.contains("google.init") || lower.contains("initialized android local timezone") {
+        return None;
+    }
+    if lower.contains("level=error")
+        || lower.contains("level=fatal")
+        || lower.starts_with("error")
+        || lower.contains("standalone server exited")
+        || lower.contains("permission denied")
+    {
+        let mut text: String = line.chars().take(220).collect();
+        if line.chars().count() > 220 {
+            text.push_str("...");
+        }
+        return Some(text);
+    }
+    None
+}
+
 fn default_acp_command_for_provider(provider: &str) -> &'static str {
     match provider.to_ascii_lowercase().as_str() {
         "agy" | "antigravity" => "agy acp",
@@ -296,7 +334,7 @@ impl AcpManager {
                 {
                     let _ = events.send(AgentStreamEvent::Notice {
                         level: "info".into(),
-                        text: "[acp] standalone server lost its startup race; retrying once with a fresh process".into(),
+                        text: "OpenCode server lost its startup race; retrying once.".into(),
                     });
                     self.close_session(&req.session_id).await;
                     tokio::time::sleep(Duration::from_millis(750)).await;
@@ -518,7 +556,7 @@ impl AcpManager {
         // standalone server writes state/db/logs under XDG dirs; a stale
         // inherited PWD or missing dirs make that server exit before
         // readiness. Pin PWD to the worktree, create the dirs, and let
-        // the server's own logs reach stderr (surfaced as [acp] notices)
+        // the server's own logs reach stderr (summarised for chat, raw in daemon log)
         // instead of being swallowed.
         cmd.env("PWD", &req.worktree_path);
         for key in ["TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"] {
@@ -559,15 +597,22 @@ impl AcpManager {
             let sink_ref = stderr_sink.clone();
             tokio::spawn(async move {
                 let mut r = BufReader::new(se).lines();
+                let mut shown: std::collections::HashSet<String> = std::collections::HashSet::new();
                 while let Ok(Some(line)) = r.next_line().await {
                     if !line.trim().is_empty() {
                         tracing::debug!("acp stderr: {line}");
-                        if let Ok(guard) = sink_ref.lock() {
-                            if let Some(ev) = guard.as_ref() {
-                                let _ = ev.send(AgentStreamEvent::Notice {
-                                    level: "info".into(),
-                                    text: format!("[acp] {line}"),
-                                });
+                        // Chat gets short summaries only, deduped; the
+                        // raw engine log stays in the daemon log.
+                        if let Some(text) = classify_acp_stderr(&line) {
+                            if shown.len() < 8 && shown.insert(text.clone()) {
+                                if let Ok(guard) = sink_ref.lock() {
+                                    if let Some(ev) = guard.as_ref() {
+                                        let _ = ev.send(AgentStreamEvent::Notice {
+                                            level: "info".into(),
+                                            text,
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
@@ -1665,6 +1710,27 @@ mod tests {
     use crate::ToolExecutionResult;
     use async_trait::async_trait;
     use tokio::sync::mpsc;
+
+
+    #[test]
+    fn acp_stderr_is_summarised_for_chat() {
+        // MCP failure stack dumps become one short notice per server.
+        let line = r#"timestamp=2027 level=WARN message="mcp connect failed" server=memory status.error="Connection closed: MCP server process exited with code 126: sh: 1: mcp-server-memory: Permission denied""#;
+        assert_eq!(
+            classify_acp_stderr(line).unwrap(),
+            "MCP server 'memory' failed to start; continuing without it. Check Settings -> MCP."
+        );
+        // Routine engine logs stay out of chat.
+        assert!(classify_acp_stderr(
+            "ERROR: logging before google.Init: server_zerog.go:64] Initialized Android local timezone to Asia/Jakarta"
+        )
+        .is_none());
+        assert!(classify_acp_stderr("timestamp=x level=INFO message=ready").is_none());
+        assert!(classify_acp_stderr("timestamp=x level=WARN message=slow").is_none());
+        // Real errors surface, truncated.
+        let long = format!("level=ERROR {}", "x".repeat(400));
+        assert!(classify_acp_stderr(&long).unwrap().len() <= 223);
+    }
 
     struct DummyExec;
     #[async_trait]

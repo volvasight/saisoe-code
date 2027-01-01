@@ -1,7 +1,8 @@
 use anyhow::Result;
 use saisoe_box::{
     bootstrap_prefix, ensure_bash_shim, parse_target_pkg, refresh_all_engine_wrappers,
-    refresh_claude_native_wrapper, refresh_codex_native_wrapper, refresh_muse_native_wrapper,
+    cleanup_removed_muse, refresh_claude_native_wrapper, refresh_codex_native_wrapper,
+    refresh_hermes_wrappers,
     write_saisoe_shell_launcher, DEFAULT_SAISOE_PKG,
 };
 use saisoe_core::{DbHandle, SessionStatus};
@@ -122,8 +123,12 @@ async fn main() -> Result<()> {
     if refreshed > 0 {
         tracing::info!("refreshed {refreshed} engine launcher(s)");
     }
-    if let Err(e) = refresh_muse_native_wrapper(&prefix_dir, &target_pkg) {
-        tracing::warn!("could not refresh the Muse Code launcher: {e:#}");
+    if let Err(e) = refresh_hermes_wrappers(&prefix_dir, &target_pkg) {
+        tracing::warn!("could not refresh the Hermes Agent launcher: {e:#}");
+    }
+    let muse_cleaned = cleanup_removed_muse(&prefix_dir);
+    if muse_cleaned > 0 {
+        tracing::info!("removed Muse Code artifact ({muse_cleaned} path(s)); engine removed in v1.4.21");
     }
 
     let db = DbHandle::open(&data_dir.join("saisoe.db"))?;
@@ -182,6 +187,24 @@ async fn main() -> Result<()> {
     }
     // Re-sync shared MCP servers + skills into engine configs/folders.
     saisoe_daemon::api::refresh_mcp_and_skills(&state).await;
+    // Built-in 9router auto-start (opt-in, Settings -> Models).
+    let autostart = db
+        .get_setting(saisoe_daemon::nine_router_service::SETTING_AUTOSTART.into())
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|v| v == "1");
+    if autostart
+        && saisoe_daemon::nine_router_service::is_installed(&prefix_dir)
+    {
+        let svc = state.nine_router_service.clone();
+        let prefix = prefix_dir.clone();
+        tokio::spawn(async move {
+            if let Err(e) = saisoe_daemon::nine_router_service::start(&svc, &prefix).await {
+                tracing::warn!("built-in 9router auto-start failed: {e}");
+            }
+        });
+    }
     // GitHub connector: credential helper reads GH_TOKEN from session
     // env; .gitconfig only gains the helper path, never the token.
     saisoe_daemon::connectors::ensure_git_credential_helper(&prefix_dir, &state.home_dir());

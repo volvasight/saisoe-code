@@ -33,6 +33,7 @@ import {
   McpServerInfo,
   McpTestResult,
   NativeEngineStatus,
+  NineRouterServiceStatus,
   NineRouterStatus,
   NvidiaBackupStatus,
   ScannedModel,
@@ -185,6 +186,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [secretErr, setSecretErr] = useState("");
 
   const [nineStatus, setNineStatus] = useState<NineRouterStatus | null>(null);
+  const [nineSvc, setNineSvc] = useState<NineRouterServiceStatus | null>(null);
+  const [nineSvcBusy, setNineSvcBusy] = useState("");
+  const [nineSvcErr, setNineSvcErr] = useState("");
   const [nineBaseUrl, setNineBaseUrl] = useState("");
   const [nineApiKey, setNineApiKey] = useState("");
   const [nineModel, setNineModel] = useState("");
@@ -377,7 +381,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const loadAll = async () => {
     try {
-      const [i, sec, cat, br, set, cn, ag, cx, engs, nine, nvidia, conn] = await Promise.all([
+      const [i, sec, cat, br, set, cn, ag, cx, engs, nine, nineSvcStatus, nvidia, conn] = await Promise.all([
         api.getInfo(),
         api.getSecrets(),
         api.pkgCatalog(),
@@ -388,6 +392,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         api.getNativeCodexStatus(),
         api.getEnginesStatus(),
         api.getNineRouter(),
+        api.getNineRouterService().catch(() => null),
         api.getNvidiaBackup(),
         api.getConnectors(),
       ]);
@@ -395,6 +400,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setNvidiaStatus(nvidia);
       setNvidiaModel(nvidia.model || "");
       setNineStatus(nine);
+      setNineSvc(nineSvcStatus);
       setNineBaseUrl(nine.base_url || "");
       setNineModel(nine.model || "");
       setInfo(i);
@@ -569,7 +575,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     ["codex", "Codex"],
     ["agy", "AGY"],
     ["opencode", "OpenCode"],
-    ["muse", "Muse"],
+    ["hermes", "Hermes"],
     ["terminal", "Terminal"],
   ];
 
@@ -993,6 +999,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
+  const runNineSvc = async (action: string, fn: () => Promise<NineRouterServiceStatus>) => {
+    setNineSvcBusy(action);
+    setNineSvcErr("");
+    try {
+      setNineSvc(await fn());
+    } catch (e: unknown) {
+      setNineSvcErr(e instanceof Error ? e.message : `9router ${action} failed`);
+      api.getNineRouterService().then(setNineSvc).catch(() => {});
+    } finally {
+      setNineSvcBusy("");
+    }
+  };
+
+  const openNineDashboard = async () => {
+    const url = nineSvc?.dashboard_url || "http://127.0.0.1:20128";
+    try {
+      await api.browserCommand("open", { url });
+      openHostBrowser();
+    } catch (e: unknown) {
+      setNineSvcErr(e instanceof Error ? e.message : "Failed opening dashboard");
+    }
+  };
+
   const applyNineStatus = (status: NineRouterStatus) => {
     setNineStatus(status);
     setNineBaseUrl(status.base_url || "");
@@ -1062,7 +1091,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       if (status.key_configured) void scanNineModels();
       setNineMsg(
         status.configured
-          ? "9router preset active for Claude Code, Codex, OpenCode, AGY and Muse Code."
+          ? "9router preset active for Claude Code, Codex, OpenCode, AGY and Hermes Agent."
           : "9router address saved. Add the API key to activate the preset."
       );
     } catch (e: unknown) {
@@ -1884,7 +1913,105 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {tab === "models" && (
             <div className="settings-stack">
               <div className="section-split-head">
-                <span className="section-label">9router</span>
+                <span className="section-label">9router (built-in)</span>
+                <span className={`status-pill ${nineSvc?.running ? "ok" : ""}`}>
+                  {nineSvc?.running
+                    ? `Running · 127.0.0.1:${nineSvc.port}`
+                    : nineSvc?.installed
+                    ? `Installed${nineSvc.version ? ` v${nineSvc.version}` : ""} · stopped`
+                    : "Not installed"}
+                </span>
+              </div>
+              <p className="modal-desc">
+                Run 9router inside SaIsoE Code — no Termux needed. It binds
+                127.0.0.1:{nineSvc?.port || 20128} only. Moving from Termux: copy
+                your <code>~/.9router</code> folder from Termux into this app's home
+                once, stop the Termux instance, then Start here and point the preset
+                below at <code>http://localhost:20128</code>.
+              </p>
+              {nineSvcErr && <div className="error-banner">{nineSvcErr}</div>}
+              <div className="settings-group">
+                <div className="provider-row">
+                  <div className="provider-meta">
+                    <span className="provider-name">Built-in 9router</span>
+                    <span className="provider-desc">
+                      {nineSvc?.installed
+                        ? `v${nineSvc.version || "?"} in the app prefix`
+                        : "Pinned npm package, installed into the app prefix"}
+                    </span>
+                  </div>
+                  <div className="secret-input-row">
+                    {!nineSvc?.installed && (
+                      <button
+                        className="btn-sm btn-primary"
+                        disabled={!!nineSvcBusy}
+                        onClick={() => void runNineSvc("install", api.installNineRouterService)}
+                      >
+                        {nineSvcBusy === "install" ? "Installing…" : "Install"}
+                      </button>
+                    )}
+                    {nineSvc?.installed && !nineSvc.running && (
+                      <button
+                        className="btn-sm btn-primary"
+                        disabled={!!nineSvcBusy}
+                        onClick={() => void runNineSvc("start", api.startNineRouterService)}
+                      >
+                        {nineSvcBusy === "start" ? "Starting…" : "Start"}
+                      </button>
+                    )}
+                    {nineSvc?.running && (
+                      <>
+                        <button
+                          className="btn-sm btn-secondary"
+                          disabled={!!nineSvcBusy}
+                          onClick={() => void runNineSvc("restart", api.restartNineRouterService)}
+                        >
+                          Restart
+                        </button>
+                        <button
+                          className="btn-sm btn-secondary"
+                          disabled={!!nineSvcBusy}
+                          onClick={() => void runNineSvc("stop", api.stopNineRouterService)}
+                        >
+                          Stop
+                        </button>
+                        <button
+                          className="btn-sm btn-secondary"
+                          onClick={() => void openNineDashboard()}
+                        >
+                          Open dashboard
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+                <div className="provider-row">
+                  <div className="provider-meta">
+                    <span className="provider-name">Auto-start</span>
+                    <span className="provider-desc">Start built-in 9router when the app daemon starts</span>
+                  </div>
+                  <div className="secret-input-row">
+                    <button
+                      className={`btn-sm ${nineSvc?.autostart ? "btn-primary" : "btn-secondary"}`}
+                      disabled={!!nineSvcBusy}
+                      onClick={() =>
+                        void runNineSvc("autostart", () =>
+                          api.setNineRouterAutostart(!nineSvc?.autostart)
+                        )
+                      }
+                    >
+                      {nineSvc?.autostart ? "On" : "Off"}
+                    </button>
+                  </div>
+                </div>
+                {nineSvc?.log_tail && nineSvc.log_tail.length > 0 && (
+                  <pre className="modal-desc" style={{ whiteSpace: "pre-wrap" }}>
+                    {nineSvc.log_tail.slice(-6).join("\n")}
+                  </pre>
+                )}
+              </div>
+              <div className="section-split-head">
+                <span className="section-label">9router preset</span>
                 <span className={`status-pill ${nineStatus?.configured ? "ok" : ""}`}>
                   {nineStatus?.configured
                     ? `Active${nineStatus.key_hint ? ` (${nineStatus.key_hint})` : ""}`
@@ -1894,13 +2021,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </span>
               </div>
               <p className="modal-desc">
-                Fill in once: Claude Code, Codex, OpenCode, AGY, Muse Code
+                Fill in once: Claude Code, Codex, OpenCode, AGY, Hermes Agent
                 and Direct API are pointed at your 9router. The address may be a
                 localhost or Tailscale host (with or without <code>/v1</code>); the model
                 must be a 9router combo/model with tool calling. The key is stored in
                 AndroidKeyStore and only handed to those engines — engine config files
-                reference it by environment variable, never in plain text. AGY via
-                9router is not yet proven end-to-end.
+                reference it by environment variable, never in plain text. Hermes uses the same preset via its config.yaml.
               </p>
               {nineMsg && <div className="inspector-banner">{nineMsg}</div>}
               {(nineErr || nineStatus?.error) && (
@@ -2000,7 +2126,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
               <p className="modal-desc">
                 Optional backup: when 9router answers 429/5xx or cannot be reached,
-                Claude Code, Codex, OpenCode, Muse Code
+                Claude Code, Codex, OpenCode, Hermes Agent
                 and Direct API fall back to NVIDIA NIM through the local daemon proxy.
                 Paste as many <code>nvapi-</code> keys as you like, one per line — they
                 rotate automatically and a rate-limited key cools down for a minute.

@@ -1,0 +1,255 @@
+//! Hermes Agent (Nous Research) installer for the SaIsoE prefix.
+//!
+//! Upstream's tested Android path is the `termux` extra
+//! (`hermes-agent[termux]`: cron + mcp + acp, no uvloop) on Termux
+//! Python. SaIsoE Code adapts that to its own prefix instead of running
+//! upstream's curl|sh installer: a pinned commit is installed with the
+//! prefix `uv` into a dedicated venv under
+//! `home/.local/share/hermes/venv`, and thin wrappers expose `hermes`
+//! (TUI) and `hermes-acp` (chat sessions). Config lives in
+//! `~/.hermes/config.yaml` (HERMES_HOME), written by the daemon's
+//! 9router preset and MCP sync; skills spread to `~/.hermes/skills`.
+
+use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+/// Pinned upstream commit (main, verified 2027-01-01) and the package
+/// version it declares. Updates are deliberate pin bumps, never a
+/// moving branch on the phone.
+pub const HERMES_PINNED_COMMIT: &str = "345d2d4c74ccaf74bd152a17436e6691e323482b";
+pub const HERMES_PINNED_VERSION: &str = "1.0.6";
+pub const HERMES_REPO: &str = "https://github.com/NousResearch/hermes-agent";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NativeHermesStatus {
+    pub installed: bool,
+    pub version: Option<String>,
+    pub wrapper_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NativeHermesInstallResult {
+    pub version: String,
+    pub wrapper_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HermesMeta {
+    version: String,
+    commit: String,
+}
+
+fn hermes_store(prefix: &Path) -> PathBuf {
+    prefix.join("home/.local/share/hermes")
+}
+
+fn venv_bin(prefix: &Path, name: &str) -> PathBuf {
+    hermes_store(prefix).join("venv/bin").join(name)
+}
+
+fn read_meta(prefix: &Path) -> Option<HermesMeta> {
+    std::fs::read_to_string(hermes_store(prefix).join("saisoe-native.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+}
+
+pub fn inspect_native_hermes_status(prefix: &Path) -> NativeHermesStatus {
+    NativeHermesStatus {
+        installed: venv_bin(prefix, "hermes").is_file()
+            && venv_bin(prefix, "hermes-acp").is_file()
+            && prefix.join("bin/hermes").is_file(),
+        version: read_meta(prefix).map(|m| m.version),
+        wrapper_path: prefix.join("bin/hermes").to_string_lossy().to_string(),
+    }
+}
+
+/// The exact uv commands the installer runs (unit-tested so the pin and
+/// the termux extra cannot silently drift).
+pub fn hermes_install_commands(prefix: &Path) -> Vec<Vec<String>> {
+    let venv = hermes_store(prefix).join("venv");
+    let python = venv.join("bin/python");
+    vec![
+        vec![
+            "venv".into(),
+            "--python".into(),
+            prefix.join("bin/python").to_string_lossy().to_string(),
+            venv.to_string_lossy().to_string(),
+        ],
+        vec![
+            "pip".into(),
+            "install".into(),
+            "--python".into(),
+            python.to_string_lossy().to_string(),
+            format!("hermes-agent[termux] @ git+{HERMES_REPO}@{HERMES_PINNED_COMMIT}"),
+        ],
+    ]
+}
+
+pub fn write_hermes_wrappers(prefix: &Path, target_pkg: &str) -> Result<PathBuf> {
+    let shebang = if prefix.to_string_lossy().starts_with("/data/") {
+        format!("#!/data/data/{target_pkg}/files/usr/bin/sh")
+    } else {
+        "#!/bin/sh".to_string()
+    };
+    let snippet = crate::prefix::prefix_dir_snippet("..");
+    for name in ["hermes", "hermes-acp"] {
+        let script = format!(
+            "{shebang}\n\
+             # [SaIsoE Code] Hermes Agent wrapper\n\
+             {snippet}\
+             HOME_DIR=\"${{HOME:-$PREFIX_DIR/home}}\"\n\
+             TARGET=\"$PREFIX_DIR/home/.local/share/hermes/venv/bin/{name}\"\n\
+             if [ ! -x \"$TARGET\" ]; then\n\
+             \x20 echo \"[SaIsoE Code] Hermes Agent is not installed.\" >&2\n\
+             \x20 echo \"Open Settings -> Engines -> Hermes Agent to install.\" >&2\n\
+             \x20 exit 1\n\
+             fi\n\
+             export PREFIX=\"$PREFIX_DIR\"\n\
+             export HOME=\"$HOME_DIR\"\n\
+             export HERMES_HOME=\"${{HERMES_HOME:-$HOME_DIR/.hermes}}\"\n\
+             export TMPDIR=\"${{TMPDIR:-$PREFIX_DIR/tmp}}\"\n\
+             export LD_LIBRARY_PATH=\"$PREFIX_DIR/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\"\n\
+             export PATH=\"$PREFIX_DIR/bin:$PATH\"\n\
+             if [ -f \"$PREFIX_DIR/etc/tls/cert.pem\" ]; then\n\
+             \x20 export SSL_CERT_FILE=\"${{SSL_CERT_FILE:-$PREFIX_DIR/etc/tls/cert.pem}}\"\n\
+             fi\n\
+             LD_LIBRARY_PATH=\"$PREFIX_DIR/lib\" mkdir -p \"$TMPDIR\" \"$HERMES_HOME\" 2>/dev/null || true\n\
+             exec \"$TARGET\" \"$@\"\n"
+        );
+        write_exec(&prefix.join("bin").join(name), &script)?;
+    }
+    Ok(prefix.join("bin/hermes"))
+}
+
+/// Rewrites SaIsoE-written Hermes wrappers so app updates reach an
+/// existing install. Foreign wrappers are left alone.
+pub fn refresh_hermes_wrappers(prefix: &Path, target_pkg: &str) -> Result<bool> {
+    let is_ours = std::fs::read_to_string(prefix.join("bin/hermes"))
+        .is_ok_and(|s| s.contains("[SaIsoE Code]"));
+    if !is_ours {
+        return Ok(false);
+    }
+    write_hermes_wrappers(prefix, target_pkg)?;
+    Ok(true)
+}
+
+fn write_exec(path: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        crate::prefix::ensure_dir(parent)?;
+    }
+    crate::prefix::remove_path_any(path)
+        .with_context(|| format!("clear leftover wrapper {}", path.display()))?;
+    std::fs::write(path, content).with_context(|| format!("write wrapper {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+/// Installs the pinned Hermes into the prefix venv with the prefix uv.
+/// Prerequisite packages (python, uv, git, ca-certificates) are ensured
+/// by the caller through the package manager.
+pub async fn install_hermes_native<F>(
+    prefix: &Path,
+    target_pkg: &str,
+    mut on_log: F,
+) -> Result<NativeHermesInstallResult>
+where
+    F: FnMut(String) + Send,
+{
+    let uv = prefix.join("bin/uv");
+    if !uv.is_file() {
+        return Err(anyhow!(
+            "uv is not installed in the prefix; install the uv package first"
+        ));
+    }
+    let home = prefix.join("home");
+    std::fs::create_dir_all(hermes_store(prefix))?;
+    for args in hermes_install_commands(prefix) {
+        on_log(format!("uv {}", args.join(" ")));
+        let mut cmd = tokio::process::Command::new(&uv);
+        cmd.args(&args)
+            .env("HOME", &home)
+            .env("PREFIX", prefix)
+            .env("LD_LIBRARY_PATH", prefix.join("lib"))
+            .env("UV_CACHE_DIR", home.join(".cache/uv"))
+            .env(
+                "PATH",
+                format!("{}:{}", prefix.join("bin").display(), std::env::var("PATH").unwrap_or_default()),
+            )
+            .env("SSL_CERT_FILE", prefix.join("etc/tls/cert.pem"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let out = cmd.output().await.context("run uv for Hermes install")?;
+        for line in String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .chain(String::from_utf8_lossy(&out.stderr).lines())
+        {
+            if !line.trim().is_empty() {
+                on_log(line.to_string());
+            }
+        }
+        if !out.status.success() {
+            return Err(anyhow!(
+                "Hermes install step failed (uv {}): exit {}",
+                args.first().cloned().unwrap_or_default(),
+                out.status
+            ));
+        }
+    }
+    if !venv_bin(prefix, "hermes").is_file() || !venv_bin(prefix, "hermes-acp").is_file() {
+        return Err(anyhow!(
+            "Hermes install finished but venv/bin/hermes(-acp) is missing"
+        ));
+    }
+    let meta = HermesMeta {
+        version: HERMES_PINNED_VERSION.to_string(),
+        commit: HERMES_PINNED_COMMIT.to_string(),
+    };
+    std::fs::write(
+        hermes_store(prefix).join("saisoe-native.json"),
+        serde_json::to_string(&meta)?,
+    )?;
+    let wrapper = write_hermes_wrappers(prefix, target_pkg)?;
+    on_log(format!(
+        "Hermes Agent {HERMES_PINNED_VERSION} installed (pinned commit {})",
+        &HERMES_PINNED_COMMIT[..12]
+    ));
+    Ok(NativeHermesInstallResult {
+        version: HERMES_PINNED_VERSION.to_string(),
+        wrapper_path: wrapper.to_string_lossy().to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_commands_are_pinned_termux_extra() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cmds = hermes_install_commands(tmp.path());
+        assert_eq!(cmds[0][0], "venv");
+        let spec = cmds[1].last().unwrap();
+        assert!(spec.contains("hermes-agent[termux]"), "{spec}");
+        assert!(spec.contains(HERMES_PINNED_COMMIT), "{spec}");
+        assert!(!spec.contains("@main"), "{spec}");
+    }
+
+    #[test]
+    fn wrappers_point_at_venv_and_hermes_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_hermes_wrappers(tmp.path(), "id.volvasight.saisoecode").unwrap();
+        for name in ["hermes", "hermes-acp"] {
+            let s = std::fs::read_to_string(tmp.path().join("bin").join(name)).unwrap();
+            assert!(s.contains(&format!("venv/bin/{name}")), "{s}");
+            assert!(s.contains("HERMES_HOME"), "{s}");
+        }
+        assert!(!inspect_native_hermes_status(tmp.path()).installed);
+    }
+}

@@ -178,42 +178,39 @@ pub const MCP_PRESETS: &[McpPreset] = &[
     },
     McpPreset {
         id: "fetch", name: "Fetch",
-        description: "Fetch a URL and convert it to Markdown (MCP reference server).",
-        transport: "stdio", command: "uvx", args: &["mcp-server-fetch"],
+        description: "Fetch a URL and convert it to readable text.",
+        transport: "stdio", command: "saisoe-mcp-fetch", args: &[],
         url: "", key_env: "", key_header: "", key_prefix: "",
         key_label: "", key_required: false,
-        runtime: "uvx", runtime_package: "uv",
-        note: "Official reference server (Python, via uvx).",
+        runtime: "node", runtime_package: "nodejs-lts",
+        note: "Built-in Node implementation: the official Python reference server cannot install on Android (readabilipy -> lxml and pydantic-core have no Android wheels and fail to build from source in the prefix).",
     },
     McpPreset {
         id: "sequential-thinking", name: "Sequential Thinking",
         description: "Structured step-by-step reasoning (MCP reference server).",
-        transport: "stdio", command: "npx",
-        args: &["-y", "@modelcontextprotocol/server-sequential-thinking"],
+        transport: "stdio", command: "saisoe-mcp-sequential-thinking", args: &[],
         url: "", key_env: "", key_header: "", key_prefix: "",
         key_label: "", key_required: false,
-        runtime: "npx", runtime_package: "nodejs-lts",
-        note: "Official reference server (TypeScript, via npx).",
+        runtime: "npm", runtime_package: "npm",
+        note: "Official reference server, installed once into the prefix and run with node directly (npx cache bins lose their exec bit on Android: Permission denied).",
     },
     McpPreset {
         id: "memory", name: "Memory",
         description: "Knowledge-graph persistent memory (MCP reference server).",
-        transport: "stdio", command: "npx",
-        args: &["-y", "@modelcontextprotocol/server-memory"],
+        transport: "stdio", command: "saisoe-mcp-memory", args: &[],
         url: "", key_env: "", key_header: "", key_prefix: "",
         key_label: "", key_required: false,
-        runtime: "npx", runtime_package: "nodejs-lts",
-        note: "Official reference server; graph stored in the engine home.",
+        runtime: "npm", runtime_package: "npm",
+        note: "Official reference server, installed once into the prefix and run with node directly (npx cache bins lose their exec bit on Android: Permission denied). Graph stored in ~/.saisoe-memory.json.",
     },
     McpPreset {
         id: "sqlite", name: "SQLite",
         description: "Query and explore a SQLite database file.",
-        transport: "stdio", command: "uvx",
-        args: &["mcp-server-sqlite", "--db-path", "saisoe.db"],
+        transport: "stdio", command: "saisoe-mcp-sqlite", args: &["--db-path", "saisoe.db"],
         url: "", key_env: "", key_header: "", key_prefix: "",
         key_label: "", key_required: false,
-        runtime: "uvx", runtime_package: "uv",
-        note: "Archived MCP reference server; db path is relative to the engine working directory — edit args after installing to point at your database.",
+        runtime: "node", runtime_package: "nodejs-lts",
+        note: "Built-in Node implementation over the prefix sqlite3 CLI (install the sqlite package too): the archived Python reference server cannot install on Android (pydantic-core has no Android wheel). Db path is relative to the engine working directory — edit args after installing to point at your database.",
     },
     McpPreset {
         id: "saisoe-browser", name: "SaIsoE Browser (built-in)",
@@ -239,6 +236,137 @@ pub fn runtime_available(prefix: &Path, runtime: &str) -> bool {
         .unwrap_or(false)
 }
 
+
+/// Stdio presets that cannot run the upstream way on Android, and the
+/// wrapper command each is registered with instead:
+///
+/// - Fetch / SQLite: the official Python reference servers depend on
+///   native packages (lxml via readabilipy, pydantic-core) with no
+///   Android wheels; uvx tries to build them from source in the prefix
+///   and fails (no libxml2 dev). A small built-in Node implementation
+///   ships in the daemon and is written into the prefix.
+/// - Memory / Sequential Thinking: official TypeScript reference
+///   servers, but `npx` cache bins lose their exec bit on Android
+///   ("mcp-server-memory: Permission denied", exit 126). The wrapper
+///   installs the package once into the prefix (`npm install -g`) and
+///   runs `node dist/index.js` directly, never exec-ing a cache bin.
+pub const PRESET_WRAPPERS: &[(&str, &str)] = &[
+    ("fetch", "saisoe-mcp-fetch"),
+    ("memory", "saisoe-mcp-memory"),
+    ("sequential-thinking", "saisoe-mcp-sequential-thinking"),
+    ("sqlite", "saisoe-mcp-sqlite"),
+];
+
+/// Rewrites registry entries installed from the old preset commands
+/// (uvx/npx forms) to the wrapper commands. Only exact old preset
+/// shapes are touched; user-customised entries keep their command.
+/// Returns true when something changed (caller persists + re-syncs).
+pub fn migrate_preset_servers(servers: &mut [McpServer]) -> bool {
+    let mut changed = false;
+    for s in servers.iter_mut() {
+        let wrapper = match (s.id.as_str(), s.command.as_str()) {
+            ("fetch", "uvx") if s.args.iter().any(|a| a == "mcp-server-fetch") => {
+                Some("saisoe-mcp-fetch")
+            }
+            ("sqlite", "uvx") if s.args.iter().any(|a| a == "mcp-server-sqlite") => {
+                Some("saisoe-mcp-sqlite")
+            }
+            ("memory", "npx")
+                if s.args.iter().any(|a| a == "@modelcontextprotocol/server-memory") =>
+            {
+                Some("saisoe-mcp-memory")
+            }
+            ("sequential-thinking", "npx")
+                if s.args
+                    .iter()
+                    .any(|a| a == "@modelcontextprotocol/server-sequential-thinking") =>
+            {
+                Some("saisoe-mcp-sequential-thinking")
+            }
+            _ => None,
+        };
+        if let Some(wrapper) = wrapper {
+            s.command = wrapper.to_string();
+            // Keep user args (e.g. sqlite --db-path) minus the package
+            // name / npx flags that only made sense for the old command.
+            s.args.retain(|a| {
+                !matches!(
+                    a.as_str(),
+                    "mcp-server-fetch"
+                        | "mcp-server-sqlite"
+                        | "@modelcontextprotocol/server-memory"
+                        | "@modelcontextprotocol/server-sequential-thinking"
+                        | "-y"
+                )
+            });
+            changed = true;
+        }
+    }
+    changed
+}
+
+const MCP_PRESETS_JS: &str = include_str!("mcp_presets.js");
+
+fn write_exec(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(path, content).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Writes the stdio preset wrappers + built-in Node MCP script into the
+/// prefix. Idempotent; called on daemon start, preset install and MCP
+/// test so app updates reach already-installed presets.
+pub fn write_mcp_preset_wrappers(prefix: &Path) -> Result<(), String> {
+    let lib_dir = prefix.join("lib/saisoe");
+    std::fs::create_dir_all(&lib_dir).map_err(|e| e.to_string())?;
+    std::fs::write(lib_dir.join("mcp-presets.js"), MCP_PRESETS_JS)
+        .map_err(|e| e.to_string())?;
+    let sh = "#!/system/bin/sh\n# [SaIsoE Code] MCP preset wrapper\n";
+    for mode in ["fetch", "sqlite"] {
+        let script = format!(
+            "{sh}PREFIX_DIR=\"${{PREFIX:-$(cd \"$(dirname \"$0\")/..\" 2>/dev/null && pwd)}}\"\n\
+             export LD_LIBRARY_PATH=\"$PREFIX_DIR/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\"\n\
+             exec \"$PREFIX_DIR/bin/node\" \"$PREFIX_DIR/lib/saisoe/mcp-presets.js\" {mode} \"$@\"\n"
+        );
+        write_exec(&prefix.join(format!("bin/saisoe-mcp-{mode}")), &script)?;
+    }
+    for (mode, pkg) in [
+        ("memory", "@modelcontextprotocol/server-memory"),
+        (
+            "sequential-thinking",
+            "@modelcontextprotocol/server-sequential-thinking",
+        ),
+    ] {
+        let script = format!(
+            "{sh}PREFIX_DIR=\"${{PREFIX:-$(cd \"$(dirname \"$0\")/..\" 2>/dev/null && pwd)}}\"\n\
+             export LD_LIBRARY_PATH=\"$PREFIX_DIR/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\"\n\
+             ENTRY=\"$PREFIX_DIR/lib/node_modules/{pkg}/dist/index.js\"\n\
+             if [ ! -f \"$ENTRY\" ]; then\n\
+             \x20 \"$PREFIX_DIR/bin/npm\" install -g --ignore-scripts --no-audit --no-fund {pkg} >&2 || exit 1\n\
+             fi\n\
+             exec \"$PREFIX_DIR/bin/node\" \"$ENTRY\" \"$@\"\n"
+        );
+        let script = if mode == "memory" {
+            script.replace(
+                "exec \"$PREFIX_DIR/bin/node\"",
+                "export MEMORY_FILE_PATH=\"${MEMORY_FILE_PATH:-$HOME/.saisoe-memory.json}\"\nexec \"$PREFIX_DIR/bin/node\"",
+            )
+        } else {
+            script
+        };
+        write_exec(&prefix.join(format!("bin/saisoe-mcp-{mode}")), &script)?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct EngineSupport {
     pub id: &'static str,
@@ -256,7 +384,7 @@ pub const ENGINE_SUPPORT: &[EngineSupport] = &[
     EngineSupport { id: "codex", label: "Codex CLI", mcp: true, skills: true, note: "~/.codex/config.toml [mcp_servers], ~/.codex/skills" },
     EngineSupport { id: "opencode", label: "OpenCode", mcp: true, skills: true, note: "opencode.json mcp, ~/.config/opencode/skills" },
     EngineSupport { id: "agy", label: "AGY CLI", mcp: true, skills: false, note: "antigravity-cli settings.json mcpServers (untested on device); skills folder not yet proven" },
-    EngineSupport { id: "muse", label: "Muse Code", mcp: false, skills: false, note: "MCP/skills config format not yet proven" },
+    EngineSupport { id: "hermes", label: "Hermes Agent", mcp: true, skills: true, note: "~/.hermes/config.yaml mcp_servers, ~/.hermes/skills" },
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -267,9 +395,9 @@ pub struct SyncResult {
 }
 
 /// Global instruction files each engine reads on its own (including TUI
-/// sessions the daemon does not drive). Muse Code's global instruction
-/// file is not proven, so it relies on the daemon preamble + saisoe-ctl
-/// tool descriptions instead of a guessed path.
+/// sessions the daemon does not drive). Hermes reads AGENTS.md from the
+/// project root, so it relies on the daemon preamble + saisoe-ctl tool
+/// descriptions instead of a global file.
 const BROWSER_INSTRUCTION_FILES: &[(&str, &str)] = &[
     ("claude", ".claude/CLAUDE.md"),
     ("codex", ".codex/AGENTS.md"),
@@ -478,6 +606,45 @@ fn sync_codex(
     Ok(format!("written {}", path.display()))
 }
 
+/// Hermes MCP sync: `mcp_servers:` block in ~/.hermes/config.yaml
+/// (documented format). Env/header values are `${NAME}` references;
+/// the real values reach the Hermes process via child_env. The block
+/// is daemon-managed between markers, user config outside is kept.
+fn sync_hermes(home: &Path, servers: &[McpServer]) -> Result<String, String> {
+    let path = home.join(".hermes/config.yaml");
+    if servers.is_empty() {
+        return crate::nine_router::upsert_managed_yaml_block(&path, "managed-mcp", None);
+    }
+    fn q(v: &str) -> String {
+        format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+    let mut block = String::from("mcp_servers:\n");
+    for s in servers {
+        block.push_str(&format!("  {}:\n", s.id));
+        if s.transport == "http" {
+            block.push_str(&format!("    url: {}\n", q(&s.url)));
+            if !s.header_names.is_empty() {
+                block.push_str("    headers:\n");
+                for h in &s.header_names {
+                    block.push_str(&format!("      {}: \"${{{}}}\"\n", h, h));
+                }
+            }
+        } else {
+            block.push_str(&format!("    command: {}\n", q(&s.command)));
+            let args: Vec<String> = s.args.iter().map(|a| q(a)).collect();
+            block.push_str(&format!("    args: [{}]\n", args.join(", ")));
+            if !s.env_names.is_empty() {
+                block.push_str("    env:\n");
+                for n in &s.env_names {
+                    block.push_str(&format!("      {}: \"${{{}}}\"\n", n, n));
+                }
+            }
+        }
+        block.push_str("    enabled: true\n");
+    }
+    crate::nine_router::upsert_managed_yaml_block(&path, "managed-mcp", Some(&block))
+}
+
 /// Merges enabled servers into every supported engine config under `home`,
 /// removing previously managed entries that are no longer enabled. User
 /// entries (including saisoe-ctl, which is registered per session, not in
@@ -495,6 +662,7 @@ pub fn sync_mcp_configs(
         ),
         sync_result("codex", sync_codex(home, &enabled, managed_prev)),
         sync_result("opencode", sync_opencode(home, &enabled, managed_prev)),
+        sync_result("hermes", sync_hermes(home, &enabled)),
         sync_result(
             "agy",
             sync_json_mcp_servers(
@@ -693,7 +861,9 @@ async fn test_stdio(
             .map_err(|e| e.to_string())?;
         stdin.flush().await.map_err(|e| e.to_string())
     }
-    let deadline = Duration::from_secs(20);
+    // First start of a preset wrapper may install its npm package into
+    // the prefix; give that room instead of failing the test at 20s.
+    let deadline = Duration::from_secs(180);
     let run = async {
         send(
             &mut stdin,
@@ -716,7 +886,7 @@ async fn test_stdio(
     };
     let outcome = tokio::time::timeout(deadline, run)
         .await
-        .map_err(|_| "MCP server did not answer within 20s".to_string())?;
+        .map_err(|_| "MCP server did not answer within 180s".to_string())?;
     let _ = child.kill().await;
     outcome
 }
@@ -778,6 +948,7 @@ fn skill_engine_dirs(home: &Path) -> Vec<(&'static str, PathBuf)> {
         ("claude", home.join(".claude/skills")),
         ("codex", home.join(".codex/skills")),
         ("opencode", home.join(".config/opencode/skills")),
+        ("hermes", home.join(".hermes/skills")),
     ]
 }
 
@@ -1730,6 +1901,50 @@ mod tests {
         std::fs::read_to_string(path).unwrap()
     }
 
+
+    #[test]
+    fn old_stdio_presets_migrate_to_wrappers() {
+        let mut servers = vec![
+            McpServer { command: "uvx".into(), args: vec!["mcp-server-fetch".into()], ..server("fetch") },
+            McpServer { command: "uvx".into(), args: vec!["mcp-server-sqlite".into(), "--db-path".into(), "mine.db".into()], ..server("sqlite") },
+            McpServer { command: "npx".into(), args: vec!["-y".into(), "@modelcontextprotocol/server-memory".into()], ..server("memory") },
+            McpServer { command: "my-own".into(), args: vec![], ..server("fetch2") },
+        ];
+        assert!(migrate_preset_servers(&mut servers));
+        assert_eq!(servers[0].command, "saisoe-mcp-fetch");
+        assert!(servers[0].args.is_empty());
+        assert_eq!(servers[1].command, "saisoe-mcp-sqlite");
+        assert_eq!(servers[1].args, vec!["--db-path", "mine.db"]);
+        assert_eq!(servers[2].command, "saisoe-mcp-memory");
+        assert_eq!(servers[3].command, "my-own");
+        assert!(!migrate_preset_servers(&mut servers));
+        // Presets themselves point at the wrappers, never uvx/npx.
+        for p in MCP_PRESETS.iter().filter(|p| p.transport == "stdio") {
+            assert!(p.command.starts_with("saisoe-mcp-"), "{}", p.id);
+        }
+    }
+
+    #[test]
+    fn preset_wrappers_are_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_mcp_preset_wrappers(tmp.path()).unwrap();
+        for (_, wrapper) in PRESET_WRAPPERS {
+            let path = tmp.path().join("bin").join(wrapper);
+            assert!(path.is_file(), "{wrapper}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_ne!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o111, 0);
+            }
+        }
+        let memory = read(&tmp.path().join("bin/saisoe-mcp-memory"));
+        assert!(memory.contains("install -g"), "{memory}");
+        assert!(memory.contains("dist/index.js"), "{memory}");
+        assert!(!memory.contains("npx"), "{memory}");
+        let js = read(&tmp.path().join("lib/saisoe/mcp-presets.js"));
+        assert!(js.contains("tools/list") && js.contains("list_tables"));
+    }
+
     #[test]
     fn sync_merges_and_preserves_user_entries() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1749,9 +1964,9 @@ mod tests {
         let results = sync_mcp_configs(home, &servers, &[]);
         assert!(results.iter().all(|r| r.ok), "{results:?}");
         let engines: Vec<&str> = results.iter().map(|r| r.engine.as_str()).collect();
-        assert_eq!(engines, vec!["claude", "codex", "opencode", "agy"]);
+        assert_eq!(engines, vec!["claude", "codex", "opencode", "hermes", "agy"]);
         // Removed engines get no config written anymore.
-        for rel in [".config/kilo", ".qwen", ".openclaw", ".hermes"] {
+        for rel in [".config/kilo", ".qwen", ".openclaw", ".muse"] {
             assert!(!home.join(rel).exists(), "{rel} must not be created");
         }
         let claude: Value = serde_json::from_str(&read(&home.join(".claude.json"))).unwrap();
@@ -1771,6 +1986,7 @@ mod tests {
             ".codex/config.toml",
             ".config/opencode/opencode.json",
             ".gemini/antigravity-cli/settings.json",
+            ".hermes/config.yaml",
         ] {
             let text = read(&home.join(rel));
             assert!(text.contains("demo"), "{rel}: {text}");
@@ -1865,12 +2081,13 @@ mod tests {
         let results = spread_skill(home, "demo-skill", true);
         assert!(results.iter().all(|r| r.ok), "{results:?}");
         let engines: Vec<&str> = results.iter().map(|r| r.engine.as_str()).collect();
-        assert_eq!(engines, vec!["claude", "codex", "opencode"]);
-        for rel in [".qwen/skills", ".openclaw/skills", ".hermes/skills"] {
+        assert_eq!(engines, vec!["claude", "codex", "opencode", "hermes"]);
+        for rel in [".qwen/skills", ".openclaw/skills"] {
             assert!(!home.join(rel).exists(), "{rel} must not be created");
         }
         assert!(home.join(".claude/skills/demo-skill/SKILL.md").exists());
         assert!(home.join(".codex/skills/demo-skill/SKILL.md").exists());
+        assert!(home.join(".hermes/skills/demo-skill/SKILL.md").exists());
         let listed = list_skills(home);
         assert_eq!(listed.len(), 1);
         assert!(listed[0].engines.iter().all(|e| e.ok));

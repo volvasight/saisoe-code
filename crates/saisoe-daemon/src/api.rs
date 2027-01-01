@@ -224,6 +224,26 @@ pub fn build_router(state: AppState) -> Router {
             post(scan_nine_router_models),
         )
         .route(
+            "/api/nine-router/service",
+            get(get_nine_router_service).post(update_nine_router_service),
+        )
+        .route(
+            "/api/nine-router/service/install",
+            post(install_nine_router_service),
+        )
+        .route(
+            "/api/nine-router/service/start",
+            post(start_nine_router_service),
+        )
+        .route(
+            "/api/nine-router/service/stop",
+            post(stop_nine_router_service),
+        )
+        .route(
+            "/api/nine-router/service/restart",
+            post(restart_nine_router_service),
+        )
+        .route(
             "/api/nvidia-backup",
             get(get_nvidia_backup).post(update_nvidia_backup),
         )
@@ -285,10 +305,6 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/proxy/v1beta/*rest",
             post(crate::nvidia_proxy::proxy_gemini),
-        )
-        .route(
-            "/proxy/muse-code/models",
-            get(crate::nvidia_proxy::proxy_models),
         )
         .route("/api/settings", get(get_settings).post(update_settings))
         // Hybrid OTA updates
@@ -1473,7 +1489,7 @@ async fn create_session(
     if kind.is_removed() {
         return err_resp(
             StatusCode::BAD_REQUEST,
-            "that engine was removed in SaIsoE Code v1.4.12; choose Claude Code, Codex, AGY, OpenCode, or Muse Code",
+            "that engine was removed in SaIsoE Code v1.4.12; choose Claude Code, Codex, AGY, OpenCode, or Hermes Agent",
         );
     }
     let profile = state
@@ -2964,6 +2980,85 @@ async fn nine_router_status(state: &AppState) -> Value {
             "key_hint": key_hint,
             "error": e,
         }),
+    }
+}
+
+async fn nine_router_autostart(state: &AppState) -> bool {
+    state
+        .db
+        .get_setting(crate::nine_router_service::SETTING_AUTOSTART.into())
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|v| v == "1")
+}
+
+async fn nine_router_service_status(state: &AppState) -> Response {
+    let autostart = nine_router_autostart(state).await;
+    Json(
+        crate::nine_router_service::status(&state.nine_router_service, &state.prefix_dir, autostart)
+            .await,
+    )
+    .into_response()
+}
+
+async fn get_nine_router_service(State(state): State<AppState>) -> Response {
+    nine_router_service_status(&state).await
+}
+
+#[derive(serde::Deserialize)]
+struct NineRouterServiceUpdate {
+    autostart: Option<bool>,
+}
+
+async fn update_nine_router_service(
+    State(state): State<AppState>,
+    Json(body): Json<NineRouterServiceUpdate>,
+) -> Response {
+    if let Some(on) = body.autostart {
+        let _ = state
+            .db
+            .set_setting(
+                crate::nine_router_service::SETTING_AUTOSTART.into(),
+                if on { "1".into() } else { "0".into() },
+            )
+            .await;
+    }
+    nine_router_service_status(&state).await
+}
+
+fn service_error(msg: String) -> Response {
+    (
+        axum::http::StatusCode::BAD_REQUEST,
+        Json(json!({ "error": msg })),
+    )
+        .into_response()
+}
+
+async fn install_nine_router_service(State(state): State<AppState>) -> Response {
+    match crate::nine_router_service::install(&state.prefix_dir).await {
+        Ok(_) => nine_router_service_status(&state).await,
+        Err(e) => service_error(e),
+    }
+}
+
+async fn start_nine_router_service(State(state): State<AppState>) -> Response {
+    match crate::nine_router_service::start(&state.nine_router_service, &state.prefix_dir).await {
+        Ok(()) => nine_router_service_status(&state).await,
+        Err(e) => service_error(e),
+    }
+}
+
+async fn stop_nine_router_service(State(state): State<AppState>) -> Response {
+    let _ = crate::nine_router_service::stop(&state.nine_router_service).await;
+    nine_router_service_status(&state).await
+}
+
+async fn restart_nine_router_service(State(state): State<AppState>) -> Response {
+    let _ = crate::nine_router_service::stop(&state.nine_router_service).await;
+    match crate::nine_router_service::start(&state.nine_router_service, &state.prefix_dir).await {
+        Ok(()) => nine_router_service_status(&state).await,
+        Err(e) => service_error(e),
     }
 }
 
@@ -4520,7 +4615,11 @@ async fn mcp_public(state: &AppState, servers: &[crate::mcp_skills::McpServer]) 
 /// Re-syncs MCP engine configs and re-spreads enabled skills on daemon
 /// start (fresh prefix, app update, engine installed later).
 pub async fn refresh_mcp_and_skills(state: &AppState) {
-    let servers = load_mcp_servers(state).await;
+    let _ = crate::mcp_skills::write_mcp_preset_wrappers(&state.prefix_dir);
+    let mut servers = load_mcp_servers(state).await;
+    if crate::mcp_skills::migrate_preset_servers(&mut servers) {
+        let _ = save_mcp_servers(state, &servers).await;
+    }
     if !servers.is_empty() {
         for applied in sync_mcp(state, &servers).await {
             if !applied.ok {
@@ -4651,6 +4750,7 @@ async fn upsert_mcp(
     if let Err(e) = save_mcp_servers(&state, &servers).await {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
+    let _ = crate::mcp_skills::write_mcp_preset_wrappers(&state.prefix_dir);
     let sync = sync_mcp(&state, &servers).await;
     let mut out = mcp_public(&state, &servers).await;
     out["sync"] = json!(sync);
@@ -4720,6 +4820,7 @@ async fn test_mcp(
                 .map(|v| (n.clone(), v.clone()))
         })
         .collect();
+    let _ = crate::mcp_skills::write_mcp_preset_wrappers(&state.prefix_dir);
     let result = crate::mcp_skills::test_mcp_server(
         server,
         &env_values,

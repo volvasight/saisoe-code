@@ -183,7 +183,7 @@ pub fn build_native_codex_launch(
 }
 
 /// Builds a native Android CLI TUI launch command with optional session resume flag.
-pub fn build_native_muse_launch(
+pub fn build_native_hermes_launch(
     prefix_dir: &Path,
     resume_session_id: Option<&str>,
 ) -> (String, Vec<String>) {
@@ -199,15 +199,15 @@ pub fn build_native_muse_launch(
         "PREFIX_DIR=\"${{PREFIX:-{prefix_str}}}\"; \
          HOME_DIR=\"${{HOME:-$PREFIX_DIR/home}}\"; \
          export PATH=\"$PREFIX_DIR/bin:$HOME_DIR/.local/bin:$PATH\"; \
-         if [ -x \"$PREFIX_DIR/bin/muse\" ]; then \
-           TARGET_BIN=\"$PREFIX_DIR/bin/muse\"; \
+         if [ -x \"$PREFIX_DIR/bin/hermes\" ]; then \
+           TARGET_BIN=\"$PREFIX_DIR/bin/hermes\"; \
            {exec_expr}; \
-         elif command -v muse >/dev/null 2>&1; then \
-           TARGET_BIN=\"$(command -v muse)\"; \
+         elif command -v hermes >/dev/null 2>&1; then \
+           TARGET_BIN=\"$(command -v hermes)\"; \
            {exec_expr}; \
          else \
-           echo '[SaIsoE Code] Muse Code is not installed.'; \
-           echo 'Open Settings -> Engines -> Muse Code to install (large download).'; \
+           echo '[SaIsoE Code] Hermes Agent is not installed.'; \
+           echo 'Open Settings -> Engines -> Hermes Agent to install.'; \
            if [ -x \"$PREFIX_DIR/bin/bash\" ]; then exec \"$PREFIX_DIR/bin/bash\" -l; else exec sh; fi; \
          fi"
     );

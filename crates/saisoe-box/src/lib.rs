@@ -2,7 +2,7 @@ pub mod agy_native;
 pub mod claude_native;
 pub mod codex_native;
 pub mod engines;
-pub mod muse_native;
+pub mod hermes_native;
 pub mod pkg;
 pub mod prefix;
 pub mod wrangler;
@@ -22,13 +22,15 @@ pub use codex_native::{
     NativeCodexStatus, CODEX_RELEASES_BASE,
 };
 pub use engines::{
-    inspect_all_native_engines, install_native_engine_by_id, is_known_engine_id,
+    cleanup_removed_muse, inspect_all_native_engines, install_native_engine_by_id,
+    is_known_engine_id,
     uninstall_engine_by_id,
     refresh_all_engine_wrappers, NativeEngineInstallResult, NativeEngineStatus,
 };
-pub use muse_native::{
-    inspect_native_muse_status, install_official_muse_native, refresh_muse_native_wrapper,
-    write_muse_native_wrapper, NativeMuseInstallResult, NativeMuseStatus, MUSE_CHANNEL_URL,
+pub use hermes_native::{
+    inspect_native_hermes_status, install_hermes_native, refresh_hermes_wrappers,
+    write_hermes_wrappers, NativeHermesInstallResult, NativeHermesStatus, HERMES_PINNED_COMMIT,
+    HERMES_PINNED_VERSION,
 };
 pub use pkg::{
     bootstrap_prefix, ensure_dns_files, package_payload_ok, verified_installed_set,

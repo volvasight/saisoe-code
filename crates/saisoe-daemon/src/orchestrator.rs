@@ -13,13 +13,12 @@ use chrono::Utc;
 use saisoe_agents::acp::{resolve_executable, split_command};
 use saisoe_agents::bridge::{
     build_bridge_launch_with_cwd, build_native_agy_launch, build_native_codex_launch,
-    build_native_glibc_claude_launch, build_native_muse_launch, build_native_opencode_launch,
+    build_native_glibc_claude_launch, build_native_hermes_launch, build_native_opencode_launch,
     write_bridge_handoff_file,
 };
 use saisoe_agents::claude_cli::{self, ClaudeCliOptions};
 use saisoe_agents::codex_cli::{self, CodexCliOptions};
 use saisoe_agents::direct_llm::run_direct_llm_turn;
-use saisoe_agents::muse_cli::{self, MuseCliOptions};
 use saisoe_agents::{
     build_handoff_context_packet, AcpSessionInfo, AgentStreamEvent, AgentTurnRequest, HistoryTurn,
     ToolExecutionResult, ToolExecutor,
@@ -176,7 +175,7 @@ pub async fn set_session_status(
 }
 
 pub const REMOVED_ENGINE_MSG: &str =
-    "This session's engine was removed in SaIsoE Code v1.4.12, so it can no longer run. Start a new session with Claude Code, Codex, AGY, OpenCode, or Muse Code.";
+    "This session's engine was removed in SaIsoE Code v1.4.12, so it can no longer run. Start a new session with Claude Code, Codex, AGY, OpenCode, or Hermes Agent.";
 
 pub const AGENT_BUSY_IN_CHAT: &str =
     "The agent is still working in chat. Stop the turn or wait for it to finish before opening it in the terminal.";
@@ -541,35 +540,6 @@ pub async fn start_turn(
                     .await
             }
             AgentKind::RemovedCli => Err(anyhow!(REMOVED_ENGINE_MSG)),
-            AgentKind::MuseCodeCli => {
-                let stored_sid = state_done
-                    .db
-                    .get_setting(format!("muse_sid:{sid_done}"))
-                    .await
-                    .ok()
-                    .flatten()
-                    .filter(|s| {
-                        let t = s.trim();
-                        !t.is_empty() && t != "default"
-                    });
-                let opts = MuseCliOptions {
-                    resume_session_id: stored_sid,
-                };
-                match muse_cli::run_muse_cli_turn(&req, opts, ev_tx.clone(), cancel_rx.clone())
-                    .await
-                {
-                    Ok(outcome) => {
-                        if let Some(ext) = outcome.external_session_id {
-                            let _ = state_done
-                                .db
-                                .set_setting(format!("muse_sid:{sid_done}"), ext)
-                                .await;
-                        }
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
-                }
-            }
             AgentKind::CodexCli => {
                 let stored_sid = state_done
                     .db
@@ -989,10 +959,10 @@ pub async fn attach_session_tui(state: &AppState, session_id: &str) -> Result<(S
                 });
             build_native_codex_launch(&state.prefix_dir, resume_sid.as_deref())
         }
-        AgentKind::MuseCodeCli => {
+        AgentKind::HermesCli => {
             let resume_sid = state
                 .db
-                .get_setting(format!("muse_sid:{}", session.id))
+                .get_setting(format!("hermes_sid:{}", session.id))
                 .await
                 .ok()
                 .flatten()
@@ -1000,7 +970,7 @@ pub async fn attach_session_tui(state: &AppState, session_id: &str) -> Result<(S
                     let t = s.trim();
                     !t.is_empty() && t != "default"
                 });
-            build_native_muse_launch(&state.prefix_dir, resume_sid.as_deref())
+            build_native_hermes_launch(&state.prefix_dir, resume_sid.as_deref())
         }
         AgentKind::RemovedCli => return Err(anyhow!(REMOVED_ENGINE_MSG)),
         AgentKind::ClaudeBridge => {
@@ -2278,7 +2248,7 @@ fn read_board_excerpts(project_root: &Path) -> Vec<(String, String)> {
 fn build_board_preamble(project_root: &Path) -> String {
     let docs = read_board_excerpts(project_root);
     // Always carry the browser-first rule: this preamble reaches Claude
-    // (--append-system-prompt, every turn) and Codex/Muse/ACP engines
+    // (--append-system-prompt, every turn) and Codex/Hermes/ACP engines
     // (OpenCode, AGY) on their first prompt. Without it engines reached
     // for external Chrome unless the user explicitly said otherwise.
     let mut out = String::from(saisoe_agents::BROWSER_FIRST_INSTRUCTION);

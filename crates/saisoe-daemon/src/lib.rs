@@ -8,6 +8,7 @@ pub mod handoff;
 pub mod mcp_skills;
 pub mod model_scan;
 pub mod nine_router;
+pub mod nine_router_service;
 pub mod nvidia_proxy;
 pub mod orchestrator;
 pub mod ota;
@@ -628,20 +629,15 @@ mod tests {
             "ANTHROPIC_BASE_URL".into(),
             "http://127.0.0.1:1/proxy".into()
         )));
-        let muse_env = state
+        let hermes_env = state
             .child_env(
                 None,
-                state::engine_secret_keys(&AgentKind::MuseCodeCli),
-                Some(&AgentKind::MuseCodeCli),
+                state::engine_secret_keys(&AgentKind::HermesCli),
+                Some(&AgentKind::HermesCli),
             )
             .await;
-        assert!(muse_env.contains(&("META_API_KEY".into(), "nine-key".into())));
-        assert!(muse_env.contains(&("MUSE_MODEL".into(), "my-combo".into())));
-        assert!(muse_env.contains(&(
-            "SAISOE_MUSE_BASE_URL".into(),
-            "http://127.0.0.1:1/proxy/v1".into()
-        )));
-        assert!(!muse_env.iter().any(|(k, _)| k == "NVIDIA_API_KEYS"));
+        assert!(hermes_env.contains(&("NINEROUTER_API_KEY".into(), "nine-key".into())));
+        assert!(!hermes_env.iter().any(|(k, _)| k == "NVIDIA_API_KEYS"));
         assert!(env.contains(&("ANTHROPIC_AUTH_TOKEN".into(), "nine-key".into())));
         assert!(env.contains(&("ANTHROPIC_API_KEY".into(), String::new())));
         assert!(env.contains(&("ANTHROPIC_MODEL".into(), "my-combo".into())));
@@ -2213,7 +2209,7 @@ else:
             .iter()
             .map(|e| e["id"].as_str().unwrap())
             .collect();
-        assert_eq!(ids, vec!["claude", "opencode", "agy", "codex", "muse"]);
+        assert_eq!(ids, vec!["claude", "opencode", "agy", "codex", "hermes"]);
 
         let info: serde_json::Value = http
             .get(format!("{daemon_url}/api/info"))
@@ -2228,7 +2224,7 @@ else:
 
         // Installing a removed engine is rejected like an unknown one.
         for gone in [
-            "kilo", "qwen", "kimi", "minimax", "deepseek", "openclaw", "hermes", "zcode",
+            "kilo", "qwen", "kimi", "minimax", "deepseek", "openclaw", "muse", "zcode",
         ] {
             let bad_install = http
                 .post(format!("{daemon_url}/api/engines/{gone}/install"))

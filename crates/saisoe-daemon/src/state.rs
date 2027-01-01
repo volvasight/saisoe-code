@@ -95,7 +95,7 @@ pub fn engine_secret_keys(kind: &AgentKind) -> &'static [&'static str] {
         AgentKind::ClaudeBridge => &["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"],
         AgentKind::AgyCli => &["GEMINI_API_KEY"],
         AgentKind::CodexCli => &["OPENAI_API_KEY", crate::nine_router::KEY_API_KEY],
-        AgentKind::MuseCodeCli => &["NINEROUTER_API_KEY"],
+        AgentKind::HermesCli => &["NINEROUTER_API_KEY"],
         // The daemon calls the provider itself; the agent's shell commands need no key.
         AgentKind::DirectLlm => &[],
         AgentKind::OpenCodeAcp => MULTI_PROVIDER_KEYS,
@@ -114,7 +114,7 @@ pub fn terminal_agent_kind(command: &str) -> Option<AgentKind> {
         "agy" | "antigravity" => Some(AgentKind::AgyCli),
         "codex" => Some(AgentKind::CodexCli),
         "opencode" => Some(AgentKind::OpenCodeAcp),
-        "muse" => Some(AgentKind::MuseCodeCli),
+        "hermes" | "hermes-acp" => Some(AgentKind::HermesCli),
         _ => None,
     }
 }
@@ -298,6 +298,7 @@ pub struct AppState {
     /// Round-robin/cooldown state for the NVIDIA NIM backup keys.
     pub nvidia_pool: Arc<crate::nvidia_proxy::KeyPool>,
     pub browser: Arc<crate::browser::BrowserHub>,
+    pub nine_router_service: Arc<crate::nine_router_service::NineRouterService>,
 }
 
 impl AppState {
@@ -360,6 +361,7 @@ impl AppState {
             ota_downloaded_apk: Arc::new(RwLock::new(None)),
             nvidia_pool: Arc::new(crate::nvidia_proxy::KeyPool::default()),
             browser: Arc::new(crate::browser::BrowserHub::default()),
+            nine_router_service: Arc::new(crate::nine_router_service::NineRouterService::new()),
         }
     }
 
@@ -401,8 +403,6 @@ impl AppState {
         if let Some(p) = preset.as_mut() {
             if p.is_active() {
                 let proxy = format!("{}/proxy", self.daemon_url.trim_end_matches('/'));
-                // Muse Code always uses the proxy (catalog + backup).
-                p.muse_proxy_root = Some(proxy.clone());
                 // AGY always uses the proxy too: its ACP server only knows
                 // built-in Gemini labels, the proxy rewrites them to the
                 // preset combo (see nine_router::agy_proxy_root).
@@ -581,7 +581,7 @@ impl AppState {
             Some(AgentKind::CodexCli) => Some("codex"),
             Some(AgentKind::AgyCli) => Some("agy"),
             Some(AgentKind::OpenCodeAcp) => Some("opencode"),
-            Some(AgentKind::MuseCodeCli) => Some("muse"),
+            Some(AgentKind::HermesCli) => Some("hermes"),
             Some(AgentKind::PtyTerminal) | None => Some("terminal"),
             _ => None,
         };
@@ -601,6 +601,7 @@ impl AppState {
                     | AgentKind::CodexCli
                     | AgentKind::OpenCodeAcp
                     | AgentKind::AgyCli
+                    | AgentKind::HermesCli
             )
         }) {
             for (k, v) in secrets.iter() {

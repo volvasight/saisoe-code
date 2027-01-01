@@ -11,9 +11,10 @@ pub enum AgentKind {
     ClaudeBridge,
     AgyCli,
     CodexCli,
-    MuseCodeCli,
-    /// Tombstone for sessions created by engines removed in v1.4.12
-    /// (Kilo, Qwen, Kimi, MiniMax, DeepSeek, OpenClaw, Hermes, ZCode).
+    HermesCli,
+    /// Tombstone for sessions created by removed engines (v1.4.12:
+    /// Kilo, Qwen, Kimi, MiniMax, DeepSeek, OpenClaw, ZCode; v1.4.21:
+    /// Muse Code, whose static binary is killed by Android seccomp).
     /// Old sessions stay readable; they can no longer run.
     RemovedCli,
 }
@@ -28,7 +29,7 @@ impl AgentKind {
             AgentKind::ClaudeBridge => "claude_bridge",
             AgentKind::AgyCli => "agy_cli",
             AgentKind::CodexCli => "codex_cli",
-            AgentKind::MuseCodeCli => "muse_code_cli",
+            AgentKind::HermesCli => "hermes_cli",
             AgentKind::RemovedCli => "removed_cli",
         }
     }
@@ -48,9 +49,9 @@ impl AgentKind {
             "minimax_cli" | "minimax" | "mcode" | "minimax_code" => AgentKind::RemovedCli,
             "deepseek_cli" | "deepseek" | "dsh" | "deepseek_harness" => AgentKind::RemovedCli,
             "openclaw_cli" | "openclaw" => AgentKind::RemovedCli,
-            "hermes_cli" | "hermes" | "hermes_agent" => AgentKind::RemovedCli,
+            "hermes_cli" | "hermes" | "hermes_agent" => AgentKind::HermesCli,
             "zcode_cli" | "zcode" => AgentKind::RemovedCli,
-            "muse_code_cli" | "muse" | "muse_code" => AgentKind::MuseCodeCli,
+            "muse_code_cli" | "muse" | "muse_code" => AgentKind::RemovedCli,
             "removed_cli" => AgentKind::RemovedCli,
             _ => AgentKind::DirectLlm,
         }
@@ -65,7 +66,7 @@ impl AgentKind {
             AgentKind::ClaudeBridge => "Claude Code",
             AgentKind::AgyCli => "AGY CLI",
             AgentKind::CodexCli => "Codex CLI",
-            AgentKind::MuseCodeCli => "Muse Code",
+            AgentKind::HermesCli => "Hermes Agent",
             AgentKind::RemovedCli => "Engine removed",
         }
     }
@@ -81,6 +82,7 @@ impl AgentKind {
             AgentKind::OpenCodeAcp
                 | AgentKind::GenericAcp
                 | AgentKind::AgyCli
+                | AgentKind::HermesCli
         )
     }
 
@@ -90,7 +92,7 @@ impl AgentKind {
             AgentKind::AgyCli => Some("agy_sid"),
             AgentKind::CodexCli => Some("codex_sid"),
             AgentKind::ClaudeBridge => Some("claude_sid"),
-            AgentKind::MuseCodeCli => Some("muse_sid"),
+            AgentKind::HermesCli => Some("hermes_sid"),
             AgentKind::DirectLlm | AgentKind::PtyTerminal | AgentKind::RemovedCli => None,
         }
     }
@@ -104,7 +106,7 @@ impl AgentKind {
             AgentKind::ClaudeBridge => "claude-bridge",
             AgentKind::AgyCli => "agy",
             AgentKind::CodexCli => "codex",
-            AgentKind::MuseCodeCli => "muse",
+            AgentKind::HermesCli => "hermes",
             AgentKind::RemovedCli => "removed",
         }
     }
@@ -116,7 +118,7 @@ impl AgentKind {
             AgentKind::ClaudeBridge => Some("native_glibc"),
             AgentKind::AgyCli => Some("agy acp"),
             AgentKind::CodexCli => Some("codex"),
-            AgentKind::MuseCodeCli => Some("muse"),
+            AgentKind::HermesCli => Some("hermes-acp"),
         }
     }
 }

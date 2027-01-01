@@ -38,7 +38,7 @@ pub struct NativeEngineInstallResult {
 }
 
 pub fn is_known_engine_id(id: &str) -> bool {
-    matches!(id, "claude" | "opencode" | "agy" | "codex" | "muse")
+    matches!(id, "claude" | "opencode" | "agy" | "codex" | "hermes")
 }
 
 fn which_on_path(bin: &str) -> bool {
@@ -175,26 +175,30 @@ pub fn inspect_all_native_engines(prefix: &Path) -> Vec<NativeEngineStatus> {
         upstream_url: "https://github.com/openai/codex".into(),
     });
 
-    // 5. Muse Code (Meta static binary, large download)
-    let muse = crate::muse_native::inspect_native_muse_status(prefix);
+    // 5. Hermes Agent (Nous Research, Python venv in the prefix)
+    let hermes = crate::hermes_native::inspect_native_hermes_status(prefix);
     out.push(NativeEngineStatus {
-        id: "muse".into(),
-        agent_kind: "muse_code_cli".into(),
-        name: "Muse Code".into(),
-        short_name: "Muse".into(),
-        tagline: "Meta's Muse Code CLI. Large download (hundreds of MB); routed via 9router/NVIDIA backup when the preset is on. Experimental on Android: the static Linux binary can be killed by Android seccomp (SIGSYS) in chat sessions.".into(),
-        protocol: "stream-json".into(),
-        runtime: "static".into(),
-        installed: muse.installed,
-        prereqs_ready: true,
-        prereq_label: "static binary, no prereqs".into(),
-        version: muse.version,
-        sha256: muse.sha256,
-        wrapper_path: muse.wrapper_path,
-        default_command: "muse".into(),
-        tui_command: "muse".into(),
-        auth_hint: "With the 9router preset on, no Meta login is needed. Otherwise run 'muse login' in Terminal.".into(),
-        upstream_url: "https://dev.meta.ai/docs/muse-code".into(),
+        id: "hermes".into(),
+        agent_kind: "hermes_cli".into(),
+        name: "Hermes Agent".into(),
+        short_name: "Hermes".into(),
+        tagline: "Nous Research self-improving agent (memory, skills, MCP) via ACP; pinned upstream commit, Termux extra in a prefix venv. Routed via the 9router preset when it is on.".into(),
+        protocol: "acp".into(),
+        runtime: "python".into(),
+        installed: hermes.installed,
+        prereqs_ready: has_tool(prefix, "python") && has_tool(prefix, "uv"),
+        prereq_label: if has_tool(prefix, "python") && has_tool(prefix, "uv") {
+            "python + uv ready".into()
+        } else {
+            "needs python + uv (auto-installed)".into()
+        },
+        version: hermes.version,
+        sha256: None,
+        wrapper_path: hermes.wrapper_path,
+        default_command: "hermes-acp".into(),
+        tui_command: "hermes".into(),
+        auth_hint: "With the 9router preset on, no extra login is needed. Otherwise run 'hermes model' in Terminal.".into(),
+        upstream_url: "https://github.com/NousResearch/hermes-agent".into(),
     });
 
     out
@@ -298,25 +302,27 @@ where
                 detail: "Installed official Codex CLI static binary.".into(),
             })
         }
-        "muse" => {
-            let l2 = Arc::clone(&log);
-            let res = crate::muse_native::install_official_muse_native(
+        "hermes" => {
+            ensure_pkg_prereqs(
                 prefix,
                 target_pkg,
-                None,
-                move |s| {
-                    if let Ok(mut cb) = l2.lock() {
-                        cb(s);
-                    }
-                },
+                &["python", "uv", "git", "ca-certificates"],
+                &log,
             )
             .await?;
+            let l2 = Arc::clone(&log);
+            let res = crate::hermes_native::install_hermes_native(prefix, target_pkg, move |s| {
+                if let Ok(mut cb) = l2.lock() {
+                    cb(s);
+                }
+            })
+            .await?;
             Ok(NativeEngineInstallResult {
-                id: "muse".into(),
+                id: "hermes".into(),
                 version: res.version,
-                sha256: Some(res.sha256),
+                sha256: None,
                 wrapper_path: res.wrapper_path,
-                detail: "Installed official Muse Code ARM64 binary (verified against Meta's manifest).".into(),
+                detail: "Installed Hermes Agent (pinned commit, termux extra) into a prefix venv.".into(),
             })
         }
         other => Err(anyhow!("unknown native engine id: `{other}`")),
@@ -354,7 +360,11 @@ pub fn uninstall_engine_by_id(prefix: &Path, id: &str) -> Result<usize> {
         if store.is_dir() && std::fs::remove_dir_all(&store).is_ok() {
             removed += 1;
         }
-        for rel in [format!("bin/{id}"), format!("home/.local/bin/{id}")] {
+        let mut rels = vec![format!("bin/{id}"), format!("home/.local/bin/{id}")];
+        if id == "hermes" {
+            rels.push("bin/hermes-acp".to_string());
+        }
+        for rel in rels {
             let path = prefix.join(&rel);
             if path.symlink_metadata().is_ok() && std::fs::remove_file(&path).is_ok() {
                 removed += 1;
@@ -365,6 +375,27 @@ pub fn uninstall_engine_by_id(prefix: &Path, id: &str) -> Result<usize> {
         return Err(anyhow!("{id} is not installed"));
     }
     Ok(removed)
+}
+
+/// Muse Code was removed in v1.4.21 (static binary killed by Android
+/// seccomp). Delete its ~500 MB binary store and SaIsoE wrappers so the
+/// space comes back; old sessions parse to the Removed tombstone and
+/// stay readable. Returns paths removed.
+pub fn cleanup_removed_muse(prefix: &Path) -> usize {
+    let mut removed = 0;
+    let store = prefix.join("home/.local/share/muse");
+    if store.is_dir() && std::fs::remove_dir_all(&store).is_ok() {
+        removed += 1;
+    }
+    for rel in ["bin/muse", "home/.local/bin/muse"] {
+        let path = prefix.join(rel);
+        if wrapper_is_ours(prefix, "muse") || rel.starts_with("home/") {
+            if path.symlink_metadata().is_ok() && std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 #[cfg(test)]
@@ -378,11 +409,11 @@ mod tests {
         let list = inspect_all_native_engines(tmp.path());
         assert_eq!(list.len(), 5);
         let ids: Vec<&str> = list.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, vec!["claude", "opencode", "agy", "codex", "muse"]);
+        assert_eq!(ids, vec!["claude", "opencode", "agy", "codex", "hermes"]);
         let kinds: Vec<&str> = list.iter().map(|e| e.agent_kind.as_str()).collect();
         assert_eq!(
             kinds,
-            vec!["claude_bridge", "open_code_acp", "agy_cli", "codex_cli", "muse_code_cli"]
+            vec!["claude_bridge", "open_code_acp", "agy_cli", "codex_cli", "hermes_cli"]
         );
         for e in &list {
             assert!(is_known_engine_id(&e.id));
@@ -390,7 +421,7 @@ mod tests {
             assert!(!e.tui_command.is_empty());
         }
         // Engines removed in v1.4.12 are no longer known/installable.
-        for gone in ["kilo", "qwen", "kimi", "minimax", "deepseek", "openclaw", "hermes", "zcode"] {
+        for gone in ["kilo", "qwen", "kimi", "minimax", "deepseek", "openclaw", "muse", "zcode"] {
             assert!(!is_known_engine_id(gone), "{gone}");
         }
     }
@@ -398,7 +429,7 @@ mod tests {
     #[tokio::test]
     async fn installing_a_removed_engine_is_rejected() {
         let tmp = tempfile::tempdir().unwrap();
-        for gone in ["kilo", "qwen", "kimi", "minimax", "deepseek", "openclaw", "hermes", "zcode"] {
+        for gone in ["kilo", "qwen", "kimi", "minimax", "deepseek", "openclaw", "muse", "zcode"] {
             let err = install_native_engine_by_id(gone, tmp.path(), DEFAULT_SAISOE_PKG, |_| {})
                 .await
                 .unwrap_err();
