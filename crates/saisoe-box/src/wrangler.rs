@@ -290,7 +290,7 @@ pub fn write_wrangler_wrappers(prefix: &Path) -> Result<WranglerInfo> {
          \x20 *) export LD_LIBRARY_PATH=\"$PREFIX_DIR/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\" ;;\n\
          esac\n\
          if [ -r \"$PREFIX_DIR/etc/tls/openssl.cnf\" ]; then export OPENSSL_CONF=\"$PREFIX_DIR/etc/tls/openssl.cnf\"; elif [ -z \"${{OPENSSL_CONF:-}}\" ] || [ ! -r \"${{OPENSSL_CONF:-}}\" ]; then export OPENSSL_CONF=/dev/null; fi\n\
-         if [ -r \"$PREFIX_DIR/etc/tls/cert.pem\" ]; then export SSL_CERT_FILE=\"$PREFIX_DIR/etc/tls/cert.pem\"; fi\n\
+         if [ -r \"$PREFIX_DIR/etc/tls/cert.pem\" ]; then export SSL_CERT_FILE=\"$PREFIX_DIR/etc/tls/cert.pem\"; export GIT_SSL_CAINFO=\"$PREFIX_DIR/etc/tls/cert.pem\"; export CURL_CA_BUNDLE=\"$PREFIX_DIR/etc/tls/cert.pem\"; export REQUESTS_CA_BUNDLE=\"$PREFIX_DIR/etc/tls/cert.pem\"; export NODE_EXTRA_CA_CERTS=\"$PREFIX_DIR/etc/tls/cert.pem\"; fi\n\
          export GIT_CONFIG_NOSYSTEM=1\n\
          export GIT_CONFIG_SYSTEM=\"$PREFIX_DIR/etc/gitconfig\"\n\
          export GIT_CONFIG_GLOBAL=\"$HOME/.gitconfig\"\n\
@@ -334,6 +334,8 @@ where
         .env("LD_LIBRARY_PATH", prefix.join("lib"))
         .env("OPENSSL_CONF", crate::prefix::ensure_openssl_config(prefix))
         .env("SSL_CERT_FILE", prefix.join("etc/tls/cert.pem"))
+        .env("GIT_SSL_CAINFO", prefix.join("etc/tls/cert.pem"))
+        .env("CURL_CA_BUNDLE", prefix.join("etc/tls/cert.pem"))
         .envs(crate::prefix::git_env(prefix))
         .env("npm_config_prefix", prefix)
         .env("npm_config_cache", prefix.join("home/.npm"))

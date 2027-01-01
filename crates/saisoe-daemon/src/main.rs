@@ -214,6 +214,11 @@ async fn main() -> Result<()> {
     for (k, v) in saisoe_box::git_env(&prefix_dir) {
         std::env::set_var(k, v);
     }
+    // Same for OpenSSL/CA bundle: git-remote-https reads GIT_SSL_CAINFO,
+    // not SSL_CERT_FILE, and its compiled-in bundle is Termux's.
+    for (k, v) in saisoe_box::openssl_env(&prefix_dir) {
+        std::env::set_var(k, v);
+    }
 
     // Wire OSC 7501 status updates from PTY sessions back into SQLite + WebSocket feed.
     let state_for_pty = state.clone();

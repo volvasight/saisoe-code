@@ -4597,7 +4597,12 @@ async fn sync_mcp(
         .flatten()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
-    let results = crate::mcp_skills::sync_mcp_configs(&state.home_dir(), servers, &managed_prev);
+    let results = crate::mcp_skills::sync_mcp_configs(
+        &state.home_dir(),
+        servers,
+        &managed_prev,
+        state.saisoe_ctl_path.as_deref(),
+    );
     let managed_now: Vec<String> = servers
         .iter()
         .filter(|s| s.enabled)
@@ -4677,7 +4682,9 @@ pub async fn refresh_mcp_and_skills(state: &AppState) {
     if crate::mcp_skills::migrate_preset_servers(&mut servers) {
         let _ = save_mcp_servers(state, &servers).await;
     }
-    if !servers.is_empty() {
+    // Always sync, even with no user servers: the built-in saisoe-ctl
+    // entry must land in AGY's mcp_config.json on every daemon start.
+    {
         for applied in sync_mcp(state, &servers).await {
             if !applied.ok {
                 tracing::warn!(

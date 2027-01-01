@@ -139,8 +139,10 @@ direferensikan dengan nama. Preset satu klik tersedia untuk Context7,
 GitHub, Tavily, Fetch, Sequential Thinking, Memory, SQLite, dan browser
 bawaan SaIsoE. Fetch dan SQLite adalah server MCP Node bawaan daemon
 (tanpa build native); Memory dan Sequential Thinking dipasang sekali ke
-prefix dan dijalankan via `node` langsung. Format AGY belum terbukti di
-perangkat nyata.
+prefix dan dijalankan via `node` langsung. Untuk AGY, server ditulis ke
+`~/.gemini/config/mcp_config.json` (file yang benar-benar dibaca AGY)
+termasuk entri bawaan `saisoe` untuk tool browser; buat sesi AGY baru
+setelah update agar daftar tool-nya termuat.
 
 **Settings → Skills** — pasang skill satu kali dari URL GitHub, berkas zip,
 atau folder di ponsel, termasuk repositori yang berisi banyak skill

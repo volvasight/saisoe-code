@@ -4,6 +4,27 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.28] - 2027-01-02
+
+### Fixed
+- **Hermes install died on git https trust anchors** (`error adding
+  trust anchors from file: /data/data/com.termux/.../cert.pem`):
+  git-remote-https/libcurl ignore `SSL_CERT_FILE` and fall back to
+  the compiled-in Termux CA bundle. The prefix bundle is now pinned
+  under every name the tools read — `GIT_SSL_CAINFO`,
+  `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`
+  alongside `SSL_CERT_FILE` — on every spawn (daemon env, child env,
+  engine/MCP/wrangler wrappers, shell shim/launcher/bashrc healed).
+- **AGY never loaded the browser tools**: AGY reads MCP servers from
+  `~/.gemini/config/mcp_config.json`, not from
+  `antigravity-cli/settings.json` where they were being written, and
+  the built-in saisoe-ctl only existed as an ACP parameter AGY
+  ignores. MCP sync now writes the real file, always including the
+  `saisoe` entry (env inherited from the AGY process, never on
+  disk), cleans the stale settings.json entries, and omits `${VAR}`
+  references AGY does not expand. Start a **new AGY session** after
+  updating; sessions already running keep their old tool list.
+
 ## [1.4.27] - 2027-01-01
 
 ### Fixed

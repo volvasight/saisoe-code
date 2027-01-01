@@ -335,7 +335,7 @@ pub fn write_mcp_preset_wrappers(prefix: &Path) -> Result<(), String> {
     // relying on whatever env the spawning engine happened to pass.
     saisoe_box::ensure_openssl_config(prefix);
     let ssl = "if [ -r \"$PREFIX_DIR/etc/tls/openssl.cnf\" ]; then export OPENSSL_CONF=\"$PREFIX_DIR/etc/tls/openssl.cnf\"; elif [ -z \"${OPENSSL_CONF:-}\" ] || [ ! -r \"${OPENSSL_CONF:-}\" ]; then export OPENSSL_CONF=/dev/null; fi\n\
-             if [ -r \"$PREFIX_DIR/etc/tls/cert.pem\" ]; then export SSL_CERT_FILE=\"$PREFIX_DIR/etc/tls/cert.pem\"; fi\n\
+             if [ -r \"$PREFIX_DIR/etc/tls/cert.pem\" ]; then export SSL_CERT_FILE=\"$PREFIX_DIR/etc/tls/cert.pem\"; export GIT_SSL_CAINFO=\"$PREFIX_DIR/etc/tls/cert.pem\"; export CURL_CA_BUNDLE=\"$PREFIX_DIR/etc/tls/cert.pem\"; export REQUESTS_CA_BUNDLE=\"$PREFIX_DIR/etc/tls/cert.pem\"; export NODE_EXTRA_CA_CERTS=\"$PREFIX_DIR/etc/tls/cert.pem\"; fi\n\
              export GIT_CONFIG_NOSYSTEM=1\n\
              export GIT_CONFIG_SYSTEM=\"$PREFIX_DIR/etc/gitconfig\"\n\
              if [ -n \"${HOME:-}\" ]; then export GIT_CONFIG_GLOBAL=\"$HOME/.gitconfig\"; fi\n\
@@ -396,7 +396,7 @@ pub const ENGINE_SUPPORT: &[EngineSupport] = &[
     EngineSupport { id: "claude", label: "Claude Code", mcp: true, skills: true, note: "~/.claude.json mcpServers, ~/.claude/skills" },
     EngineSupport { id: "codex", label: "Codex CLI", mcp: true, skills: true, note: "~/.codex/config.toml [mcp_servers], ~/.codex/skills" },
     EngineSupport { id: "opencode", label: "OpenCode", mcp: true, skills: true, note: "opencode.json mcp, ~/.config/opencode/skills" },
-    EngineSupport { id: "agy", label: "AGY CLI", mcp: true, skills: false, note: "antigravity-cli settings.json mcpServers (untested on device); skills folder not yet proven" },
+    EngineSupport { id: "agy", label: "AGY CLI", mcp: true, skills: false, note: "~/.gemini/config/mcp_config.json mcpServers; skills folder not yet proven" },
     EngineSupport { id: "hermes", label: "Hermes Agent", mcp: true, skills: true, note: "~/.hermes/config.yaml mcp_servers, ~/.hermes/skills" },
 ];
 
@@ -491,20 +491,25 @@ fn env_ref_map(names: &[String], style: &str) -> Value {
     Value::Object(map)
 }
 
-/// Claude / AGY style `mcpServers` entry.
-fn mcp_servers_entry(s: &McpServer, http_url_key: &str) -> Value {
+/// Claude / AGY style `mcpServers` entry. AGY does not expand
+/// `${VAR}` in its config file, so for AGY the env/header references
+/// are omitted entirely: the values are already in the AGY process
+/// environment (child_env) and the MCP child inherits them. Writing
+/// the literal `${NAME}` would override them with garbage.
+fn mcp_servers_entry(s: &McpServer, http_url_key: &str, expand_env: bool) -> Value {
     if s.transport == "http" {
-        json!({
-            "type": "http",
-            http_url_key: s.url,
-            "headers": env_ref_map(&s.header_names, "dollar"),
-        })
+        let mut entry = json!({ http_url_key: s.url });
+        if expand_env {
+            entry["type"] = json!("http");
+            entry["headers"] = env_ref_map(&s.header_names, "dollar");
+        }
+        entry
     } else {
-        json!({
-            "command": s.command,
-            "args": s.args,
-            "env": env_ref_map(&s.env_names, "dollar"),
-        })
+        let mut entry = json!({ "command": s.command, "args": s.args });
+        if expand_env {
+            entry["env"] = env_ref_map(&s.env_names, "dollar");
+        }
+        entry
     }
 }
 
@@ -513,6 +518,7 @@ fn sync_json_mcp_servers(
     servers: &[McpServer],
     managed_prev: &[String],
     http_url_key: &str,
+    expand_env: bool,
 ) -> Result<String, String> {
     let mut root = read_json_object(path)?;
     let table = object_entry(&mut root, "mcpServers");
@@ -522,7 +528,7 @@ fn sync_json_mcp_servers(
         }
     }
     for s in servers {
-        table.insert(s.id.clone(), mcp_servers_entry(s, http_url_key));
+        table.insert(s.id.clone(), mcp_servers_entry(s, http_url_key, expand_env));
     }
     if table.is_empty() {
         root.remove("mcpServers");
@@ -662,29 +668,76 @@ fn sync_hermes(home: &Path, servers: &[McpServer]) -> Result<String, String> {
 /// removing previously managed entries that are no longer enabled. User
 /// entries (including saisoe-ctl, which is registered per session, not in
 /// these files) are preserved.
+/// AGY reads MCP servers from `~/.gemini/config/mcp_config.json`
+/// (global) — NOT from `antigravity-cli/settings.json`, which holds
+/// CLI preferences and permission rules. Writing them to settings.json
+/// (the old behaviour) meant AGY never loaded any of them, including
+/// the built-in saisoe-ctl browser tools, which only existed as an
+/// ACP `mcpServers` parameter AGY ignores (v1.4.27 phone report:
+/// "tool browser_* tidak termuat"). The saisoe entry is always
+/// written here; its env (SAISOE_DAEMON_URL/TOKEN/SESSION_ID) is
+/// inherited from the AGY process environment, never written to disk.
+/// Managed entries we previously wrote into settings.json are removed.
+fn sync_agy(
+    home: &Path,
+    servers: &[McpServer],
+    managed_prev: &[String],
+    saisoe_ctl: Option<&Path>,
+) -> Result<String, String> {
+    // Clean the stale location first (best effort; user entries kept).
+    let stale = home.join(".gemini/antigravity-cli/settings.json");
+    if stale.is_file() {
+        if let Ok(mut root) = read_json_object(&stale) {
+            if let Some(table) = root.get_mut("mcpServers").and_then(Value::as_object_mut) {
+                for name in managed_prev.iter().map(String::as_str).chain(["saisoe"]) {
+                    table.remove(name);
+                }
+                if table.is_empty() {
+                    root.remove("mcpServers");
+                }
+                let _ = write_json_object(&stale, &root);
+            }
+        }
+    }
+    let path = home.join(".gemini/config/mcp_config.json");
+    let mut root = read_json_object(&path)?;
+    let table = object_entry(&mut root, "mcpServers");
+    for name in managed_prev {
+        if !servers.iter().any(|s| &s.id == name) {
+            table.remove(name);
+        }
+    }
+    for s in servers {
+        table.insert(s.id.clone(), mcp_servers_entry(s, "serverUrl", false));
+    }
+    if let Some(ctl) = saisoe_ctl {
+        table.insert(
+            "saisoe".to_string(),
+            json!({ "command": ctl.to_string_lossy(), "args": ["mcp"] }),
+        );
+    }
+    if table.is_empty() {
+        root.remove("mcpServers");
+    }
+    write_json_object(&path, &root)
+}
+
 pub fn sync_mcp_configs(
     home: &Path,
     all_servers: &[McpServer],
     managed_prev: &[String],
+    saisoe_ctl: Option<&Path>,
 ) -> Vec<SyncResult> {
     let enabled: Vec<McpServer> = all_servers.iter().filter(|s| s.enabled).cloned().collect();
     vec![
         sync_result(
             "claude",
-            sync_json_mcp_servers(&home.join(".claude.json"), &enabled, managed_prev, "url"),
+            sync_json_mcp_servers(&home.join(".claude.json"), &enabled, managed_prev, "url", true),
         ),
         sync_result("codex", sync_codex(home, &enabled, managed_prev)),
         sync_result("opencode", sync_opencode(home, &enabled, managed_prev)),
         sync_result("hermes", sync_hermes(home, &enabled)),
-        sync_result(
-            "agy",
-            sync_json_mcp_servers(
-                &home.join(".gemini/antigravity-cli/settings.json"),
-                &enabled,
-                managed_prev,
-                "serverUrl",
-            ),
-        ),
+        sync_result("agy", sync_agy(home, &enabled, managed_prev, saisoe_ctl)),
     ]
 }
 
@@ -1981,7 +2034,7 @@ mod tests {
         )
         .unwrap();
         let servers = vec![server("demo")];
-        let results = sync_mcp_configs(home, &servers, &[]);
+        let results = sync_mcp_configs(home, &servers, &[], Some(Path::new("/prefix/bin/saisoe-ctl")));
         assert!(results.iter().all(|r| r.ok), "{results:?}");
         let engines: Vec<&str> = results.iter().map(|r| r.engine.as_str()).collect();
         assert_eq!(engines, vec!["claude", "codex", "opencode", "hermes", "agy"]);
@@ -2005,7 +2058,7 @@ mod tests {
             ".claude.json",
             ".codex/config.toml",
             ".config/opencode/opencode.json",
-            ".gemini/antigravity-cli/settings.json",
+            ".gemini/config/mcp_config.json",
             ".hermes/config.yaml",
         ] {
             let text = read(&home.join(rel));
@@ -2014,7 +2067,7 @@ mod tests {
         // Disable: managed entries removed, user entries kept.
         let mut disabled = servers.clone();
         disabled[0].enabled = false;
-        let results = sync_mcp_configs(home, &disabled, &["demo".to_string()]);
+        let results = sync_mcp_configs(home, &disabled, &["demo".to_string()], Some(Path::new("/prefix/bin/saisoe-ctl")));
         assert!(results.iter().all(|r| r.ok), "{results:?}");
         let claude: Value = serde_json::from_str(&read(&home.join(".claude.json"))).unwrap();
         assert!(claude["mcpServers"].get("demo").is_none());
@@ -2022,6 +2075,47 @@ mod tests {
         let codex = read(&home.join(".codex/config.toml"));
         assert!(!codex.contains("mcp_servers.demo"), "{codex}");
         assert!(codex.contains("[mcp_servers.mine]"), "{codex}");
+        // AGY: saisoe-ctl always present in mcp_config.json (the file
+        // AGY actually reads), demo gone after disable, no env refs.
+        let agy: Value =
+            serde_json::from_str(&read(&home.join(".gemini/config/mcp_config.json"))).unwrap();
+        assert_eq!(agy["mcpServers"]["saisoe"]["command"], "/prefix/bin/saisoe-ctl");
+        assert_eq!(agy["mcpServers"]["saisoe"]["args"][0], "mcp");
+        assert!(agy["mcpServers"].get("demo").is_none());
+        assert!(!home.join(".gemini/antigravity-cli/settings.json").exists());
+    }
+
+    #[test]
+    fn agy_mcp_config_no_env_refs_and_stale_settings_cleaned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        // Stale managed entry in the old (wrong) location + a user entry.
+        std::fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+        std::fs::write(
+            home.join(".gemini/antigravity-cli/settings.json"),
+            r#"{"model":"saisoe-9router","mcpServers":{"demo":{"command":"old"},"mine":{"command":"x"}}}"#,
+        )
+        .unwrap();
+        let servers = vec![server("demo")];
+        let results = sync_mcp_configs(
+            home,
+            &servers,
+            &["demo".to_string()],
+            Some(Path::new("/prefix/bin/saisoe-ctl")),
+        );
+        assert!(results.iter().all(|r| r.ok), "{results:?}");
+        let agy: Value =
+            serde_json::from_str(&read(&home.join(".gemini/config/mcp_config.json"))).unwrap();
+        assert_eq!(agy["mcpServers"]["saisoe"]["command"], "/prefix/bin/saisoe-ctl");
+        // AGY does not expand ${VAR}: no env block may be written.
+        assert!(agy["mcpServers"]["demo"].get("env").is_none(), "{agy}");
+        let stale: Value = serde_json::from_str(
+            &read(&home.join(".gemini/antigravity-cli/settings.json")),
+        )
+        .unwrap();
+        assert!(stale["mcpServers"].get("demo").is_none(), "{stale}");
+        assert_eq!(stale["mcpServers"]["mine"]["command"], "x");
+        assert_eq!(stale["model"], "saisoe-9router");
     }
 
     #[test]
@@ -2033,7 +2127,7 @@ mod tests {
         s.url = "https://example.com/mcp".into();
         s.header_names = vec!["Authorization".into()];
         s.env_names = vec![];
-        let results = sync_mcp_configs(home, &[s], &[]);
+        let results = sync_mcp_configs(home, &[s], &[], None);
         assert!(results.iter().all(|r| r.ok), "{results:?}");
         let claude: Value = serde_json::from_str(&read(&home.join(".claude.json"))).unwrap();
         assert_eq!(

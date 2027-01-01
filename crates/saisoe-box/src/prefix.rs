@@ -90,6 +90,10 @@ pub const OPENSSL_ENV_SNIPPET: &str = concat!(
     "fi\n",
     "if [ -n \"${PREFIX:-}\" ] && [ -r \"$PREFIX/etc/tls/cert.pem\" ]; then\n",
     "  export SSL_CERT_FILE=\"$PREFIX/etc/tls/cert.pem\"\n",
+    "  export GIT_SSL_CAINFO=\"$PREFIX/etc/tls/cert.pem\"\n",
+    "  export CURL_CA_BUNDLE=\"$PREFIX/etc/tls/cert.pem\"\n",
+    "  export REQUESTS_CA_BUNDLE=\"$PREFIX/etc/tls/cert.pem\"\n",
+    "  export NODE_EXTRA_CA_CERTS=\"$PREFIX/etc/tls/cert.pem\"\n",
     "fi\n",
 );
 
@@ -129,10 +133,23 @@ pub fn openssl_env(prefix: &Path) -> Vec<(String, String)> {
     let mut env = vec![("OPENSSL_CONF".to_string(), conf)];
     let cert = prefix.join("etc/tls/cert.pem");
     if cert.is_file() {
-        env.push((
-            "SSL_CERT_FILE".to_string(),
-            cert.to_string_lossy().to_string(),
-        ));
+        // git-remote-https/libcurl ignore SSL_CERT_FILE and fall back
+        // to the compiled-in Termux bundle (another app's private dir:
+        // "error adding trust anchors from file: /data/data/com.termux/
+        // .../cert.pem", Hermes install v1.4.27 phone report). Pin the
+        // CA bundle under every name the prefix tools actually read:
+        // git (GIT_SSL_CAINFO), curl CLI (CURL_CA_BUNDLE), Python
+        // requests (REQUESTS_CA_BUNDLE), node (NODE_EXTRA_CA_CERTS).
+        let cert = cert.to_string_lossy().to_string();
+        for key in [
+            "SSL_CERT_FILE",
+            "GIT_SSL_CAINFO",
+            "CURL_CA_BUNDLE",
+            "REQUESTS_CA_BUNDLE",
+            "NODE_EXTRA_CA_CERTS",
+        ] {
+            env.push((key.to_string(), cert.clone()));
+        }
     }
     env
 }
@@ -207,7 +224,7 @@ pub const SHELL_ENV_SCRIPT: &str = concat!(
     "# [SaIsoE Code] Sourced via BASH_ENV/ENV by shells spawned from glibc engines.\n",
     "if [ -n \"${PREFIX:-}\" ] && [ -d \"$PREFIX/lib\" ]; then\n  case \":${LD_LIBRARY_PATH:-}:\" in\n    *\":$PREFIX/lib:\"*) ;;\n    *) export LD_LIBRARY_PATH=\"$PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\" ;;\n  esac\nfi\n",
     "if [ -n \"${PREFIX:-}\" ] && [ -r \"$PREFIX/etc/tls/openssl.cnf\" ]; then\n  export OPENSSL_CONF=\"$PREFIX/etc/tls/openssl.cnf\"\nelif [ -z \"${OPENSSL_CONF:-}\" ] || [ ! -r \"${OPENSSL_CONF:-}\" ]; then\n  export OPENSSL_CONF=/dev/null\nfi\n",
-    "if [ -n \"${PREFIX:-}\" ] && [ -r \"$PREFIX/etc/tls/cert.pem\" ]; then\n  export SSL_CERT_FILE=\"$PREFIX/etc/tls/cert.pem\"\nfi\n",
+    "if [ -n \"${PREFIX:-}\" ] && [ -r \"$PREFIX/etc/tls/cert.pem\" ]; then\n  export SSL_CERT_FILE=\"$PREFIX/etc/tls/cert.pem\"; export GIT_SSL_CAINFO=\"$PREFIX/etc/tls/cert.pem\"; export CURL_CA_BUNDLE=\"$PREFIX/etc/tls/cert.pem\"; export REQUESTS_CA_BUNDLE=\"$PREFIX/etc/tls/cert.pem\"; export NODE_EXTRA_CA_CERTS=\"$PREFIX/etc/tls/cert.pem\"\nfi\n",
     "export GIT_CONFIG_NOSYSTEM=1\n",
     "if [ -n \"${PREFIX:-}\" ]; then export GIT_CONFIG_SYSTEM=\"$PREFIX/etc/gitconfig\"; fi\n",
     "if [ -n \"${HOME:-}\" ]; then export GIT_CONFIG_GLOBAL=\"$HOME/.gitconfig\"; fi\n",
@@ -284,7 +301,7 @@ pub const SAISOE_SHELL_SCRIPT: &str = concat!(
     "fi\n",
     "export PREFIX=\"$PREFIX_DIR\"\n",
     "if [ -r \"$PREFIX_DIR/etc/tls/openssl.cnf\" ]; then export OPENSSL_CONF=\"$PREFIX_DIR/etc/tls/openssl.cnf\"; elif [ -z \"${OPENSSL_CONF:-}\" ] || [ ! -r \"${OPENSSL_CONF:-}\" ]; then export OPENSSL_CONF=/dev/null; fi\n",
-    "if [ -r \"$PREFIX_DIR/etc/tls/cert.pem\" ]; then export SSL_CERT_FILE=\"$PREFIX_DIR/etc/tls/cert.pem\"; fi\n",
+    "if [ -r \"$PREFIX_DIR/etc/tls/cert.pem\" ]; then export SSL_CERT_FILE=\"$PREFIX_DIR/etc/tls/cert.pem\"; export GIT_SSL_CAINFO=\"$PREFIX_DIR/etc/tls/cert.pem\"; export CURL_CA_BUNDLE=\"$PREFIX_DIR/etc/tls/cert.pem\"; export REQUESTS_CA_BUNDLE=\"$PREFIX_DIR/etc/tls/cert.pem\"; export NODE_EXTRA_CA_CERTS=\"$PREFIX_DIR/etc/tls/cert.pem\"; fi\n",
     "export GIT_CONFIG_NOSYSTEM=1\n",
     "export GIT_CONFIG_SYSTEM=\"$PREFIX_DIR/etc/gitconfig\"\n",
     "if [ -n \"${HOME:-}\" ]; then export GIT_CONFIG_GLOBAL=\"$HOME/.gitconfig\"; fi\n",
@@ -404,7 +421,7 @@ pub const BASH_SHIM_SCRIPT: &str = concat!(
     "fi\n",
     "export PREFIX=\"$PREFIX_DIR\"\n",
     "if [ -r \"$PREFIX_DIR/etc/tls/openssl.cnf\" ]; then export OPENSSL_CONF=\"$PREFIX_DIR/etc/tls/openssl.cnf\"; elif [ -z \"${OPENSSL_CONF:-}\" ] || [ ! -r \"${OPENSSL_CONF:-}\" ]; then export OPENSSL_CONF=/dev/null; fi\n",
-    "if [ -r \"$PREFIX_DIR/etc/tls/cert.pem\" ]; then export SSL_CERT_FILE=\"$PREFIX_DIR/etc/tls/cert.pem\"; fi\n",
+    "if [ -r \"$PREFIX_DIR/etc/tls/cert.pem\" ]; then export SSL_CERT_FILE=\"$PREFIX_DIR/etc/tls/cert.pem\"; export GIT_SSL_CAINFO=\"$PREFIX_DIR/etc/tls/cert.pem\"; export CURL_CA_BUNDLE=\"$PREFIX_DIR/etc/tls/cert.pem\"; export REQUESTS_CA_BUNDLE=\"$PREFIX_DIR/etc/tls/cert.pem\"; export NODE_EXTRA_CA_CERTS=\"$PREFIX_DIR/etc/tls/cert.pem\"; fi\n",
     "export GIT_CONFIG_NOSYSTEM=1\n",
     "export GIT_CONFIG_SYSTEM=\"$PREFIX_DIR/etc/gitconfig\"\n",
     "if [ -n \"${HOME:-}\" ]; then export GIT_CONFIG_GLOBAL=\"$HOME/.gitconfig\"; fi\n",
@@ -531,6 +548,15 @@ pub fn ensure_shell_startup_readable(prefix: &Path) {
                 content.push('\n');
             }
             content.push_str(&format!("\n{GIT_ENV_SNIPPET}"));
+            dirty = true;
+        }
+        if !content.contains("GIT_SSL_CAINFO") {
+            // Heal bashrc written before v1.4.28 (git/curl CA bundle
+            // not pinned, https died on the compiled-in Termux cert).
+            if !content.ends_with('\n') {
+                content.push('\n');
+            }
+            content.push_str(&format!("\n{OPENSSL_ENV_SNIPPET}"));
             dirty = true;
         }
         if dirty {
@@ -1270,6 +1296,21 @@ mod tests {
         assert!(env
             .iter()
             .any(|(k, v)| k == "OPENSSL_CONF" && v.ends_with("etc/tls/openssl.cnf")));
+        // CA bundle pinned under every name prefix tools read (git
+        // ignores SSL_CERT_FILE; its compiled-in bundle is Termux's).
+        std::fs::create_dir_all(dir.path().join("etc/tls")).unwrap();
+        std::fs::write(dir.path().join("etc/tls/cert.pem"), "ca").unwrap();
+        let env = openssl_env(dir.path());
+        for key in ["SSL_CERT_FILE", "GIT_SSL_CAINFO", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"] {
+            assert!(
+                env.iter().any(|(k, v)| k == key && v.ends_with("etc/tls/cert.pem")),
+                "{key} missing from openssl_env"
+            );
+        }
+        for script in [BASH_SHIM_SCRIPT, SAISOE_SHELL_SCRIPT, SHELL_ENV_SCRIPT, OPENSSL_ENV_SNIPPET] {
+            assert!(script.contains("GIT_SSL_CAINFO"), "{script}");
+            assert!(script.contains("CURL_CA_BUNDLE"), "{script}");
+        }
         assert!(BASH_SHIM_SCRIPT.contains("OPENSSL_CONF"));
         assert!(SAISOE_SHELL_SCRIPT.contains("OPENSSL_CONF"));
         assert!(SHELL_ENV_SCRIPT.contains("OPENSSL_CONF"));

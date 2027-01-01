@@ -135,7 +135,7 @@ export GIT_CONFIG_NOSYSTEM=1\n\
          export GIT_TEMPLATE_DIR=\"$PREFIX_DIR/share/git-core/templates\"
 \
                           if [ -f \"$PREFIX_DIR/etc/tls/cert.pem\" ]; then\n\
-             \x20 export SSL_CERT_FILE=\"${{SSL_CERT_FILE:-$PREFIX_DIR/etc/tls/cert.pem}}\"\n\
+             \x20 export SSL_CERT_FILE=\"$PREFIX_DIR/etc/tls/cert.pem\" GIT_SSL_CAINFO=\"$PREFIX_DIR/etc/tls/cert.pem\" CURL_CA_BUNDLE=\"$PREFIX_DIR/etc/tls/cert.pem\" REQUESTS_CA_BUNDLE=\"$PREFIX_DIR/etc/tls/cert.pem\" NODE_EXTRA_CA_CERTS=\"$PREFIX_DIR/etc/tls/cert.pem\"\n\
              fi\n\
              LD_LIBRARY_PATH=\"$PREFIX_DIR/lib\" mkdir -p \"$TMPDIR\" \"$HERMES_HOME\" 2>/dev/null || true\n\
              exec \"$TARGET\" \"$@\"\n"

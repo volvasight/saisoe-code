@@ -124,7 +124,7 @@ pub fn write_codex_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<Pat
          export CODEX_HOME=\"${{CODEX_HOME:-$HOME_DIR/.codex}}\"\n\
          export TMPDIR=\"${{TMPDIR:-$PREFIX_DIR/tmp}}\"\n\
          if [ -f \"$PREFIX_DIR/etc/tls/cert.pem\" ]; then\n\
-           export SSL_CERT_FILE=\"${{SSL_CERT_FILE:-$PREFIX_DIR/etc/tls/cert.pem}}\"\n\
+           export SSL_CERT_FILE=\"$PREFIX_DIR/etc/tls/cert.pem\" GIT_SSL_CAINFO=\"$PREFIX_DIR/etc/tls/cert.pem\" CURL_CA_BUNDLE=\"$PREFIX_DIR/etc/tls/cert.pem\" REQUESTS_CA_BUNDLE=\"$PREFIX_DIR/etc/tls/cert.pem\" NODE_EXTRA_CA_CERTS=\"$PREFIX_DIR/etc/tls/cert.pem\"\n\
          fi\n\
          if [ -x \"$PREFIX_DIR/bin/saisoe-open-url\" ]; then\n\
            export BROWSER=\"${{BROWSER:-$PREFIX_DIR/bin/saisoe-open-url}}\"\n\
