@@ -1422,12 +1422,17 @@ pub fn dsml_to_function_calls(text: &str) -> Option<(String, Vec<Value>)> {
     // e.g. `< | | DSML | | invoke name="saisoe_board_read">`,
     // `<｜DSML｜invoke name="mcp__saisoe__browser_status">`.
     const PIPE: &str = r"(?:[|｜]\s*){1,2}";
+    // Broken spellings seen on the phone (v1.4.26): the closing quote
+    // is missing and the tool name follows a stray `>`
+    // (`name="mcp_servers> browser_status`), or the name carries an
+    // `mcp_servers__` prefix with inline JSON arguments in the body.
     let invoke_re = regex::Regex::new(&format!(
-        r#"(?s)<\s*{PIPE}DSML\s*{PIPE}invoke\s+name\s*=\s*"([^"]+)"\s*>(.*?)</\s*{PIPE}DSML\s*{PIPE}invoke\s*>"#
+        r#"(?s)<\s*{PIPE}DSML\s*{PIPE}invoke\s+name\s*=\s*"(?:mcp_servers\s*>\s*([A-Za-z0-9_]+)\s*"?|([^"]+)")\s*>(.*?)</\s*{PIPE}DSML\s*{PIPE}invoke\s*>"#
     ))
     .ok()?;
+    // Broken parameter spelling: `name="board":"instructions"`.
     let param_re = regex::Regex::new(&format!(
-        r#"(?s)<\s*{PIPE}DSML\s*{PIPE}parameter\s+name\s*=\s*"([^"]+)"([^>]*)>(.*?)</\s*{PIPE}DSML\s*{PIPE}parameter\s*>"#
+        r#"(?s)<\s*{PIPE}DSML\s*{PIPE}parameter\s+name\s*=\s*"([^"]+)"\s*(?::\s*"([^"]*)")?([^>]*)>(.*?)</\s*{PIPE}DSML\s*{PIPE}parameter\s*>"#
     ))
     .ok()?;
     let mut calls = Vec::new();
@@ -1439,18 +1444,39 @@ pub fn dsml_to_function_calls(text: &str) -> Option<(String, Vec<Value>)> {
         last_end = whole.end();
         // AGY registers MCP tools under their bare names; models also
         // emit Claude-style `mcp__saisoe__`/`mcp__saisoe_` prefixes.
-        let raw_name = cap[1].trim();
+        let raw_name = cap
+            .get(1)
+            .or_else(|| cap.get(2))
+            .map(|m| m.as_str().trim())
+            .unwrap_or("");
         let name = raw_name
             .strip_prefix("mcp__saisoe__")
             .or_else(|| raw_name.strip_prefix("mcp__saisoe_"))
+            .or_else(|| raw_name.strip_prefix("mcp_servers__"))
+            .or_else(|| raw_name.strip_prefix("mcp_servers_"))
             .unwrap_or(raw_name);
+        let body = &cap[3];
         let mut args = Map::new();
-        for param in param_re.captures_iter(&cap[2]) {
-            let value = param[3].trim().to_string();
-            // string="true" means the value is a literal string, even
-            // when it looks like JSON/number/bool.
-            let parsed: Value = if param[2].contains("string=\"true\"")
-                || param[2].contains("string='true'")
+        // Inline JSON arguments: `invoke ...>{"url":"https://..."}`.
+        let body_trim = body.trim_start();
+        if body_trim.starts_with('{') {
+            if let Some(end) = body_trim.find('}') {
+                if let Ok(Value::Object(obj)) =
+                    serde_json::from_str::<Value>(&body_trim[..=end])
+                {
+                    args.extend(obj);
+                }
+            }
+        }
+        for param in param_re.captures_iter(body) {
+            // Broken `name="board":"instructions"`: value in group 2.
+            let value = param
+                .get(2)
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_else(|| param[4].trim().to_string());
+            let parsed: Value = if param[3].contains("string=\"true\"")
+                || param[3].contains("string='true'")
+                || param.get(2).is_some()
             {
                 Value::String(value)
             } else {
@@ -1511,7 +1537,31 @@ pub fn transform_gemini_dsml(v: &mut Value) -> bool {
                         }
                         out.extend(calls);
                     }
-                    None => out.push(part),
+                    None => {
+                        // DSML that cannot be parsed at all must not
+                        // leak raw into chat: keep prose, short notice.
+                        if let Some(text) = part.get("text").and_then(Value::as_str) {
+                            if text.contains("DSML")
+                                && (text.contains("invoke") || text.contains("calls"))
+                            {
+                                changed = true;
+                                let prose = text
+                                    .split('<')
+                                    .next()
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                let notice = if prose.is_empty() {
+                                    "(unreadable tool call skipped)".to_string()
+                                } else {
+                                    format!("{prose}\n(unreadable tool call skipped)")
+                                };
+                                out.push(json!({"text": notice}));
+                                continue;
+                            }
+                        }
+                        out.push(part)
+                    }
                 }
             }
             *parts = out;
@@ -1593,9 +1643,32 @@ impl GeminiDsmlState {
             event["candidates"][0]["content"] = json!({"role": "model", "parts": parts});
             event["candidates"][0]["finishReason"] = json!("STOP");
         } else if !self.held_text.is_empty() {
-            // Not DSML after all: give the held text back untouched.
-            event["candidates"][0]["content"] =
-                json!({"role": "model", "parts": [{"text": self.held_text}]});
+            if self.held_text.contains("DSML")
+                && (self.held_text.contains("invoke") || self.held_text.contains("calls"))
+            {
+                // Unparseable DSML: never leak it raw into chat.
+                let prose = self
+                    .held_text
+                    .split('<')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let notice = if prose.is_empty() {
+                    "(unreadable tool call skipped)".to_string()
+                } else {
+                    format!("{prose}\n(unreadable tool call skipped)")
+                };
+                if event.get("candidates").is_none() {
+                    event["candidates"] = json!([{}]);
+                }
+                event["candidates"][0]["content"] =
+                    json!({"role": "model", "parts": [{"text": notice}]});
+            } else {
+                // Not DSML after all: give the held text back untouched.
+                event["candidates"][0]["content"] =
+                    json!({"role": "model", "parts": [{"text": self.held_text}]});
+            }
         }
         self.held_text.clear();
         self.pending.push_back(format!("data: {event}\n\n"));
@@ -1894,6 +1967,30 @@ mod tests {
         assert_eq!(calls[0]["functionCall"]["name"], json!("browser_open"));
         assert_eq!(calls[0]["functionCall"]["args"]["url"], json!("123"));
         assert_eq!(calls[0]["functionCall"]["args"]["wait"], json!(5));
+        // Broken variants from Kyra's v1.4.26 screenshot: missing
+        // closing quote with tool name after a stray `>`.
+        let broken1 = "<|DSML|calls><|DSML|invoke name=\"mcp_servers> browser_status\">\n</|DSML|invoke></|DSML|calls>";
+        let (_, calls) = dsml_to_function_calls(broken1).unwrap();
+        assert_eq!(calls[0]["functionCall"]["name"], json!("browser_status"));
+        // mcp_servers__ prefix + inline JSON arguments.
+        let broken2 = "<|DSML|calls><|DSML|invoke name=\"mcp_servers__browser_open\">{\"url\":\"https://muvyn.abah.ai.id\"}</|DSML|invoke></|DSML|calls>";
+        let (_, calls) = dsml_to_function_calls(broken2).unwrap();
+        assert_eq!(calls[0]["functionCall"]["name"], json!("browser_open"));
+        assert_eq!(
+            calls[0]["functionCall"]["args"]["url"],
+            json!("https://muvyn.abah.ai.id")
+        );
+        // Broken parameter: name="board":"instructions".
+        let broken3 = "<|DSML|calls><|DSML|invoke name=\"saisoe_board_read\"><|DSML|parameter name=\"board\":\"instructions\"></|DSML|parameter></|DSML|invoke></|DSML|calls>";
+        let (_, calls) = dsml_to_function_calls(broken3).unwrap();
+        assert_eq!(calls[0]["functionCall"]["args"]["board"], json!("instructions"));
+        // Unparseable DSML becomes a short notice, never raw markup.
+        let mut v = json!({"candidates":[{"content":{"role":"model","parts":[{"text":"Sebentar.\n<|DSML|calls><|DSML|invoke name=\"???\">garbage"}]}}]});
+        assert!(transform_gemini_dsml(&mut v));
+        let out = v["candidates"][0]["content"]["parts"][0]["text"].as_str().unwrap();
+        assert!(out.contains("Sebentar."), "{out}");
+        assert!(out.contains("unreadable tool call"), "{out}");
+        assert!(!out.contains("DSML"), "{out}");
     }
 
     #[test]

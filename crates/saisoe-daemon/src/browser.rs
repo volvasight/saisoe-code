@@ -38,6 +38,10 @@ pub struct BrowserStatus {
     pub title: String,
     pub last_action: String,
     pub pending: usize,
+    /// Open tabs as last reported by the activity
+    /// ({index, active, url, title}); empty until first command.
+    pub tabs: Vec<Value>,
+    pub active_tab: usize,
 }
 
 #[derive(Default)]
@@ -85,11 +89,19 @@ impl BrowserHub {
             if let Some(title) = v.get("title").and_then(Value::as_str) {
                 st.title = title.to_string();
             }
+            if let Some(tabs) = v.get("tabs").and_then(Value::as_array) {
+                st.tabs = tabs.clone();
+            }
+            if let Some(active) = v.get("active_tab").and_then(Value::as_u64) {
+                st.active_tab = active as usize;
+            }
             if v.get("closed").and_then(Value::as_bool) == Some(true) {
                 st.open = false;
                 st.minimized = false;
                 st.url.clear();
                 st.title.clear();
+                st.tabs.clear();
+                st.active_tab = 0;
             } else if !st.url.is_empty() {
                 st.open = true;
             }
@@ -206,7 +218,7 @@ fn parse_authority(authority: &str) -> (&str, Option<u16>) {
 }
 
 pub const BROWSER_ACTIONS: &[&str] = &[
-    "open", "text", "click", "type", "screenshot", "eval", "close", "status",
+    "open", "text", "snapshot", "click", "type", "screenshot", "eval", "close", "status",
 ];
 
 pub fn validate_action(action: &str, args: &Value) -> Result<Value, String> {

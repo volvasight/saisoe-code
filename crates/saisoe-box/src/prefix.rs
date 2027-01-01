@@ -151,6 +151,7 @@ pub const GIT_ENV_SNIPPET: &str = concat!(
     "export GIT_CONFIG_NOSYSTEM=1\n",
     "if [ -n \"${PREFIX:-}\" ]; then export GIT_CONFIG_SYSTEM=\"$PREFIX/etc/gitconfig\"; fi\n",
     "if [ -n \"${HOME:-}\" ]; then export GIT_CONFIG_GLOBAL=\"$HOME/.gitconfig\"; fi\n",
+    "if [ -n \"${PREFIX:-}\" ]; then export GIT_EXEC_PATH=\"$PREFIX/libexec/git-core\"; export GIT_TEMPLATE_DIR=\"$PREFIX/share/git-core/templates\"; fi\n",
 );
 
 /// Ensures `$PREFIX/etc/gitconfig` exists (empty is valid; a
@@ -181,6 +182,23 @@ pub fn git_env(prefix: &Path) -> Vec<(String, String)> {
             "GIT_CONFIG_GLOBAL".to_string(),
             prefix.join("home/.gitconfig").to_string_lossy().to_string(),
         ),
+        // Termux git also has its exec dir compiled in
+        // (/data/data/com.termux/files/usr/libexec/git-core), so
+        // without this every https remote dies with
+        // "git: 'remote-https' is not a git command" even though
+        // git-remote-https ships in the git package itself
+        // (Hermes install: uv fetching psutil, v1.4.26 phone report).
+        (
+            "GIT_EXEC_PATH".to_string(),
+            prefix.join("libexec/git-core").to_string_lossy().to_string(),
+        ),
+        (
+            "GIT_TEMPLATE_DIR".to_string(),
+            prefix
+                .join("share/git-core/templates")
+                .to_string_lossy()
+                .to_string(),
+        ),
     ]
 }
 
@@ -192,7 +210,8 @@ pub const SHELL_ENV_SCRIPT: &str = concat!(
     "if [ -n \"${PREFIX:-}\" ] && [ -r \"$PREFIX/etc/tls/cert.pem\" ]; then\n  export SSL_CERT_FILE=\"$PREFIX/etc/tls/cert.pem\"\nfi\n",
     "export GIT_CONFIG_NOSYSTEM=1\n",
     "if [ -n \"${PREFIX:-}\" ]; then export GIT_CONFIG_SYSTEM=\"$PREFIX/etc/gitconfig\"; fi\n",
-    "if [ -n \"${HOME:-}\" ]; then export GIT_CONFIG_GLOBAL=\"$HOME/.gitconfig\"; fi\n"
+    "if [ -n \"${HOME:-}\" ]; then export GIT_CONFIG_GLOBAL=\"$HOME/.gitconfig\"; fi\n",
+    "if [ -n \"${PREFIX:-}\" ]; then export GIT_EXEC_PATH=\"$PREFIX/libexec/git-core\"; export GIT_TEMPLATE_DIR=\"$PREFIX/share/git-core/templates\"; fi\n"
 );
 
 /// Shell snippet resolving `PREFIX_DIR` for a wrapper script living
@@ -269,6 +288,8 @@ pub const SAISOE_SHELL_SCRIPT: &str = concat!(
     "export GIT_CONFIG_NOSYSTEM=1\n",
     "export GIT_CONFIG_SYSTEM=\"$PREFIX_DIR/etc/gitconfig\"\n",
     "if [ -n \"${HOME:-}\" ]; then export GIT_CONFIG_GLOBAL=\"$HOME/.gitconfig\"; fi\n",
+    "export GIT_EXEC_PATH=\"$PREFIX_DIR/libexec/git-core\"\n",
+    "export GIT_TEMPLATE_DIR=\"$PREFIX_DIR/share/git-core/templates\"\n",
     "if [ -d \"$PREFIX_DIR/lib\" ]; then\n",
     "  case \":${LD_LIBRARY_PATH:-}:\" in\n",
     "    *\":$PREFIX_DIR/lib:\"*) ;;\n",
@@ -387,6 +408,8 @@ pub const BASH_SHIM_SCRIPT: &str = concat!(
     "export GIT_CONFIG_NOSYSTEM=1\n",
     "export GIT_CONFIG_SYSTEM=\"$PREFIX_DIR/etc/gitconfig\"\n",
     "if [ -n \"${HOME:-}\" ]; then export GIT_CONFIG_GLOBAL=\"$HOME/.gitconfig\"; fi\n",
+    "export GIT_EXEC_PATH=\"$PREFIX_DIR/libexec/git-core\"\n",
+    "export GIT_TEMPLATE_DIR=\"$PREFIX_DIR/share/git-core/templates\"\n",
     "if [ -d \"$PREFIX_DIR/lib\" ]; then\n",
     "  case \":${LD_LIBRARY_PATH:-}:\" in\n",
     "    *\":$PREFIX_DIR/lib:\"*) ;;\n",
@@ -498,6 +521,16 @@ pub fn ensure_shell_startup_readable(prefix: &Path) {
                 content.push('\n');
             }
             content.push_str(&format!("\n{BASHRC_OPENSSL_MARKER}\n{OPENSSL_ENV_SNIPPET}{GIT_ENV_SNIPPET}"));
+            dirty = true;
+        }
+        if !content.contains("GIT_EXEC_PATH") {
+            // Heal bashrc written before v1.4.27 (old snippet had no
+            // exec path, so https remotes died in interactive shells
+            // that bypass the shim/launcher exports).
+            if !content.ends_with('\n') {
+                content.push('\n');
+            }
+            content.push_str(&format!("\n{GIT_ENV_SNIPPET}"));
             dirty = true;
         }
         if dirty {
@@ -1250,6 +1283,16 @@ mod tests {
             .iter()
             .any(|(k, v)| k == "GIT_CONFIG_GLOBAL" && v.ends_with("home/.gitconfig")));
         assert!(dir.path().join("etc/gitconfig").is_file());
+        assert!(genv
+            .iter()
+            .any(|(k, v)| k == "GIT_EXEC_PATH" && v.ends_with("libexec/git-core")));
+        assert!(genv
+            .iter()
+            .any(|(k, v)| k == "GIT_TEMPLATE_DIR" && v.ends_with("share/git-core/templates")));
+        assert!(GIT_ENV_SNIPPET.contains("GIT_EXEC_PATH"));
+        assert!(BASH_SHIM_SCRIPT.contains("GIT_EXEC_PATH"));
+        assert!(SAISOE_SHELL_SCRIPT.contains("GIT_EXEC_PATH"));
+        assert!(SHELL_ENV_SCRIPT.contains("GIT_EXEC_PATH"));
         assert!(BASH_SHIM_SCRIPT.contains("GIT_CONFIG_NOSYSTEM"));
         assert!(SAISOE_SHELL_SCRIPT.contains("GIT_CONFIG_NOSYSTEM"));
         assert!(SHELL_ENV_SCRIPT.contains("GIT_CONFIG_NOSYSTEM"));

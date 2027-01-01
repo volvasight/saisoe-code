@@ -130,6 +130,10 @@ pub fn write_hermes_wrappers(prefix: &Path, target_pkg: &str) -> Result<PathBuf>
 export GIT_CONFIG_NOSYSTEM=1\n\
              export GIT_CONFIG_SYSTEM=\"$PREFIX_DIR/etc/gitconfig\"\n\
              export GIT_CONFIG_GLOBAL=\"$HOME_DIR/.gitconfig\"\n\
+         export GIT_EXEC_PATH=\"$PREFIX_DIR/libexec/git-core\"
+\
+         export GIT_TEMPLATE_DIR=\"$PREFIX_DIR/share/git-core/templates\"
+\
                           if [ -f \"$PREFIX_DIR/etc/tls/cert.pem\" ]; then\n\
              \x20 export SSL_CERT_FILE=\"${{SSL_CERT_FILE:-$PREFIX_DIR/etc/tls/cert.pem}}\"\n\
              fi\n\

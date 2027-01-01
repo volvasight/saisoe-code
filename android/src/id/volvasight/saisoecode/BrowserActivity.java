@@ -22,6 +22,8 @@ import android.graphics.drawable.GradientDrawable;
 import android.view.Gravity;
 import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
 import android.widget.ProgressBar;
@@ -29,6 +31,9 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import org.json.JSONArray;
+
+import java.util.ArrayList;
+import java.util.List;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
@@ -50,6 +55,10 @@ import java.nio.charset.StandardCharsets;
  */
 public class BrowserActivity extends Activity {
     private WebView webView;
+    private final List<WebView> tabs = new ArrayList<>();
+    private int activeTab = 0;
+    private LinearLayout tabStrip;
+    private FrameLayout webContainer;
     private EditText urlBar;
     private TextView lockView;
     private TextView backBtn;
@@ -75,6 +84,16 @@ public class BrowserActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.parseColor("#202124"));
+
+        // Chrome-like tab strip: active tab, close (x), new tab (+).
+        HorizontalScrollView tabScroll = new HorizontalScrollView(this);
+        tabScroll.setHorizontalScrollBarEnabled(false);
+        tabStrip = new LinearLayout(this);
+        tabStrip.setOrientation(LinearLayout.HORIZONTAL);
+        tabStrip.setGravity(Gravity.CENTER_VERTICAL);
+        tabStrip.setPadding(dp(4), dp(4), dp(4), 0);
+        tabScroll.addView(tabStrip);
+        root.addView(tabScroll);
 
         // Chrome-like headbar: one slim dark row, round URL pill.
         LinearLayout bar = new LinearLayout(this);
@@ -156,58 +175,11 @@ public class BrowserActivity extends Activity {
         root.addView(progress, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(2)));
 
-        webView = new WebView(this);
-        WebSettings ws = webView.getSettings();
-        ws.setJavaScriptEnabled(true);
-        ws.setDomStorageEnabled(true);
-        ws.setAllowFileAccess(false);
-        ws.setAllowContentAccess(false);
-        ws.setDatabaseEnabled(true);
-        ws.setMediaPlaybackRequiresUserGesture(true);
-        webView.setWebChromeClient(new WebChromeClient() {
-            @Override
-            public void onProgressChanged(WebView view, int newProgress) {
-                handler.post(() -> {
-                    progress.setProgress(newProgress);
-                    progress.setVisibility(newProgress >= 100 ? View.GONE : View.VISIBLE);
-                });
-            }
-        });
-        webView.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) ->
-                setStatus("Download blocked: " + url));
-        webView.setWebViewClient(new WebViewClient() {
-            @Override
-            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                Uri uri = request.getUrl();
-                if (uri == null) return true;
-                if (isAllowedUrl(uri.toString())) return false;
-                setStatus("Blocked navigation: " + uri);
-                return true;
-            }
-
-            @Override
-            public void onPageStarted(WebView view, String url, Bitmap favicon) {
-                pageLoading = true;
-                handler.post(() -> {
-                    urlBar.setText(url);
-                    updateChrome(url);
-                });
-            }
-
-            @Override
-            public void onPageFinished(WebView view, String url) {
-                pageLoading = false;
-                handler.post(() -> {
-                    urlBar.setText(url);
-                    updateChrome(url);
-                });
-            }
-        });
-        LinearLayout.LayoutParams webLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        root.addView(webView, webLp);
+        webContainer = new FrameLayout(this);
+        root.addView(webContainer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         setContentView(root);
-        webView.loadUrl("about:blank");
+        newTab("about:blank");
 
         new Thread(this::pollLoop, "saisoe-browser-poll").start();
     }
@@ -215,10 +187,9 @@ public class BrowserActivity extends Activity {
     @Override
     protected void onDestroy() {
         polling = false;
-        if (webView != null) {
-            webView.destroy();
-            webView = null;
-        }
+        for (WebView t : tabs) t.destroy();
+        tabs.clear();
+        webView = null;
         super.onDestroy();
     }
 
@@ -318,6 +289,174 @@ public class BrowserActivity extends Activity {
         return !(loopback && port == SaisoeService.DAEMON_PORT);
     }
 
+
+
+    /** Interactive-element snapshot (agent-browser pattern): assigns
+     *  stable refs @e1.. via data-saisoe-ref so click/type/annotate
+     *  can target the same numbers. */
+    private static final String SNAPSHOT_JS =
+            "(function(){var sel='a[href],button,input,textarea,select,[role=button],[role=link],[onclick]';"
+            + "var els=document.querySelectorAll(sel);var out=[];var n=0;"
+            + "for(var i=0;i<els.length&&n<200;i++){var el=els[i];var r=el.getBoundingClientRect();"
+            + "if(r.width===0&&r.height===0)continue;"
+            + "n++;el.setAttribute('data-saisoe-ref','e'+n);"
+            + "var role=el.getAttribute('role')||el.tagName.toLowerCase();"
+            + "var text=(el.innerText||el.value||el.placeholder||el.getAttribute('aria-label')||'').trim().slice(0,120);"
+            + "out.push({ref:'@e'+n,role:role,text:text,"
+            + "selector:'[data-saisoe-ref=\"e'+n+'\"]',"
+            + "x:Math.round(r.x),y:Math.round(r.y),w:Math.round(r.width),h:Math.round(r.height)});}"
+            + "return JSON.stringify({title:document.title,url:location.href,elements:out});})()";
+
+    private static String resolveRef(String selector) {
+        if (selector != null && selector.startsWith("@e")) {
+            return "[data-saisoe-ref=\"" + selector.substring(1) + "\"]";
+        }
+        return selector;
+    }
+
+    // ---- tabs ----
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private WebView makeWebView() {
+        WebView w = new WebView(this);
+        WebSettings ws = w.getSettings();
+        ws.setJavaScriptEnabled(true);
+        ws.setDomStorageEnabled(true);
+        ws.setAllowFileAccess(false);
+        ws.setAllowContentAccess(false);
+        ws.setDatabaseEnabled(true);
+        ws.setMediaPlaybackRequiresUserGesture(true);
+        w.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onProgressChanged(WebView view, int newProgress) {
+                if (view != webView) return;
+                handler.post(() -> {
+                    progress.setProgress(newProgress);
+                    progress.setVisibility(newProgress >= 100 ? View.GONE : View.VISIBLE);
+                });
+            }
+        });
+        w.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) ->
+                setStatus("Download blocked: " + url));
+        w.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                Uri uri = request.getUrl();
+                if (uri == null) return true;
+                if (isAllowedUrl(uri.toString())) return false;
+                setStatus("Blocked navigation: " + uri);
+                return true;
+            }
+
+            @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                if (view == webView) pageLoading = true;
+                handler.post(() -> {
+                    if (view == webView) {
+                        urlBar.setText(url);
+                        updateChrome(url);
+                    }
+                    refreshTabStrip();
+                });
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                if (view == webView) pageLoading = false;
+                handler.post(() -> {
+                    if (view == webView) {
+                        urlBar.setText(url);
+                        updateChrome(url);
+                    }
+                    refreshTabStrip();
+                });
+            }
+        });
+        return w;
+    }
+
+    private void newTab(String url) {
+        WebView w = makeWebView();
+        tabs.add(w);
+        switchTab(tabs.size() - 1);
+        w.loadUrl(url);
+    }
+
+    private void switchTab(int index) {
+        if (index < 0 || index >= tabs.size()) return;
+        activeTab = index;
+        webView = tabs.get(index);
+        webContainer.removeAllViews();
+        webContainer.addView(webView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        String url = webView.getUrl();
+        urlBar.setText(url != null ? url : "");
+        updateChrome(url);
+        refreshTabStrip();
+    }
+
+    private void closeTab(int index) {
+        if (index < 0 || index >= tabs.size()) return;
+        WebView w = tabs.remove(index);
+        if (w.getParent() != null) ((ViewGroup) w.getParent()).removeView(w);
+        w.destroy();
+        if (tabs.isEmpty()) {
+            newTab("about:blank");
+            return;
+        }
+        switchTab(Math.min(index, tabs.size() - 1));
+    }
+
+    private void refreshTabStrip() {
+        if (tabStrip == null) return;
+        tabStrip.removeAllViews();
+        for (int i = 0; i < tabs.size(); i++) {
+            final int idx = i;
+            WebView w = tabs.get(i);
+            String title = w.getTitle();
+            if (title == null || title.isEmpty()) {
+                String u = w.getUrl();
+                title = (u == null || u.equals("about:blank")) ? "New tab" : u;
+            }
+            if (title.length() > 24) title = title.substring(0, 24) + "\u2026";
+            LinearLayout chip = new LinearLayout(this);
+            chip.setOrientation(LinearLayout.HORIZONTAL);
+            chip.setGravity(Gravity.CENTER_VERTICAL);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(Color.parseColor(i == activeTab ? "#303134" : "#202124"));
+            bg.setCornerRadius(dp(8));
+            chip.setBackground(bg);
+            chip.setPadding(dp(10), dp(4), dp(4), dp(4));
+            TextView label = new TextView(this);
+            label.setText(title);
+            label.setTextColor(Color.parseColor(i == activeTab ? "#e8eaed" : "#9aa0a6"));
+            label.setTextSize(13);
+            label.setSingleLine(true);
+            label.setOnClickListener(v -> switchTab(idx));
+            chip.addView(label);
+            TextView close = new TextView(this);
+            close.setText("\u00d7");
+            close.setTextColor(Color.parseColor("#9aa0a6"));
+            close.setTextSize(16);
+            close.setGravity(Gravity.CENTER);
+            close.setLayoutParams(new LinearLayout.LayoutParams(dp(28), dp(32)));
+            close.setOnClickListener(v -> closeTab(idx));
+            chip.addView(close);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
+            lp.setMargins(0, 0, dp(4), 0);
+            tabStrip.addView(chip, lp);
+        }
+        TextView plus = new TextView(this);
+        plus.setText("+");
+        plus.setTextColor(Color.parseColor("#e8eaed"));
+        plus.setTextSize(20);
+        plus.setGravity(Gravity.CENTER);
+        plus.setLayoutParams(new LinearLayout.LayoutParams(dp(40), dp(36)));
+        plus.setOnClickListener(v -> newTab("about:blank"));
+        tabStrip.addView(plus);
+    }
+
     // ---- daemon command polling ----
 
     private void pollLoop() {
@@ -351,7 +490,11 @@ public class BrowserActivity extends Activity {
                     String url = args.optString("url", "");
                     if (!isAllowedUrl(url)) throw new Exception("blocked URL: " + url);
                     pageLoading = true;
-                    handler.post(() -> webView.loadUrl(url));
+                    boolean newTab = args.optBoolean("new_tab", false);
+                    handler.post(() -> {
+                        if (newTab) newTab(url);
+                        else webView.loadUrl(url);
+                    });
                     waitPageLoaded(30_000);
                     reply(id, true, pageInfo(), null);
                     break;
@@ -365,8 +508,16 @@ public class BrowserActivity extends Activity {
                     reply(id, true, new JSONObject(raw), null);
                     break;
                 }
+                case "snapshot": {
+                    String raw = evalJs(SNAPSHOT_JS, 15_000);
+                    JSONObject snap = new JSONObject(raw);
+                    JSONObject info = pageInfo();
+                    info.put("elements", snap.optJSONArray("elements"));
+                    reply(id, true, info, null);
+                    break;
+                }
                 case "click": {
-                    String selector = args.optString("selector", "");
+                    String selector = resolveRef(args.optString("selector", ""));
                     String text = args.optString("text", "");
                     String js = "(function(){var el=null;"
                             + "var sel=" + JSONObject.quote(selector) + ";var txt=" + JSONObject.quote(text) + ";"
@@ -390,7 +541,7 @@ public class BrowserActivity extends Activity {
                     break;
                 }
                 case "type": {
-                    String selector = args.optString("selector", "");
+                    String selector = resolveRef(args.optString("selector", ""));
                     String text = args.optString("text", "");
                     boolean submit = args.optBoolean("submit", false);
                     String js = "(function(){var el=document.querySelector(" + JSONObject.quote(selector) + ");"
@@ -422,6 +573,11 @@ public class BrowserActivity extends Activity {
                     break;
                 }
                 case "screenshot": {
+                    final JSONArray[] labels = new JSONArray[1];
+                    if (args.optBoolean("annotate", false)) {
+                        String raw = evalJs(SNAPSHOT_JS, 15_000);
+                        labels[0] = new JSONObject(raw).optJSONArray("elements");
+                    }
                     final String[] b64 = new String[1];
                     final Exception[] err = new Exception[1];
                     handler.post(() -> {
@@ -433,6 +589,33 @@ public class BrowserActivity extends Activity {
                             Canvas canvas = new Canvas(bmp);
                             canvas.drawColor(Color.WHITE);
                             webView.draw(canvas);
+                            if (labels[0] != null) {
+                                float scale = webView.getScale();
+                                android.graphics.Paint box = new android.graphics.Paint();
+                                box.setColor(Color.parseColor("#e8710a"));
+                                box.setStyle(android.graphics.Paint.Style.STROKE);
+                                box.setStrokeWidth(3f);
+                                android.graphics.Paint bg = new android.graphics.Paint();
+                                bg.setColor(Color.parseColor("#e8710a"));
+                                android.graphics.Paint fg = new android.graphics.Paint();
+                                fg.setColor(Color.WHITE);
+                                fg.setTextSize(28f);
+                                fg.setFakeBoldText(true);
+                                for (int i = 0; i < labels[0].length(); i++) {
+                                    JSONObject el = labels[0].optJSONObject(i);
+                                    if (el == null) continue;
+                                    float x = (float) (el.optDouble("x") * scale);
+                                    float y = (float) (el.optDouble("y") * scale);
+                                    float ew = (float) (el.optDouble("w") * scale);
+                                    float eh = (float) (el.optDouble("h") * scale);
+                                    if (y > h || x > w) continue;
+                                    canvas.drawRect(x, y, x + ew, y + eh, box);
+                                    String label = el.optString("ref", "").replace("@", "");
+                                    float tw = fg.measureText(label) + 12f;
+                                    canvas.drawRect(x, Math.max(0, y - 34f), x + tw, Math.max(34f, y), bg);
+                                    canvas.drawText(label, x + 6f, Math.max(26f, y - 8f), fg);
+                                }
+                            }
                             ByteArrayOutputStream bos = new ByteArrayOutputStream();
                             bmp.compress(Bitmap.CompressFormat.PNG, 100, bos);
                             bmp.recycle();
@@ -489,6 +672,18 @@ public class BrowserActivity extends Activity {
                 JSONObject o = new JSONObject();
                 o.put("url", webView.getUrl() != null ? webView.getUrl() : "");
                 o.put("title", webView.getTitle() != null ? webView.getTitle() : "");
+                JSONArray tabArr = new JSONArray();
+                for (int i = 0; i < tabs.size(); i++) {
+                    JSONObject t = new JSONObject();
+                    WebView w = tabs.get(i);
+                    t.put("index", i);
+                    t.put("active", i == activeTab);
+                    t.put("url", w.getUrl() != null ? w.getUrl() : "");
+                    t.put("title", w.getTitle() != null ? w.getTitle() : "");
+                    tabArr.put(t);
+                }
+                o.put("tabs", tabArr);
+                o.put("active_tab", activeTab);
                 out[0] = o;
             } catch (Exception ignored) {
                 out[0] = new JSONObject();

@@ -208,7 +208,7 @@ impl DaemonClient {
                 };
                 self.get_json(&path).await
             }
-            "browser_open" | "browser_text" | "browser_click" | "browser_type"
+            "browser_open" | "browser_text" | "browser_snapshot" | "browser_click" | "browser_type"
             | "browser_screenshot" | "browser_eval" | "browser_close" | "browser_status" => {
                 let action = name.strip_prefix("browser_").unwrap_or(name);
                 let mut payload = json!({ "action": action, "args": args.clone() });
@@ -345,10 +345,13 @@ pub fn mcp_tools() -> Vec<Value> {
         }),
         json!({
             "name": "browser_open",
-            "description": "FIRST CHOICE for opening any website: open a URL in the built-in SaIsoE agent browser (phone WebView, separate profile). Always use this instead of external Chrome or shell URL openers, unless the user explicitly asks for an external browser or this browser fails on that page. http/https only; the daemon's own loopback port is refused, other localhost ports work for dev previews. Returns url and title.",
+            "description": "FIRST CHOICE for opening any website: open a URL in the built-in SaIsoE agent browser (phone WebView, separate profile, multi-tab). Always use this instead of external Chrome or shell URL openers, unless the user explicitly asks for an external browser or this browser fails on that page. http/https only; the daemon's own loopback port is refused, other localhost ports work for dev previews. Set new_tab=true to open in a new tab; default reuses the active tab. Returns url, title and the tab list.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "url": { "type": "string" } },
+                "properties": {
+                    "url": { "type": "string" },
+                    "new_tab": { "type": "boolean", "default": false }
+                },
                 "required": ["url"]
             }
         }),
@@ -358,8 +361,13 @@ pub fn mcp_tools() -> Vec<Value> {
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
+            "name": "browser_snapshot",
+            "description": "Snapshot interactive elements of the active browser tab with stable refs @e1, @e2, ... (role, text, selector). Then browser_click/browser_type can target a ref like @e3 instead of guessing selectors. Re-snapshot after navigation.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
             "name": "browser_click",
-            "description": "Click an element in the agent browser by CSS selector or visible text.",
+            "description": "Click an element in the agent browser by snapshot ref (@eN), CSS selector, or visible text.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -405,7 +413,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }),
         json!({
             "name": "browser_status",
-            "description": "Built-in agent browser status: open, minimized, current URL and title.",
+            "description": "Built-in agent browser status: open, minimized, current URL/title, and open tabs with the active tab index.",
             "inputSchema": { "type": "object", "properties": {} }
         }),
     ]
@@ -515,10 +523,11 @@ mod tests {
         .await
         .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 18);
         assert!(tools.iter().any(|t| t["name"] == "saisoe_handoff"));
         assert!(tools.iter().any(|t| t["name"] == "saisoe_git_diff"));
         assert!(tools.iter().any(|t| t["name"] == "browser_open"));
         assert!(tools.iter().any(|t| t["name"] == "browser_screenshot"));
+        assert!(tools.iter().any(|t| t["name"] == "browser_snapshot"));
     }
 }

@@ -163,6 +163,19 @@ pub fn package_payload_ok(prefix: &Path, name: &str) -> Option<bool> {
                         .unwrap_or(false),
         );
     }
+    if name == "git" {
+        // bin/git alone proves nothing for https remotes: the
+        // git-remote-https helper (symlink to git-remote-http in the
+        // same package) must be present and runnable, or every
+        // clone/fetch over https dies (Hermes/uv psutil, v1.4.26).
+        return Some(
+            payload_file_ok(&prefix.join("bin/git"), "bin/git")
+                && payload_file_ok(
+                    &prefix.join("libexec/git-core/git-remote-https"),
+                    "libexec/git-core/git-remote-https",
+                ),
+        );
+    }
     if let Some(candidates) = package_payload_candidates(name) {
         return Some(
             candidates
@@ -1372,6 +1385,18 @@ Description: Cycle test
         assert_eq!(package_payload_ok(dir.path(), "cloudflared"), Some(true));
         write_exec(&bin.join("npm"), b"#!/usr/bin/env node\n");
         assert_eq!(package_payload_ok(dir.path(), "npm"), Some(true));
+        // git without its https helper is a broken install (v1.4.26
+        // Hermes report): bin/git alone must not count.
+        write_exec(&bin.join("git"), &fake_aarch64_elf());
+        assert_eq!(package_payload_ok(dir.path(), "git"), Some(false));
+        let core = dir.path().join("libexec/git-core");
+        std::fs::create_dir_all(&core).unwrap();
+        write_exec(&core.join("git-remote-http"), &fake_aarch64_elf());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("git-remote-http", core.join("git-remote-https")).unwrap();
+        #[cfg(not(unix))]
+        write_exec(&core.join("git-remote-https"), &fake_aarch64_elf());
+        assert_eq!(package_payload_ok(dir.path(), "git"), Some(true));
     }
 
     #[test]

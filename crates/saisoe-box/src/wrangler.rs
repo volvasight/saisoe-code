@@ -294,6 +294,10 @@ pub fn write_wrangler_wrappers(prefix: &Path) -> Result<WranglerInfo> {
          export GIT_CONFIG_NOSYSTEM=1\n\
          export GIT_CONFIG_SYSTEM=\"$PREFIX_DIR/etc/gitconfig\"\n\
          export GIT_CONFIG_GLOBAL=\"$HOME/.gitconfig\"\n\
+         export GIT_EXEC_PATH=\"$PREFIX_DIR/libexec/git-core\"
+\
+         export GIT_TEMPLATE_DIR=\"$PREFIX_DIR/share/git-core/templates\"
+\
          {workerd_env}\
          export ESBUILD_BINARY_PATH=\"${{ESBUILD_BINARY_PATH:-$PREFIX_DIR/bin/saisoe-esbuild}}\"\n\
          exec \"$PREFIX_DIR/bin/node\" \"$PREFIX_DIR/{wrangler_js}\" \"$@\"\n"

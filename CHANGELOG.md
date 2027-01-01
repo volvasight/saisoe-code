@@ -4,6 +4,39 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.27] - 2027-01-01
+
+### Fixed
+- **Hermes install died fetching psutil over https**
+  (`git: 'remote-https' is not a git command`): Termux git has its
+  exec dir compiled in as the Termux prefix, so it never looked in
+  the SaIsoE prefix where `git-remote-https` actually ships (in the
+  git package itself). `GIT_EXEC_PATH=$PREFIX/libexec/git-core` and
+  `GIT_TEMPLATE_DIR` are now pinned on every spawn — daemon child
+  env, engine/terminal sessions, Hermes/uv installer, MCP wrappers,
+  9router service, wrangler, shell shim/launcher/bashrc (existing
+  bashrc healed). The git package payload check also requires the
+  https helper, so a git install missing it reinstalls for real.
+  This fixes https clone/fetch for engines and the GitHub connector
+  too, not just Hermes.
+- **More broken DSML spellings**: missing closing quote with the tool
+  name after a stray `>` (`name="mcp_servers> browser_status`),
+  `mcp_servers__` prefix with inline JSON arguments, and broken
+  `name="board":"instructions"` parameters now parse into real
+  function calls. DSML that cannot be parsed at all becomes a short
+  "(unreadable tool call skipped)" notice instead of raw markup.
+
+### Added
+- **Multi-tab agent browser**: Chrome-like tab strip (active tab,
+  close, +), each tab its own WebView. `browser_open` gains
+  `new_tab` (default reuses the active tab, unchanged for engines);
+  text/snapshot/screenshot act on the active tab; status lists tabs.
+- **Browser snapshot refs** (agent-browser pattern, no Electron):
+  `browser_snapshot` lists interactive elements of the active tab
+  as `@e1`, `@e2`, ... with role/text/selector; `browser_click` and
+  `browser_type` accept a ref; `browser_screenshot` with
+  `annotate=true` overlays numbered labels matching the refs.
+
 ## [1.4.26] - 2027-01-01
 
 ### Fixed

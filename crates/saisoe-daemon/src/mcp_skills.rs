@@ -338,7 +338,9 @@ pub fn write_mcp_preset_wrappers(prefix: &Path) -> Result<(), String> {
              if [ -r \"$PREFIX_DIR/etc/tls/cert.pem\" ]; then export SSL_CERT_FILE=\"$PREFIX_DIR/etc/tls/cert.pem\"; fi\n\
              export GIT_CONFIG_NOSYSTEM=1\n\
              export GIT_CONFIG_SYSTEM=\"$PREFIX_DIR/etc/gitconfig\"\n\
-             if [ -n \"${HOME:-}\" ]; then export GIT_CONFIG_GLOBAL=\"$HOME/.gitconfig\"; fi\n";
+             if [ -n \"${HOME:-}\" ]; then export GIT_CONFIG_GLOBAL=\"$HOME/.gitconfig\"; fi\n\
+             export GIT_EXEC_PATH=\"$PREFIX_DIR/libexec/git-core\"\n\
+             export GIT_TEMPLATE_DIR=\"$PREFIX_DIR/share/git-core/templates\"\n";
     for mode in ["fetch", "sqlite"] {
         let script = format!(
             "{sh}PREFIX_DIR=\"${{PREFIX:-$(cd \"$(dirname \"$0\")/..\" 2>/dev/null && pwd)}}\"\n\
