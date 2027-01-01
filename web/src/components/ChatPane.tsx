@@ -1163,7 +1163,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                       type="button"
                       className="quick-agent-pill"
                       onClick={() => setSheet({ kind: "quick_agent" })}
-                      aria-label="Choose from all 5 engines"
+                      aria-label="Choose from all 4 engines"
                     >
                       <span>More</span>
                       <ChevronDown size={13} />

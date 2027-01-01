@@ -125,9 +125,6 @@ pub fn derived_env(kind: &AgentKind, preset: &NineRouterPreset) -> Vec<(String, 
             ("CODEX_API_KEY".into(), String::new()),
         ],
         AgentKind::OpenCodeAcp => vec![(KEY_API_KEY.into(), preset.api_key.clone())],
-        // Hermes reads provider/base_url/model from ~/.hermes/config.yaml
-        // (apply_hermes); the key itself only travels via env (key_env).
-        AgentKind::HermesCli => vec![(KEY_API_KEY.into(), preset.api_key.clone())],
         AgentKind::AgyCli => vec![
             (
                 "GOOGLE_GEMINI_BASE_URL".into(),
@@ -171,76 +168,7 @@ pub fn apply_preset_configs(home: &Path, preset: Option<&NineRouterPreset>) -> V
         result("opencode", apply_opencode(home, preset)),
         result("codex", apply_codex(home, preset)),
         result("agy", apply_agy(home, preset)),
-        result("hermes", apply_hermes(home, preset)),
     ]
-}
-
-/// Upserts a daemon-managed block in a YAML file between marker
-/// comments, preserving everything outside the markers. `None` removes
-/// the block. Shared by the Hermes model preset and MCP sync, which
-/// both write `~/.hermes/config.yaml`.
-pub fn upsert_managed_yaml_block(
-    path: &Path,
-    marker: &str,
-    block: Option<&str>,
-) -> Result<String, String> {
-    let start = format!("# saisoe:{marker}:start");
-    let end = format!("# saisoe:{marker}:end");
-    let existing = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    let mut out = String::new();
-    let mut rest = existing.as_str();
-    if let (Some(a), Some(b)) = (rest.find(&start), rest.find(&end)) {
-        if b > a {
-            out.push_str(&rest[..a]);
-            rest = &rest[b + end.len()..];
-            rest = rest.strip_prefix('\n').unwrap_or(rest);
-        }
-    }
-    out.push_str(rest);
-    if let Some(block) = block {
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str(&start);
-        out.push('\n');
-        out.push_str(block);
-        if !block.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str(&end);
-        out.push('\n');
-    }
-    if out != existing {
-        write_private_file(path, &out)?;
-    }
-    Ok(format!("written {}", path.display()))
-}
-
-fn yaml_quote(v: &str) -> String {
-    format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
-/// Hermes Agent preset: `model:` block in ~/.hermes/config.yaml with
-/// the documented custom (OpenAI-compatible) provider. The key is
-/// referenced by env name (`key_env`), never written to the file.
-fn apply_hermes(home: &Path, preset: Option<&NineRouterPreset>) -> Result<String, String> {
-    let path = home.join(".hermes/config.yaml");
-    match preset.filter(|p| p.is_active()) {
-        Some(p) => {
-            let block = format!(
-                "model:\n  provider: custom\n  base_url: {}\n  default: {}\n  key_env: {}\n",
-                yaml_quote(&p.openai_base_url()),
-                yaml_quote(if p.model.is_empty() { "Buddy" } else { &p.model }),
-                KEY_API_KEY,
-            );
-            upsert_managed_yaml_block(&path, "managed-model", Some(&block))
-        }
-        None => upsert_managed_yaml_block(&path, "managed-model", None),
-    }
 }
 
 // ---- shared helpers ----
@@ -710,9 +638,9 @@ mod tests {
             proxied.openai_base_url(),
             "http://127.0.0.1:45207/proxy/v1"
         );
-        let hermes = derived_env(&AgentKind::HermesCli, &p);
+        let opencode = derived_env(&AgentKind::OpenCodeAcp, &p);
         assert_eq!(
-            hermes,
+            opencode,
             vec![("NINEROUTER_API_KEY".into(), "test-key-not-real".into())]
         );
         let mut agy_preset = proxied.clone();
@@ -761,9 +689,9 @@ mod tests {
         let results = apply_preset_configs(home, Some(&preset()));
         assert!(results.iter().all(|r| r.ok), "{results:?}");
         let engines: Vec<&str> = results.iter().map(|r| r.engine.as_str()).collect();
-        assert_eq!(engines, vec!["opencode", "codex", "agy", "hermes"]);
+        assert_eq!(engines, vec!["opencode", "codex", "agy"]);
         // Removed engines get no config written anymore.
-        for rel in [".config/kilo", ".qwen", ".openclaw", ".muse"] {
+        for rel in [".config/kilo", ".qwen", ".openclaw", ".muse", ".hermes"] {
             assert!(!home.join(rel).exists(), "{rel} must not be created");
         }
 
@@ -791,13 +719,6 @@ mod tests {
         assert!(codex.contains("env_key = \"NINEROUTER_API_KEY\""));
         assert!(codex.contains("model_provider = \"nine_router\""));
         assert!(!codex.contains("model_providers.openai"));
-
-        let hermes = read(&home.join(".hermes/config.yaml"));
-        assert!(hermes.contains("provider: custom"), "{hermes}");
-        assert!(hermes.contains("base_url: \"http://127.0.0.1:20128/v1\""), "{hermes}");
-        assert!(hermes.contains("default: \"my-combo\""), "{hermes}");
-        assert!(hermes.contains("key_env: NINEROUTER_API_KEY"), "{hermes}");
-        assert!(!hermes.contains("test-key-not-real"), "{hermes}");
 
         let agy: Value =
             serde_json::from_str(&read(&home.join(".gemini/antigravity-cli/settings.json")))

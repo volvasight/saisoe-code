@@ -629,15 +629,15 @@ mod tests {
             "ANTHROPIC_BASE_URL".into(),
             "http://127.0.0.1:1/proxy".into()
         )));
-        let hermes_env = state
+        let opencode_env = state
             .child_env(
                 None,
-                state::engine_secret_keys(&AgentKind::HermesCli),
-                Some(&AgentKind::HermesCli),
+                state::engine_secret_keys(&AgentKind::OpenCodeAcp),
+                Some(&AgentKind::OpenCodeAcp),
             )
             .await;
-        assert!(hermes_env.contains(&("NINEROUTER_API_KEY".into(), "nine-key".into())));
-        assert!(!hermes_env.iter().any(|(k, _)| k == "NVIDIA_API_KEYS"));
+        assert!(opencode_env.contains(&("NINEROUTER_API_KEY".into(), "nine-key".into())));
+        assert!(!opencode_env.iter().any(|(k, _)| k == "NVIDIA_API_KEYS"));
         assert!(env.contains(&("ANTHROPIC_AUTH_TOKEN".into(), "nine-key".into())));
         assert!(env.contains(&("ANTHROPIC_API_KEY".into(), String::new())));
         assert!(env.contains(&("ANTHROPIC_MODEL".into(), "my-combo".into())));
@@ -2209,7 +2209,7 @@ else:
             .iter()
             .map(|e| e["id"].as_str().unwrap())
             .collect();
-        assert_eq!(ids, vec!["claude", "opencode", "agy", "codex", "hermes"]);
+        assert_eq!(ids, vec!["claude", "opencode", "agy", "codex"]);
 
         let info: serde_json::Value = http
             .get(format!("{daemon_url}/api/info"))
@@ -2220,11 +2220,11 @@ else:
             .json()
             .await
             .unwrap();
-        assert_eq!(info["engines"].as_array().unwrap().len(), 5);
+        assert_eq!(info["engines"].as_array().unwrap().len(), 4);
 
         // Installing a removed engine is rejected like an unknown one.
         for gone in [
-            "kilo", "qwen", "kimi", "minimax", "deepseek", "openclaw", "muse", "zcode",
+            "kilo", "qwen", "kimi", "minimax", "deepseek", "openclaw", "muse", "zcode", "hermes",
         ] {
             let bad_install = http
                 .post(format!("{daemon_url}/api/engines/{gone}/install"))

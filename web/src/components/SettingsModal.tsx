@@ -579,7 +579,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     ["codex", "Codex"],
     ["agy", "AGY"],
     ["opencode", "OpenCode"],
-    ["hermes", "Hermes"],
     ["terminal", "Terminal"],
   ];
 
@@ -1135,7 +1134,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       if (status.key_configured) void scanNineModels();
       setNineMsg(
         status.configured
-          ? "9router preset active for Claude Code, Codex, OpenCode, AGY and Hermes Agent."
+          ? "9router preset active for Claude Code, Codex, OpenCode and AGY."
           : "9router address saved. Add the API key to activate the preset."
       );
     } catch (e: unknown) {
@@ -2116,12 +2115,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </span>
               </div>
               <p className="modal-desc">
-                Fill in once: Claude Code, Codex, OpenCode, AGY, Hermes Agent
-                and Direct API are pointed at your 9router. The address may be a
+                Fill in once: Claude Code, Codex, OpenCode, AGY and Direct
+                API are pointed at your 9router. The address may be a
                 localhost or Tailscale host (with or without <code>/v1</code>); the model
                 must be a 9router combo/model with tool calling. The key is stored in
                 AndroidKeyStore and only handed to those engines — engine config files
-                reference it by environment variable, never in plain text. Hermes uses the same preset via its config.yaml.
+                reference it by environment variable, never in plain text.
               </p>
               {nineMsg && <div className="inspector-banner">{nineMsg}</div>}
               {(nineErr || nineStatus?.error) && (
@@ -2221,8 +2220,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
               <p className="modal-desc">
                 Optional backup: when 9router answers 429/5xx or cannot be reached,
-                Claude Code, Codex, OpenCode, Hermes Agent
-                and Direct API fall back to NVIDIA NIM through the local daemon proxy.
+                Claude Code, Codex, OpenCode and Direct API fall back to
+                NVIDIA NIM through the local daemon proxy.
                 Paste as many <code>nvapi-</code> keys as you like, one per line — they
                 rotate automatically and a rate-limited key cools down for a minute.
                 Keys stay in AndroidKeyStore and only the daemon proxy uses them; they

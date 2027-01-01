@@ -95,7 +95,6 @@ pub fn engine_secret_keys(kind: &AgentKind) -> &'static [&'static str] {
         AgentKind::ClaudeBridge => &["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"],
         AgentKind::AgyCli => &["GEMINI_API_KEY"],
         AgentKind::CodexCli => &["OPENAI_API_KEY", crate::nine_router::KEY_API_KEY],
-        AgentKind::HermesCli => &["NINEROUTER_API_KEY"],
         // The daemon calls the provider itself; the agent's shell commands need no key.
         AgentKind::DirectLlm => &[],
         AgentKind::OpenCodeAcp => MULTI_PROVIDER_KEYS,
@@ -114,7 +113,6 @@ pub fn terminal_agent_kind(command: &str) -> Option<AgentKind> {
         "agy" | "antigravity" => Some(AgentKind::AgyCli),
         "codex" => Some(AgentKind::CodexCli),
         "opencode" => Some(AgentKind::OpenCodeAcp),
-        "hermes" | "hermes-acp" => Some(AgentKind::HermesCli),
         _ => None,
     }
 }
@@ -587,7 +585,6 @@ impl AppState {
             Some(AgentKind::CodexCli) => Some("codex"),
             Some(AgentKind::AgyCli) => Some("agy"),
             Some(AgentKind::OpenCodeAcp) => Some("opencode"),
-            Some(AgentKind::HermesCli) => Some("hermes"),
             Some(AgentKind::PtyTerminal) | None => Some("terminal"),
             _ => None,
         };
@@ -607,7 +604,6 @@ impl AppState {
                     | AgentKind::CodexCli
                     | AgentKind::OpenCodeAcp
                     | AgentKind::AgyCli
-                    | AgentKind::HermesCli
             )
         }) {
             for (k, v) in secrets.iter() {

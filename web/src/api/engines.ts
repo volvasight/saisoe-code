@@ -57,17 +57,6 @@ export const NATIVE_ENGINE_SPECS: NativeEngineSpec[] = [
     tuiCommand: "codex",
     isAcp: false,
   },
-  {
-    id: "hermes",
-    kind: "hermes_cli",
-    label: "Hermes Agent",
-    shortLabel: "Hermes",
-    meta: "Nous Research · ACP",
-    provider: "hermes",
-    defaultCommand: "hermes-acp",
-    tuiCommand: "hermes",
-    isAcp: true,
-  },
 ];
 
 export const FLAGSHIP_ENGINE_IDS = new Set(["claude", "opencode", "agy", "codex"]);

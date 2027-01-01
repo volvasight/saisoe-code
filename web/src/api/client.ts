@@ -2,7 +2,6 @@ export type AgentKind =
   | "open_code_acp"
   | "agy_cli"
   | "codex_cli"
-  | "hermes_cli"
   | "removed_cli"
   | "generic_acp"
   | "direct_llm"
@@ -1124,8 +1123,6 @@ export function agentLabel(kind: AgentKind): string {
       return "AGY CLI";
     case "codex_cli":
       return "Codex CLI";
-    case "hermes_cli":
-      return "Hermes Agent";
     case "removed_cli":
       return "Engine removed";
     case "generic_acp":

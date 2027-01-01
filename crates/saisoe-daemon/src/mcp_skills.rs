@@ -397,7 +397,6 @@ pub const ENGINE_SUPPORT: &[EngineSupport] = &[
     EngineSupport { id: "codex", label: "Codex CLI", mcp: true, skills: true, note: "~/.codex/config.toml [mcp_servers], ~/.codex/skills" },
     EngineSupport { id: "opencode", label: "OpenCode", mcp: true, skills: true, note: "opencode.json mcp, ~/.config/opencode/skills" },
     EngineSupport { id: "agy", label: "AGY CLI", mcp: true, skills: false, note: "~/.gemini/config/mcp_config.json mcpServers; skills folder not yet proven" },
-    EngineSupport { id: "hermes", label: "Hermes Agent", mcp: true, skills: true, note: "~/.hermes/config.yaml mcp_servers, ~/.hermes/skills" },
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -408,9 +407,7 @@ pub struct SyncResult {
 }
 
 /// Global instruction files each engine reads on its own (including TUI
-/// sessions the daemon does not drive). Hermes reads AGENTS.md from the
-/// project root, so it relies on the daemon preamble + saisoe-ctl tool
-/// descriptions instead of a global file.
+/// sessions the daemon does not drive).
 const BROWSER_INSTRUCTION_FILES: &[(&str, &str)] = &[
     ("claude", ".claude/CLAUDE.md"),
     ("codex", ".codex/AGENTS.md"),
@@ -625,45 +622,6 @@ fn sync_codex(
     Ok(format!("written {}", path.display()))
 }
 
-/// Hermes MCP sync: `mcp_servers:` block in ~/.hermes/config.yaml
-/// (documented format). Env/header values are `${NAME}` references;
-/// the real values reach the Hermes process via child_env. The block
-/// is daemon-managed between markers, user config outside is kept.
-fn sync_hermes(home: &Path, servers: &[McpServer]) -> Result<String, String> {
-    let path = home.join(".hermes/config.yaml");
-    if servers.is_empty() {
-        return crate::nine_router::upsert_managed_yaml_block(&path, "managed-mcp", None);
-    }
-    fn q(v: &str) -> String {
-        format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""))
-    }
-    let mut block = String::from("mcp_servers:\n");
-    for s in servers {
-        block.push_str(&format!("  {}:\n", s.id));
-        if s.transport == "http" {
-            block.push_str(&format!("    url: {}\n", q(&s.url)));
-            if !s.header_names.is_empty() {
-                block.push_str("    headers:\n");
-                for h in &s.header_names {
-                    block.push_str(&format!("      {}: \"${{{}}}\"\n", h, h));
-                }
-            }
-        } else {
-            block.push_str(&format!("    command: {}\n", q(&s.command)));
-            let args: Vec<String> = s.args.iter().map(|a| q(a)).collect();
-            block.push_str(&format!("    args: [{}]\n", args.join(", ")));
-            if !s.env_names.is_empty() {
-                block.push_str("    env:\n");
-                for n in &s.env_names {
-                    block.push_str(&format!("      {}: \"${{{}}}\"\n", n, n));
-                }
-            }
-        }
-        block.push_str("    enabled: true\n");
-    }
-    crate::nine_router::upsert_managed_yaml_block(&path, "managed-mcp", Some(&block))
-}
-
 /// Merges enabled servers into every supported engine config under `home`,
 /// removing previously managed entries that are no longer enabled. User
 /// entries (including saisoe-ctl, which is registered per session, not in
@@ -736,7 +694,6 @@ pub fn sync_mcp_configs(
         ),
         sync_result("codex", sync_codex(home, &enabled, managed_prev)),
         sync_result("opencode", sync_opencode(home, &enabled, managed_prev)),
-        sync_result("hermes", sync_hermes(home, &enabled)),
         sync_result("agy", sync_agy(home, &enabled, managed_prev, saisoe_ctl)),
     ]
 }
@@ -1015,7 +972,6 @@ fn skill_engine_dirs(home: &Path) -> Vec<(&'static str, PathBuf)> {
         ("claude", home.join(".claude/skills")),
         ("codex", home.join(".codex/skills")),
         ("opencode", home.join(".config/opencode/skills")),
-        ("hermes", home.join(".hermes/skills")),
     ]
 }
 
@@ -2037,9 +1993,9 @@ mod tests {
         let results = sync_mcp_configs(home, &servers, &[], Some(Path::new("/prefix/bin/saisoe-ctl")));
         assert!(results.iter().all(|r| r.ok), "{results:?}");
         let engines: Vec<&str> = results.iter().map(|r| r.engine.as_str()).collect();
-        assert_eq!(engines, vec!["claude", "codex", "opencode", "hermes", "agy"]);
+        assert_eq!(engines, vec!["claude", "codex", "opencode", "agy"]);
         // Removed engines get no config written anymore.
-        for rel in [".config/kilo", ".qwen", ".openclaw", ".muse"] {
+        for rel in [".config/kilo", ".qwen", ".openclaw", ".muse", ".hermes"] {
             assert!(!home.join(rel).exists(), "{rel} must not be created");
         }
         let claude: Value = serde_json::from_str(&read(&home.join(".claude.json"))).unwrap();
@@ -2059,7 +2015,6 @@ mod tests {
             ".codex/config.toml",
             ".config/opencode/opencode.json",
             ".gemini/config/mcp_config.json",
-            ".hermes/config.yaml",
         ] {
             let text = read(&home.join(rel));
             assert!(text.contains("demo"), "{rel}: {text}");
@@ -2195,13 +2150,13 @@ mod tests {
         let results = spread_skill(home, "demo-skill", true);
         assert!(results.iter().all(|r| r.ok), "{results:?}");
         let engines: Vec<&str> = results.iter().map(|r| r.engine.as_str()).collect();
-        assert_eq!(engines, vec!["claude", "codex", "opencode", "hermes"]);
-        for rel in [".qwen/skills", ".openclaw/skills"] {
+        assert_eq!(engines, vec!["claude", "codex", "opencode"]);
+        for rel in [".qwen/skills", ".openclaw/skills", ".hermes/skills"] {
             assert!(!home.join(rel).exists(), "{rel} must not be created");
         }
         assert!(home.join(".claude/skills/demo-skill/SKILL.md").exists());
         assert!(home.join(".codex/skills/demo-skill/SKILL.md").exists());
-        assert!(home.join(".hermes/skills/demo-skill/SKILL.md").exists());
+        assert!(home.join(".config/opencode/skills/demo-skill/SKILL.md").exists());
         let listed = list_skills(home);
         assert_eq!(listed.len(), 1);
         assert!(listed[0].engines.iter().all(|e| e.ok));

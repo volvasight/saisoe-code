@@ -20,7 +20,6 @@ pub const TEAM_ENGINES: &[(&str, AgentKind, &str)] = &[
     ("codex", AgentKind::CodexCli, "Codex CLI"),
     ("agy", AgentKind::AgyCli, "AGY CLI"),
     ("opencode", AgentKind::OpenCodeAcp, "OpenCode"),
-    ("hermes", AgentKind::HermesCli, "Hermes Agent"),
 ];
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -142,7 +141,7 @@ pub fn validate_members(
     for m in members {
         let Some((id, kind, label)) = TEAM_ENGINES.iter().find(|(id, _, _)| *id == m.engine) else {
             return Err(anyhow!(
-                "unknown team engine `{}`; choose claude, codex, agy, opencode, or hermes",
+                "unknown team engine `{}`; choose claude, codex, agy, or opencode",
                 m.engine
             ));
         };
@@ -428,7 +427,8 @@ mod tests {
             .to_string()
             .contains("cap"));
         assert!(validate_members(&req(&["claude", "claude"]), 4).is_err());
-        assert!(validate_members(&req(&["hermes"]), 4).is_ok());
+        assert!(validate_members(&req(&["opencode"]), 4).is_ok());
+        assert!(validate_members(&req(&["hermes"]), 4).is_err());
         assert!(validate_members(&req(&["muse"]), 4).is_err());
         assert!(validate_members(&[], 4).is_err());
     }

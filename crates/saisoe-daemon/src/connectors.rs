@@ -23,7 +23,7 @@ pub const KEY_GITHUB_ACCESS: &str = "CONNECTOR_GITHUB_ACCESS";
 pub const KEY_CLOUDFLARE_ACCESS: &str = "CONNECTOR_CLOUDFLARE_ACCESS";
 
 /// Session kinds a connector can be toggled for, in UI order.
-pub const ACCESS_IDS: &[&str] = &["claude", "codex", "agy", "opencode", "hermes", "terminal"];
+pub const ACCESS_IDS: &[&str] = &["claude", "codex", "agy", "opencode", "terminal"];
 
 /// Access map for one connector: default all on. The stored value is
 /// the comma-separated list of DISABLED ids (empty/absent = all on).

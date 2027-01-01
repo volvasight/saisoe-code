@@ -1,9 +1,8 @@
 use anyhow::Result;
 use saisoe_box::{
-    bootstrap_prefix, ensure_bash_shim, parse_target_pkg, refresh_all_engine_wrappers,
-    cleanup_removed_muse, refresh_claude_native_wrapper, refresh_codex_native_wrapper,
-    refresh_hermes_wrappers,
-    write_saisoe_shell_launcher, DEFAULT_SAISOE_PKG,
+    bootstrap_prefix, cleanup_removed_hermes, cleanup_removed_muse, ensure_bash_shim,
+    parse_target_pkg, refresh_all_engine_wrappers, refresh_claude_native_wrapper,
+    refresh_codex_native_wrapper, write_saisoe_shell_launcher, DEFAULT_SAISOE_PKG,
 };
 use saisoe_core::{DbHandle, SessionStatus};
 use saisoe_daemon::claude_terminal;
@@ -123,8 +122,11 @@ async fn main() -> Result<()> {
     if refreshed > 0 {
         tracing::info!("refreshed {refreshed} engine launcher(s)");
     }
-    if let Err(e) = refresh_hermes_wrappers(&prefix_dir, &target_pkg) {
-        tracing::warn!("could not refresh the Hermes Agent launcher: {e:#}");
+    let hermes_cleaned = cleanup_removed_hermes(&prefix_dir);
+    if hermes_cleaned > 0 {
+        tracing::info!(
+            "removed Hermes Agent artifact ({hermes_cleaned} path(s)); engine removed"
+        );
     }
     let muse_cleaned = cleanup_removed_muse(&prefix_dir);
     if muse_cleaned > 0 {

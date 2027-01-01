@@ -38,7 +38,7 @@ pub struct NativeEngineInstallResult {
 }
 
 pub fn is_known_engine_id(id: &str) -> bool {
-    matches!(id, "claude" | "opencode" | "agy" | "codex" | "hermes")
+    matches!(id, "claude" | "opencode" | "agy" | "codex")
 }
 
 fn which_on_path(bin: &str) -> bool {
@@ -64,7 +64,7 @@ fn wrapper_is_ours(prefix: &Path, bin_name: &str) -> bool {
 }
 
 /// Rewrites SaIsoE-written engine wrappers that live in this registry
-/// (currently AGY; Claude/Codex/Muse wrappers are refreshed by their own
+/// (currently AGY; Claude/Codex wrappers are refreshed by their own
 /// modules) so app updates reach existing installs without reinstalling
 /// engines. Wrappers not written by SaIsoE Code are left alone. Returns how
 /// many wrappers were refreshed.
@@ -79,7 +79,7 @@ pub fn refresh_all_engine_wrappers(prefix: &Path, target_pkg: &str) -> usize {
 }
 
 pub fn inspect_all_native_engines(prefix: &Path) -> Vec<NativeEngineStatus> {
-    let mut out = Vec::with_capacity(5);
+    let mut out = Vec::with_capacity(4);
 
     // 1. Claude Code
     let cn = inspect_native_claude_status(prefix);
@@ -175,31 +175,6 @@ pub fn inspect_all_native_engines(prefix: &Path) -> Vec<NativeEngineStatus> {
         upstream_url: "https://github.com/openai/codex".into(),
     });
 
-    // 5. Hermes Agent (Nous Research, Python venv in the prefix)
-    let hermes = crate::hermes_native::inspect_native_hermes_status(prefix);
-    out.push(NativeEngineStatus {
-        id: "hermes".into(),
-        agent_kind: "hermes_cli".into(),
-        name: "Hermes Agent".into(),
-        short_name: "Hermes".into(),
-        tagline: "Nous Research self-improving agent (memory, skills, MCP) via ACP; pinned upstream commit, Termux extra in a prefix venv. Routed via the 9router preset when it is on.".into(),
-        protocol: "acp".into(),
-        runtime: "python".into(),
-        installed: hermes.installed,
-        prereqs_ready: has_tool(prefix, "python") && has_tool(prefix, "uv"),
-        prereq_label: if has_tool(prefix, "python") && has_tool(prefix, "uv") {
-            "python + uv ready".into()
-        } else {
-            "needs python + uv (auto-installed)".into()
-        },
-        version: hermes.version,
-        sha256: None,
-        wrapper_path: hermes.wrapper_path,
-        default_command: "hermes-acp".into(),
-        tui_command: "hermes".into(),
-        auth_hint: "With the 9router preset on, no extra login is needed. Otherwise run 'hermes model' in Terminal.".into(),
-        upstream_url: "https://github.com/NousResearch/hermes-agent".into(),
-    });
 
     out
 }
@@ -302,29 +277,6 @@ where
                 detail: "Installed official Codex CLI static binary.".into(),
             })
         }
-        "hermes" => {
-            ensure_pkg_prereqs(
-                prefix,
-                target_pkg,
-                &["python", "uv", "git", "ca-certificates"],
-                &log,
-            )
-            .await?;
-            let l2 = Arc::clone(&log);
-            let res = crate::hermes_native::install_hermes_native(prefix, target_pkg, move |s| {
-                if let Ok(mut cb) = l2.lock() {
-                    cb(s);
-                }
-            })
-            .await?;
-            Ok(NativeEngineInstallResult {
-                id: "hermes".into(),
-                version: res.version,
-                sha256: None,
-                wrapper_path: res.wrapper_path,
-                detail: "Installed Hermes Agent (pinned commit, termux extra) into a prefix venv.".into(),
-            })
-        }
         other => Err(anyhow!("unknown native engine id: `{other}`")),
     }
 }
@@ -362,10 +314,7 @@ pub fn uninstall_engine_by_id(prefix: &Path, id: &str) -> Result<usize> {
         if store.symlink_metadata().is_ok() && crate::prefix::remove_path_any(&store).is_ok() {
             removed += 1;
         }
-        let mut rels = vec![format!("bin/{id}"), format!("home/.local/bin/{id}")];
-        if id == "hermes" {
-            rels.push("bin/hermes-acp".to_string());
-        }
+        let rels = [format!("bin/{id}"), format!("home/.local/bin/{id}")];
         for rel in rels {
             let path = prefix.join(&rel);
             if path.symlink_metadata().is_ok()
@@ -404,22 +353,47 @@ pub fn cleanup_removed_muse(prefix: &Path) -> usize {
     removed
 }
 
+/// Hermes Agent was removed (its install kept failing on-device).
+/// Delete its prefix venv, SaIsoE wrappers and `~/.hermes` config/skills
+/// folder so the space comes back; old sessions parse to the Removed
+/// tombstone and stay readable. Foreign `bin/hermes*` wrappers (not
+/// written by SaIsoE Code) are left alone. Returns paths removed.
+pub fn cleanup_removed_hermes(prefix: &Path) -> usize {
+    let mut removed = 0;
+    for rel in ["home/.local/share/hermes", "home/.hermes"] {
+        let path = prefix.join(rel);
+        if path.symlink_metadata().is_ok() && crate::prefix::remove_path_any(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    for name in ["hermes", "hermes-acp"] {
+        let path = prefix.join("bin").join(name);
+        if wrapper_is_ours(prefix, name)
+            && path.symlink_metadata().is_ok()
+            && crate::prefix::remove_path_any(&path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::prefix::DEFAULT_SAISOE_PKG;
 
     #[test]
-    fn inspect_all_native_engines_returns_5_engines() {
+    fn inspect_all_native_engines_returns_4_engines() {
         let tmp = tempfile::tempdir().unwrap();
         let list = inspect_all_native_engines(tmp.path());
-        assert_eq!(list.len(), 5);
+        assert_eq!(list.len(), 4);
         let ids: Vec<&str> = list.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, vec!["claude", "opencode", "agy", "codex", "hermes"]);
+        assert_eq!(ids, vec!["claude", "opencode", "agy", "codex"]);
         let kinds: Vec<&str> = list.iter().map(|e| e.agent_kind.as_str()).collect();
         assert_eq!(
             kinds,
-            vec!["claude_bridge", "open_code_acp", "agy_cli", "codex_cli", "hermes_cli"]
+            vec!["claude_bridge", "open_code_acp", "agy_cli", "codex_cli"]
         );
         for e in &list {
             assert!(is_known_engine_id(&e.id));
@@ -427,7 +401,7 @@ mod tests {
             assert!(!e.tui_command.is_empty());
         }
         // Engines removed in v1.4.12 are no longer known/installable.
-        for gone in ["kilo", "qwen", "kimi", "minimax", "deepseek", "openclaw", "muse", "zcode"] {
+        for gone in ["kilo", "qwen", "kimi", "minimax", "deepseek", "openclaw", "muse", "zcode", "hermes"] {
             assert!(!is_known_engine_id(gone), "{gone}");
         }
     }
@@ -435,7 +409,7 @@ mod tests {
     #[tokio::test]
     async fn installing_a_removed_engine_is_rejected() {
         let tmp = tempfile::tempdir().unwrap();
-        for gone in ["kilo", "qwen", "kimi", "minimax", "deepseek", "openclaw", "muse", "zcode"] {
+        for gone in ["kilo", "qwen", "kimi", "minimax", "deepseek", "openclaw", "muse", "zcode", "hermes"] {
             let err = install_native_engine_by_id(gone, tmp.path(), DEFAULT_SAISOE_PKG, |_| {})
                 .await
                 .unwrap_err();
@@ -459,5 +433,41 @@ mod tests {
         let n = refresh_all_engine_wrappers(prefix, DEFAULT_SAISOE_PKG);
         assert_eq!(n, 1);
         assert!(!std::fs::read_to_string(prefix.join("bin/agy")).unwrap().contains("stale"));
+    }
+
+    #[test]
+    fn cleanup_removed_hermes_removes_venv_wrappers_and_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path();
+        std::fs::create_dir_all(prefix.join("home/.local/share/hermes/venv/bin")).unwrap();
+        std::fs::write(prefix.join("home/.local/share/hermes/venv/bin/hermes"), "x").unwrap();
+        std::fs::create_dir_all(prefix.join("home/.hermes/skills")).unwrap();
+        std::fs::write(prefix.join("home/.hermes/config.yaml"), "model: x\n").unwrap();
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        for name in ["hermes", "hermes-acp"] {
+            std::fs::write(
+                prefix.join("bin").join(name),
+                "#!/bin/sh\n# [SaIsoE Code] Hermes Agent wrapper\n",
+            )
+            .unwrap();
+        }
+        // Unrelated files stay.
+        std::fs::write(prefix.join("bin/claude"), "# [SaIsoE Code] Claude\n").unwrap();
+        std::fs::create_dir_all(prefix.join("home/.claude")).unwrap();
+
+        assert_eq!(cleanup_removed_hermes(prefix), 4);
+        assert!(!prefix.join("home/.local/share/hermes").exists());
+        assert!(!prefix.join("home/.hermes").exists());
+        assert!(!prefix.join("bin/hermes").exists());
+        assert!(!prefix.join("bin/hermes-acp").exists());
+        assert!(prefix.join("bin/claude").exists());
+        assert!(prefix.join("home/.claude").exists());
+        // Idempotent: a second start removes nothing.
+        assert_eq!(cleanup_removed_hermes(prefix), 0);
+
+        // A foreign bin/hermes (not written by SaIsoE Code) is left alone.
+        std::fs::write(prefix.join("bin/hermes"), "#!/bin/sh\necho foreign\n").unwrap();
+        assert_eq!(cleanup_removed_hermes(prefix), 0);
+        assert!(prefix.join("bin/hermes").exists());
     }
 }

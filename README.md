@@ -14,8 +14,8 @@ ARM64 yang menjalankan CLI coding agent resmi langsung di ponsel atau
 tablet — tanpa PRoot, tanpa emulasi container, dan tanpa bergantung pada
 Termux.
 
-Lima engine dapat dipasang dan dijalankan dari satu aplikasi: **Claude
-Code**, **Codex CLI**, **AGY CLI**, **OpenCode**, dan **Hermes Agent**.
+Empat engine dapat dipasang dan dijalankan dari satu aplikasi: **Claude
+Code**, **Codex CLI**, **AGY CLI**, dan **OpenCode**.
 Engine dapat diarahkan ke **9router** melalui preset satu kali isi, dengan
 **NVIDIA NIM** sebagai cadangan multi-key. Tersedia pula mode tim
 multi-engine, browser agent bawaan, konektor GitHub dan Cloudflare, MCP dan
@@ -41,8 +41,7 @@ skill bersama, serta pembaruan OTA dari GitHub Releases.
    sumber tersebut bila Android memintanya.
 3. Buka **Settings → Engines** untuk memasang engine yang ingin dipakai.
    Binary engine diunduh dari sumber resminya dan tidak dibundel di dalam
-   APK. Hermes Agent dipasang dari commit upstream yang dipin ke venv di
-   prefix aplikasi.
+   APK.
 4. Pembaruan berikutnya tersedia dari dalam aplikasi (OTA, lihat
    [Pembaruan](#pembaruan-ota)) dan menimpa instalasi lama tanpa
    menghilangkan sesi, engine, atau pengaturan.
@@ -60,7 +59,6 @@ SaIsoE Code ke **Tidak dibatasi** (Unrestricted) di pengaturan Android.
 | **Codex CLI** | Static musl | `exec --json` | `codex` |
 | **AGY CLI** | Standalone Bionic | ACP v1 | `agy` |
 | **OpenCode** | Bionic pkg | ACP v1 | `opencode` |
-| **Hermes Agent** | Python venv (extra `termux`, commit dipin) | ACP | `hermes` |
 
 Selain engine CLI, tersedia provider **Direct API** dan host **Remote SSH**
 dari tab Engines yang sama.
@@ -105,11 +103,11 @@ Tab **Settings → Models** menampung pengaturan model:
   dengan atau tanpa `/v1`; akhiran endpoint seperti `/v1/messages`
   dinormalkan, awalan reverse-proxy dipertahankan), API key 9router milik
   sendiri, dan model/combo bawaan yang mendukung tool calling. Preset
-  mengarahkan Claude Code, Codex, OpenCode, AGY, Hermes Agent, dan Direct
-  API ke 9router tersebut.
+  mengarahkan Claude Code, Codex, OpenCode, AGY, dan Direct API ke
+  9router tersebut.
 - **NVIDIA NIM (backup 9router)** — menerima banyak key `nvapi-` (satu per
   baris) dan satu model NIM hosted. Bila terisi, engine preset (Claude
-  Code, Codex, OpenCode, Hermes Agent, Direct API) melewati proxy daemon
+  Code, Codex, OpenCode, Direct API) melewati proxy daemon
   yang mencoba 9router lebih dulu, lalu beralih ke NVIDIA NIM saat 429/5xx
   atau koneksi gagal, dengan rotasi key round-robin dan cooldown 60 detik
   untuk key yang terkena rate limit. Format Anthropic Messages dan OpenAI
@@ -133,7 +131,7 @@ aplikasi.
 **Settings → MCP** — tambahkan server MCP satu kali, stdio
 (command/args/env) atau HTTP/SSE (URL/headers), uji koneksinya dari daemon
 (initialize + tools/list), lalu server tersebut digabungkan ke konfigurasi
-Claude Code, Codex, OpenCode, AGY, dan Hermes Agent dengan mempertahankan entri milik
+Claude Code, Codex, OpenCode, dan AGY dengan mempertahankan entri milik
 pengguna. Nilai env/header rahasia disimpan di AndroidKeyStore dan
 direferensikan dengan nama. Preset satu klik tersedia untuk Context7,
 GitHub, Tavily, Fetch, Sequential Thinking, Memory, SQLite, dan browser
@@ -149,8 +147,8 @@ atau folder di ponsel, termasuk repositori yang berisi banyak skill
 sekaligus. Skill disimpan terpusat (`~/.saisoe/skills`), divalidasi
 (`SKILL.md` wajib; symlink keluar, path traversal, dan pohon berkas
 kelewat besar ditolak; script skill tidak pernah dijalankan), lalu disebar
-ke folder skill Claude Code, Codex, OpenCode, dan Hermes Agent
-(`~/.hermes/skills`). Folder skill AGY belum terbukti. Menonaktifkan atau menghapus skill memperbarui semua
+ke folder skill Claude Code, Codex, dan OpenCode. Folder skill AGY
+belum terbukti. Menonaktifkan atau menghapus skill memperbarui semua
 engine, dan folder yang diletakkan sendiri tidak pernah ditimpa.
 
 Skill **ponytail** dan **caveman** (29 skill) sudah termasuk sebagai
@@ -212,7 +210,7 @@ kali dan dipakai bersama:
   dapat dipakai.
 
 Setiap konektor memiliki **toggle akses per engine** (Claude, Codex, AGY,
-OpenCode, Hermes) dan Terminal; bawaan semua menyala. Engine yang dimatikan
+OpenCode) dan Terminal; bawaan semua menyala. Engine yang dimatikan
 tidak menerima token sama sekali. Perubahan toggle berlaku untuk sesi baru;
 sesi yang sudah berjalan tetap memegang token yang diterimanya saat mulai,
 jadi tutup dan buka sesi baru untuk menerapkan perubahan atau pencabutan.

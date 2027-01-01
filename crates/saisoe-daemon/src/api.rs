@@ -1497,7 +1497,7 @@ async fn create_session(
     if kind.is_removed() {
         return err_resp(
             StatusCode::BAD_REQUEST,
-            "that engine was removed in SaIsoE Code v1.4.12; choose Claude Code, Codex, AGY, OpenCode, or Hermes Agent",
+            "that engine was removed from SaIsoE Code; choose Claude Code, Codex, AGY, or OpenCode",
         );
     }
     let profile = state

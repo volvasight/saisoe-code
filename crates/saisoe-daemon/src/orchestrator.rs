@@ -13,7 +13,7 @@ use chrono::Utc;
 use saisoe_agents::acp::{resolve_executable, split_command};
 use saisoe_agents::bridge::{
     build_bridge_launch_with_cwd, build_native_agy_launch, build_native_codex_launch,
-    build_native_glibc_claude_launch, build_native_hermes_launch, build_native_opencode_launch,
+    build_native_glibc_claude_launch, build_native_opencode_launch,
     write_bridge_handoff_file,
 };
 use saisoe_agents::claude_cli::{self, ClaudeCliOptions};
@@ -175,7 +175,7 @@ pub async fn set_session_status(
 }
 
 pub const REMOVED_ENGINE_MSG: &str =
-    "This session's engine was removed in SaIsoE Code v1.4.12, so it can no longer run. Start a new session with Claude Code, Codex, AGY, OpenCode, or Hermes Agent.";
+    "This session's engine was removed from SaIsoE Code, so it can no longer run. Start a new session with Claude Code, Codex, AGY, or OpenCode.";
 
 pub const AGENT_BUSY_IN_CHAT: &str =
     "The agent is still working in chat. Stop the turn or wait for it to finish before opening it in the terminal.";
@@ -958,19 +958,6 @@ pub async fn attach_session_tui(state: &AppState, session_id: &str) -> Result<(S
                     !t.is_empty() && t != "default"
                 });
             build_native_codex_launch(&state.prefix_dir, resume_sid.as_deref())
-        }
-        AgentKind::HermesCli => {
-            let resume_sid = state
-                .db
-                .get_setting(format!("hermes_sid:{}", session.id))
-                .await
-                .ok()
-                .flatten()
-                .filter(|s| {
-                    let t = s.trim();
-                    !t.is_empty() && t != "default"
-                });
-            build_native_hermes_launch(&state.prefix_dir, resume_sid.as_deref())
         }
         AgentKind::RemovedCli => return Err(anyhow!(REMOVED_ENGINE_MSG)),
         AgentKind::ClaudeBridge => {
@@ -2248,7 +2235,7 @@ fn read_board_excerpts(project_root: &Path) -> Vec<(String, String)> {
 fn build_board_preamble(project_root: &Path) -> String {
     let docs = read_board_excerpts(project_root);
     // Always carry the browser-first rule: this preamble reaches Claude
-    // (--append-system-prompt, every turn) and Codex/Hermes/ACP engines
+    // (--append-system-prompt, every turn) and Codex/ACP engines
     // (OpenCode, AGY) on their first prompt. Without it engines reached
     // for external Chrome unless the user explicitly said otherwise.
     let mut out = String::from(saisoe_agents::BROWSER_FIRST_INSTRUCTION);

@@ -102,7 +102,6 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     ["codex", "Codex CLI"],
     ["agy", "AGY CLI"],
     ["opencode", "OpenCode"],
-    ["hermes", "Hermes Agent"],
   ];
   const [teamPicked, setTeamPicked] = useState<Record<string, boolean>>({
     claude: true,

@@ -4,6 +4,30 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.29] - 2027-01-02
+
+### Removed
+- **Hermes Agent removed.** Its install kept failing on the phone
+  (venv/git fetch errors on every attempt), so the engine is gone
+  rather than left broken. Four engines remain: Claude Code, Codex
+  CLI, AGY CLI, OpenCode. Old Hermes sessions stay readable as
+  "Engine removed"; the leftover venv, `~/.hermes`, and Hermes
+  launcher wrappers are deleted automatically at daemon start. No
+  replacement engine was added.
+
+### Fixed
+- **AGY browser tool calls rejected over mangled names**: AGY
+  namespaces MCP tools with a server hash
+  (`saisoe_86a5a797_browser_status`), and combo models emit that
+  name in DSML text with spaces/dots or dropped segments
+  (`saisoe 86a5a797 browser status`, `86a5a797 browser status`,
+  `saisoe 86a5a797.browser status`), so every call failed and the
+  model looped retrying. The daemon proxy now maps the emitted name
+  back to a tool AGY actually declared in the request (hash/space/
+  dot variants, native functionCall parts too), extracts nested
+  inline JSON arguments, and accepts unclosed/self-closing invoke
+  tags instead of skipping them as unreadable.
+
 ## [1.4.28] - 2027-01-02
 
 ### Fixed
