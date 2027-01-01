@@ -953,6 +953,13 @@ export const api = {
     req<NineRouterServiceStatus>("/api/nine-router/service/stop", { method: "POST" }),
   restartNineRouterService: () =>
     req<NineRouterServiceStatus>("/api/nine-router/service/restart", { method: "POST" }),
+  getNineRouterDashboardPassword: () =>
+    req<{ password: string }>("/api/nine-router/service/password", { method: "POST" }),
+  importNineRouterData: (path: string, deleteSource: boolean) =>
+    req<{ files: number; backup: string | null; source_deleted: boolean }>(
+      "/api/nine-router/service/import",
+      { method: "POST", body: JSON.stringify({ path, delete_source: deleteSource }) }
+    ),
   setNineRouterAutostart: (autostart: boolean) =>
     req<NineRouterServiceStatus>("/api/nine-router/service", {
       method: "POST",

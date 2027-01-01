@@ -4,6 +4,20 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.22] - 2027-01-01
+
+### Added
+- **Built-in 9router dashboard password button** (Settings -> Models):
+  masked by default, Show/Copy on tap via an authenticated daemon
+  endpoint. The password is never logged.
+- **Import 9router data from shared storage**: Termux's private folder
+  is unreadable by other apps, so copy it once in Termux to
+  `~/storage/shared/9router-pindah`, then tap Import — no Terminal
+  needed in SaIsoE Code. The import validates the 9router structure,
+  backs up current data first, refuses while the service is running
+  or on symlinks, and can delete the source copy afterwards (it
+  contains provider keys).
+
 ## [1.4.21] - 2027-01-01
 
 ### Added

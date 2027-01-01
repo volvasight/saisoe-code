@@ -244,6 +244,14 @@ pub fn build_router(state: AppState) -> Router {
             post(restart_nine_router_service),
         )
         .route(
+            "/api/nine-router/service/password",
+            post(nine_router_dashboard_password),
+        )
+        .route(
+            "/api/nine-router/service/import",
+            post(import_nine_router_data),
+        )
+        .route(
             "/api/nvidia-backup",
             get(get_nvidia_backup).post(update_nvidia_backup),
         )
@@ -3058,6 +3066,55 @@ async fn restart_nine_router_service(State(state): State<AppState>) -> Response 
     let _ = crate::nine_router_service::stop(&state.nine_router_service).await;
     match crate::nine_router_service::start(&state.nine_router_service, &state.prefix_dir).await {
         Ok(()) => nine_router_service_status(&state).await,
+        Err(e) => service_error(e),
+    }
+}
+
+async fn nine_router_dashboard_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, None) {
+        return r;
+    }
+    match crate::nine_router_service::dashboard_password(&state.prefix_dir) {
+        Ok(password) => Json(json!({ "password": password })).into_response(),
+        Err(e) => service_error(e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct NineRouterImport {
+    path: Option<String>,
+    delete_source: Option<bool>,
+}
+
+async fn import_nine_router_data(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<NineRouterImport>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, None) {
+        return r;
+    }
+    let path = body
+        .path
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or_else(|| "/sdcard/9router-pindah".into());
+    match crate::nine_router_service::import_data(
+        &state.nine_router_service,
+        &state.prefix_dir,
+        std::path::Path::new(path.trim()),
+        body.delete_source.unwrap_or(true),
+    )
+    .await
+    {
+        Ok(result) => Json(json!({
+            "files": result.files,
+            "backup": result.backup,
+            "source_deleted": result.source_deleted,
+        }))
+        .into_response(),
         Err(e) => service_error(e),
     }
 }

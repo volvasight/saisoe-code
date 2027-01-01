@@ -88,9 +88,13 @@ Tab **Settings → Models** menampung pengaturan model:
   npm dipin) ke prefix aplikasi, Start/Stop/Restart, status, auto-start
   opsional, dan buka dashboard di browser bawaan. Hanya bind
   `127.0.0.1:20128`, data di `~/.9router`, password/JWT digenerate acak
-  (bukan bawaan upstream). Pindah dari Termux: salin folder `~/.9router`
-  dari Termux ke home aplikasi sekali, matikan instance di Termux, Start
-  yang bawaan, lalu arahkan preset di bawahnya ke
+  (bukan bawaan upstream); password dashboard bisa dilihat/disalin lewat
+  tombol Show/Copy di tab Models. Pindah dari Termux: matikan 9router di
+  Termux, jalankan
+  `mkdir -p ~/storage/shared/9router-pindah && cp -r ~/.9router/. ~/storage/shared/9router-pindah/`
+  di Termux, lalu ketuk **Import** di tab Models (tanpa Terminal di
+  aplikasi ini; data lama dibackup dulu, salinan sumber bisa dihapus
+  otomatis). Start yang bawaan, lalu arahkan preset di bawahnya ke
   `http://localhost:20128`. Port yang masih dipakai instance Termux
   dilaporkan sebagai error jelas.
 
