@@ -4,6 +4,25 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.24] - 2027-01-01
+
+### Fixed
+- **Hermes install died in `git init`** (`unable to access
+  '/data/data/com.termux/files/usr/etc/gitconfig' Permission
+  denied`, uv building psutil from git): prefix git has the Termux
+  system gitconfig compiled in, unreachable from this app. Every
+  spawn now pins git config to the prefix/home via a shared
+  `git_env` helper (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_SYSTEM`,
+  `GIT_CONFIG_GLOBAL`): daemon child env (engines, terminal), the
+  daemon's own git, Hermes uv install, MCP stdio test and preset
+  wrappers, built-in 9router service, wrangler install/wrapper,
+  and the bash shim/launcher/shell-env/bashrc.
+- **OpenCode chat spammed watcher errors** (`failed to watch
+  directory` EACCES for `/` and `/storage`): the ACP spawn now
+  sets upstream's `OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER=true`
+  (ACP chat does not consume watcher events), and that error class
+  no longer surfaces in chat as a backstop for older binaries.
+
 ## [1.4.23] - 2027-01-01
 
 ### Fixed

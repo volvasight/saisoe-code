@@ -137,12 +137,62 @@ pub fn openssl_env(prefix: &Path) -> Vec<(String, String)> {
     env
 }
 
+/// Shell snippet pointing git at prefix/home config. Termux git has
+/// `/data/data/com.termux/files/usr/etc/gitconfig` compiled in as the
+/// system config; on a SaIsoE install that is another app's private
+/// dir, so even `git init` dies with `unable to access ... Permission
+/// denied` (Hermes install: uv building psutil from git, v1.4.23
+/// phone report). `GIT_CONFIG_NOSYSTEM=1` skips the compiled-in
+/// system file entirely; `GIT_CONFIG_SYSTEM`/`GIT_CONFIG_GLOBAL`
+/// pin the files git does read to the prefix and the app home
+/// (where the connector credential helper lives). Builtins only;
+/// `$PREFIX`/`$HOME` must already be set by the caller.
+pub const GIT_ENV_SNIPPET: &str = concat!(
+    "export GIT_CONFIG_NOSYSTEM=1\n",
+    "if [ -n \"${PREFIX:-}\" ]; then export GIT_CONFIG_SYSTEM=\"$PREFIX/etc/gitconfig\"; fi\n",
+    "if [ -n \"${HOME:-}\" ]; then export GIT_CONFIG_GLOBAL=\"$HOME/.gitconfig\"; fi\n",
+);
+
+/// Ensures `$PREFIX/etc/gitconfig` exists (empty is valid; a
+/// package-provided file is kept) and returns its path.
+pub fn ensure_git_config(prefix: &Path) -> PathBuf {
+    let path = prefix.join("etc/gitconfig");
+    if !path.is_file() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, "# [SaIsoE Code] System git config (prefix-local).\n");
+    }
+    path
+}
+
+/// `GIT_CONFIG_*` pairs for child processes that may run prefix git
+/// directly or transitively (uv/pip building from git, npm git deps,
+/// engines, MCP servers, terminal). See [`GIT_ENV_SNIPPET`].
+pub fn git_env(prefix: &Path) -> Vec<(String, String)> {
+    let system = ensure_git_config(prefix);
+    vec![
+        ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
+        (
+            "GIT_CONFIG_SYSTEM".to_string(),
+            system.to_string_lossy().to_string(),
+        ),
+        (
+            "GIT_CONFIG_GLOBAL".to_string(),
+            prefix.join("home/.gitconfig").to_string_lossy().to_string(),
+        ),
+    ]
+}
+
 /// Content of `etc/shell-env.sh`, sourced by shells the glibc engines spawn.
 pub const SHELL_ENV_SCRIPT: &str = concat!(
     "# [SaIsoE Code] Sourced via BASH_ENV/ENV by shells spawned from glibc engines.\n",
     "if [ -n \"${PREFIX:-}\" ] && [ -d \"$PREFIX/lib\" ]; then\n  case \":${LD_LIBRARY_PATH:-}:\" in\n    *\":$PREFIX/lib:\"*) ;;\n    *) export LD_LIBRARY_PATH=\"$PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\" ;;\n  esac\nfi\n",
     "if [ -n \"${PREFIX:-}\" ] && [ -r \"$PREFIX/etc/tls/openssl.cnf\" ]; then\n  export OPENSSL_CONF=\"$PREFIX/etc/tls/openssl.cnf\"\nelif [ -z \"${OPENSSL_CONF:-}\" ] || [ ! -r \"${OPENSSL_CONF:-}\" ]; then\n  export OPENSSL_CONF=/dev/null\nfi\n",
-    "if [ -n \"${PREFIX:-}\" ] && [ -r \"$PREFIX/etc/tls/cert.pem\" ]; then\n  export SSL_CERT_FILE=\"$PREFIX/etc/tls/cert.pem\"\nfi\n"
+    "if [ -n \"${PREFIX:-}\" ] && [ -r \"$PREFIX/etc/tls/cert.pem\" ]; then\n  export SSL_CERT_FILE=\"$PREFIX/etc/tls/cert.pem\"\nfi\n",
+    "export GIT_CONFIG_NOSYSTEM=1\n",
+    "if [ -n \"${PREFIX:-}\" ]; then export GIT_CONFIG_SYSTEM=\"$PREFIX/etc/gitconfig\"; fi\n",
+    "if [ -n \"${HOME:-}\" ]; then export GIT_CONFIG_GLOBAL=\"$HOME/.gitconfig\"; fi\n"
 );
 
 /// Shell snippet resolving `PREFIX_DIR` for a wrapper script living
@@ -216,6 +266,9 @@ pub const SAISOE_SHELL_SCRIPT: &str = concat!(
     "export PREFIX=\"$PREFIX_DIR\"\n",
     "if [ -r \"$PREFIX_DIR/etc/tls/openssl.cnf\" ]; then export OPENSSL_CONF=\"$PREFIX_DIR/etc/tls/openssl.cnf\"; elif [ -z \"${OPENSSL_CONF:-}\" ] || [ ! -r \"${OPENSSL_CONF:-}\" ]; then export OPENSSL_CONF=/dev/null; fi\n",
     "if [ -r \"$PREFIX_DIR/etc/tls/cert.pem\" ]; then export SSL_CERT_FILE=\"$PREFIX_DIR/etc/tls/cert.pem\"; fi\n",
+    "export GIT_CONFIG_NOSYSTEM=1\n",
+    "export GIT_CONFIG_SYSTEM=\"$PREFIX_DIR/etc/gitconfig\"\n",
+    "if [ -n \"${HOME:-}\" ]; then export GIT_CONFIG_GLOBAL=\"$HOME/.gitconfig\"; fi\n",
     "if [ -d \"$PREFIX_DIR/lib\" ]; then\n",
     "  case \":${LD_LIBRARY_PATH:-}:\" in\n",
     "    *\":$PREFIX_DIR/lib:\"*) ;;\n",
@@ -331,6 +384,9 @@ pub const BASH_SHIM_SCRIPT: &str = concat!(
     "export PREFIX=\"$PREFIX_DIR\"\n",
     "if [ -r \"$PREFIX_DIR/etc/tls/openssl.cnf\" ]; then export OPENSSL_CONF=\"$PREFIX_DIR/etc/tls/openssl.cnf\"; elif [ -z \"${OPENSSL_CONF:-}\" ] || [ ! -r \"${OPENSSL_CONF:-}\" ]; then export OPENSSL_CONF=/dev/null; fi\n",
     "if [ -r \"$PREFIX_DIR/etc/tls/cert.pem\" ]; then export SSL_CERT_FILE=\"$PREFIX_DIR/etc/tls/cert.pem\"; fi\n",
+    "export GIT_CONFIG_NOSYSTEM=1\n",
+    "export GIT_CONFIG_SYSTEM=\"$PREFIX_DIR/etc/gitconfig\"\n",
+    "if [ -n \"${HOME:-}\" ]; then export GIT_CONFIG_GLOBAL=\"$HOME/.gitconfig\"; fi\n",
     "if [ -d \"$PREFIX_DIR/lib\" ]; then\n",
     "  case \":${LD_LIBRARY_PATH:-}:\" in\n",
     "    *\":$PREFIX_DIR/lib:\"*) ;;\n",
@@ -424,7 +480,7 @@ pub fn ensure_shell_startup_readable(prefix: &Path) {
     let bashrc = etc.join("bash.bashrc");
     if !bashrc.exists() {
         let content = format!(
-            "# [SaIsoE Code] Minimal bash startup; replaced when the bash package is installed.\n{BASHRC_LD_MARKER}\n{LD_LIBRARY_PATH_SNIPPET}{BASHRC_OPENSSL_MARKER}\n{OPENSSL_ENV_SNIPPET}"
+            "# [SaIsoE Code] Minimal bash startup; replaced when the bash package is installed.\n{BASHRC_LD_MARKER}\n{LD_LIBRARY_PATH_SNIPPET}{BASHRC_OPENSSL_MARKER}\n{OPENSSL_ENV_SNIPPET}{GIT_ENV_SNIPPET}"
         );
         let _ = std::fs::write(&bashrc, content);
     } else if let Ok(existing) = std::fs::read_to_string(&bashrc) {
@@ -441,7 +497,7 @@ pub fn ensure_shell_startup_readable(prefix: &Path) {
             if !content.ends_with('\n') {
                 content.push('\n');
             }
-            content.push_str(&format!("\n{BASHRC_OPENSSL_MARKER}\n{OPENSSL_ENV_SNIPPET}"));
+            content.push_str(&format!("\n{BASHRC_OPENSSL_MARKER}\n{OPENSSL_ENV_SNIPPET}{GIT_ENV_SNIPPET}"));
             dirty = true;
         }
         if dirty {
@@ -1184,6 +1240,19 @@ mod tests {
         assert!(BASH_SHIM_SCRIPT.contains("OPENSSL_CONF"));
         assert!(SAISOE_SHELL_SCRIPT.contains("OPENSSL_CONF"));
         assert!(SHELL_ENV_SCRIPT.contains("OPENSSL_CONF"));
+        // Git config pinned to prefix/home, never Termux system file.
+        let genv = git_env(dir.path());
+        assert!(genv.iter().any(|(k, v)| k == "GIT_CONFIG_NOSYSTEM" && v == "1"));
+        assert!(genv
+            .iter()
+            .any(|(k, v)| k == "GIT_CONFIG_SYSTEM" && v.ends_with("etc/gitconfig")));
+        assert!(genv
+            .iter()
+            .any(|(k, v)| k == "GIT_CONFIG_GLOBAL" && v.ends_with("home/.gitconfig")));
+        assert!(dir.path().join("etc/gitconfig").is_file());
+        assert!(BASH_SHIM_SCRIPT.contains("GIT_CONFIG_NOSYSTEM"));
+        assert!(SAISOE_SHELL_SCRIPT.contains("GIT_CONFIG_NOSYSTEM"));
+        assert!(SHELL_ENV_SCRIPT.contains("GIT_CONFIG_NOSYSTEM"));
     }
 
     fn fake_bash_elf(tag: u8) -> Vec<u8> {

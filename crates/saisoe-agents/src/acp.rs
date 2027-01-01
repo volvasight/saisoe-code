@@ -69,6 +69,12 @@ fn classify_acp_stderr(line: &str) -> Option<String> {
     if lower.contains("google.init") || lower.contains("initialized android local timezone") {
         return None;
     }
+    // OpenCode watcher EACCES on Android ancestors (/ , /storage):
+    // noise, not actionable; watcher is disabled at spawn, this
+    // covers older binaries. Raw line stays in the daemon log.
+    if lower.contains("failed to watch directory") {
+        return None;
+    }
     if lower.contains("level=error")
         || lower.contains("level=fatal")
         || lower.starts_with("error")
@@ -573,6 +579,11 @@ impl AcpManager {
         if bin_name.eq_ignore_ascii_case("opencode") {
             cmd.env("OPENCODE_PRINT_LOGS", "1");
             cmd.env("OPENCODE_DISABLE_AUTOUPDATE", "1");
+            // Upstream flag (anomalyco/opencode flag.ts): the file
+            // watcher walks ancestors of the worktree and on Android
+            // spams EACCES for / and /storage (v1.4.23 phone report).
+            // ACP chat does not consume watcher events.
+            cmd.env("OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER", "true");
         }
 
         let mut child = match cmd.spawn() {
@@ -1727,6 +1738,11 @@ mod tests {
         .is_none());
         assert!(classify_acp_stderr("timestamp=x level=INFO message=ready").is_none());
         assert!(classify_acp_stderr("timestamp=x level=WARN message=slow").is_none());
+        // OpenCode watcher EACCES on Android ancestors stays out.
+        assert!(classify_acp_stderr(
+            r#"timestamp=x level=ERROR message="failed to watch directory" path=/storage error="EACCES: permission denied, watch '/storage'""#
+        )
+        .is_none());
         // Real errors surface, truncated.
         let long = format!("level=ERROR {}", "x".repeat(400));
         assert!(classify_acp_stderr(&long).unwrap().len() <= 223);

@@ -112,7 +112,10 @@ pub fn write_hermes_wrappers(prefix: &Path, target_pkg: &str) -> Result<PathBuf>
              export TMPDIR=\"${{TMPDIR:-$PREFIX_DIR/tmp}}\"\n\
              export LD_LIBRARY_PATH=\"$PREFIX_DIR/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\"\n\
              export PATH=\"$PREFIX_DIR/bin:$PATH\"\n\
-             if [ -f \"$PREFIX_DIR/etc/tls/cert.pem\" ]; then\n\
+export GIT_CONFIG_NOSYSTEM=1\n\
+             export GIT_CONFIG_SYSTEM=\"$PREFIX_DIR/etc/gitconfig\"\n\
+             export GIT_CONFIG_GLOBAL=\"$HOME_DIR/.gitconfig\"\n\
+                          if [ -f \"$PREFIX_DIR/etc/tls/cert.pem\" ]; then\n\
              \x20 export SSL_CERT_FILE=\"${{SSL_CERT_FILE:-$PREFIX_DIR/etc/tls/cert.pem}}\"\n\
              fi\n\
              LD_LIBRARY_PATH=\"$PREFIX_DIR/lib\" mkdir -p \"$TMPDIR\" \"$HERMES_HOME\" 2>/dev/null || true\n\
@@ -182,6 +185,7 @@ where
                 format!("{}:{}", prefix.join("bin").display(), std::env::var("PATH").unwrap_or_default()),
             )
             .envs(crate::prefix::openssl_env(prefix))
+            .envs(crate::prefix::git_env(prefix))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

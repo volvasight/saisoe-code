@@ -335,7 +335,10 @@ pub fn write_mcp_preset_wrappers(prefix: &Path) -> Result<(), String> {
     // relying on whatever env the spawning engine happened to pass.
     saisoe_box::ensure_openssl_config(prefix);
     let ssl = "if [ -r \"$PREFIX_DIR/etc/tls/openssl.cnf\" ]; then export OPENSSL_CONF=\"$PREFIX_DIR/etc/tls/openssl.cnf\"; elif [ -z \"${OPENSSL_CONF:-}\" ] || [ ! -r \"${OPENSSL_CONF:-}\" ]; then export OPENSSL_CONF=/dev/null; fi\n\
-             if [ -r \"$PREFIX_DIR/etc/tls/cert.pem\" ]; then export SSL_CERT_FILE=\"$PREFIX_DIR/etc/tls/cert.pem\"; fi\n";
+             if [ -r \"$PREFIX_DIR/etc/tls/cert.pem\" ]; then export SSL_CERT_FILE=\"$PREFIX_DIR/etc/tls/cert.pem\"; fi\n\
+             export GIT_CONFIG_NOSYSTEM=1\n\
+             export GIT_CONFIG_SYSTEM=\"$PREFIX_DIR/etc/gitconfig\"\n\
+             if [ -n \"${HOME:-}\" ]; then export GIT_CONFIG_GLOBAL=\"$HOME/.gitconfig\"; fi\n";
     for mode in ["fetch", "sqlite"] {
         let script = format!(
             "{sh}PREFIX_DIR=\"${{PREFIX:-$(cd \"$(dirname \"$0\")/..\" 2>/dev/null && pwd)}}\"\n\
@@ -846,6 +849,7 @@ async fn test_stdio(
         )
         .env("LD_LIBRARY_PATH", prefix.join("lib"))
         .envs(saisoe_box::openssl_env(prefix))
+        .envs(saisoe_box::git_env(prefix))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())

@@ -38,8 +38,8 @@ pub use pkg::{
 };
 pub use prefix::{
     bash_shim_status, ensure_bash_shim, ensure_openssl_config, ensure_shell_startup_readable,
-    fix_tree_paths, openssl_env, parse_target_pkg, rewrite_bytes_in_place, rewrite_file_bytes,
-    write_saisoe_shell_launcher, DEFAULT_SAISOE_PKG, OPENSSL_ENV_SNIPPET, TERMUX_PKG,
+    fix_tree_paths, git_env, openssl_env, parse_target_pkg, rewrite_bytes_in_place, rewrite_file_bytes,
+    write_saisoe_shell_launcher, DEFAULT_SAISOE_PKG, GIT_ENV_SNIPPET, OPENSSL_ENV_SNIPPET, TERMUX_PKG,
 };
 pub use wrangler::{
     install_wrangler, installed_wrangler_version, native_binary_npm_commands, native_binary_versions,

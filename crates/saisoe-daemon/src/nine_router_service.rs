@@ -101,6 +101,7 @@ fn service_env(prefix: &Path) -> Vec<(String, String)> {
         ("TMPDIR".into(), prefix.join("tmp").to_string_lossy().to_string()),
     ];
     env.extend(saisoe_box::openssl_env(prefix));
+    env.extend(saisoe_box::git_env(prefix));
     env
 }
 
@@ -551,6 +552,9 @@ mod tests {
             .expect("OPENSSL_CONF must be set, not inherited");
         assert!(conf.ends_with("etc/tls/openssl.cnf"), "{conf}");
         assert!(Path::new(&conf).is_file(), "config created on demand");
+        assert!(env
+            .iter()
+            .any(|(k, v)| k == "GIT_CONFIG_NOSYSTEM" && v == "1"));
     }
 
     #[test]

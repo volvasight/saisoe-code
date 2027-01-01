@@ -545,6 +545,12 @@ impl AppState {
         for (k, v) in saisoe_box::openssl_env(&self.prefix_dir) {
             env.push((k, v));
         }
+        // Prefix git has the Termux system gitconfig compiled in
+        // (unreachable here); pin git config to prefix/home so any
+        // git a child runs (engines, terminal, uv/pip, npm) works.
+        for (k, v) in saisoe_box::git_env(&self.prefix_dir) {
+            env.push((k, v));
+        }
         let cert_file = self.prefix_dir.join("etc/tls/cert.pem");
         if cert_file.exists() {
             let cert_str = cert_file.to_string_lossy().to_string();

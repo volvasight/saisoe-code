@@ -291,6 +291,9 @@ pub fn write_wrangler_wrappers(prefix: &Path) -> Result<WranglerInfo> {
          esac\n\
          if [ -r \"$PREFIX_DIR/etc/tls/openssl.cnf\" ]; then export OPENSSL_CONF=\"$PREFIX_DIR/etc/tls/openssl.cnf\"; elif [ -z \"${{OPENSSL_CONF:-}}\" ] || [ ! -r \"${{OPENSSL_CONF:-}}\" ]; then export OPENSSL_CONF=/dev/null; fi\n\
          if [ -r \"$PREFIX_DIR/etc/tls/cert.pem\" ]; then export SSL_CERT_FILE=\"$PREFIX_DIR/etc/tls/cert.pem\"; fi\n\
+         export GIT_CONFIG_NOSYSTEM=1\n\
+         export GIT_CONFIG_SYSTEM=\"$PREFIX_DIR/etc/gitconfig\"\n\
+         export GIT_CONFIG_GLOBAL=\"$HOME/.gitconfig\"\n\
          {workerd_env}\
          export ESBUILD_BINARY_PATH=\"${{ESBUILD_BINARY_PATH:-$PREFIX_DIR/bin/saisoe-esbuild}}\"\n\
          exec \"$PREFIX_DIR/bin/node\" \"$PREFIX_DIR/{wrangler_js}\" \"$@\"\n"
@@ -327,6 +330,7 @@ where
         .env("LD_LIBRARY_PATH", prefix.join("lib"))
         .env("OPENSSL_CONF", crate::prefix::ensure_openssl_config(prefix))
         .env("SSL_CERT_FILE", prefix.join("etc/tls/cert.pem"))
+        .envs(crate::prefix::git_env(prefix))
         .env("npm_config_prefix", prefix)
         .env("npm_config_cache", prefix.join("home/.npm"))
         .stdout(std::process::Stdio::piped())

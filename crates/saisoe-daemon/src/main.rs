@@ -208,6 +208,12 @@ async fn main() -> Result<()> {
     // GitHub connector: credential helper reads GH_TOKEN from session
     // env; .gitconfig only gains the helper path, never the token.
     saisoe_daemon::connectors::ensure_git_credential_helper(&prefix_dir, &state.home_dir());
+    // The daemon itself spawns prefix git (worktrees, GitHub tab):
+    // pin git config to prefix/home, never the compiled-in Termux
+    // system gitconfig (unreachable from this app).
+    for (k, v) in saisoe_box::git_env(&prefix_dir) {
+        std::env::set_var(k, v);
+    }
 
     // Wire OSC 7501 status updates from PTY sessions back into SQLite + WebSocket feed.
     let state_for_pty = state.clone();
