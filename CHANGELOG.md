@@ -4,6 +4,37 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.30] - 2027-01-02
+
+### Fixed
+- **Update prompt never went away after installing v1.4.29**: the
+  daemon's built-in version code was not bumped with the release
+  (stayed 48 while the APK/manifest said 49), so the installed build
+  always looked older than itself and kept offering the same update.
+  Version code is now 50 everywhere, and the update check is hardened
+  so it can never prompt for a version that is not strictly newer
+  than the installed app: stale/cached manifests, pending check state
+  recorded before an APK update, a leftover Web-OTA meta from an older
+  APK, and a stale downloaded APK are all ignored/cleared instead of
+  resurrecting an already-installed update. Manifest fetches bypass
+  caches (`Cache-Control: no-cache`), and the web banner applies the
+  same newer-than-installed guard.
+- **AGY browser tools failed under PascalCase names** (`BrowserOpen`,
+  `BrowserStatus`, `SaisoeSessionList` shown red in AGY, browser never
+  opened): saisoe-ctl was registered with AGY through two paths at
+  once (mcp_config.json plus the ACP `mcpServers` parameter), which
+  namespaced its tools with an undocumented hash. It is now registered
+  through one path only — `~/.gemini/config/mcp_config.json` with
+  every tool eager, so AGY declares the documented
+  `mcp_saisoe_browser_open` names — and engine instructions use those
+  exact names. The proxy still repairs mangled names defensively
+  (PascalCase/camelCase, spaces/dots, dropped hash) back to a declared
+  name, no longer duplicates already-streamed prose with a converted
+  tool call (cumulative-snapshot streams are delta-decoded), and no
+  longer attaches `finishReason: STOP` to functionCall responses,
+  which made AGY end the turn instead of executing the tool.
+  saisoe-ctl also tolerates AGY's extra `toolSummary` argument.
+
 ## [1.4.29] - 2027-01-02
 
 ### Removed

@@ -15,7 +15,11 @@ filling forms, or taking screenshots, ALWAYS use the built-in SaIsoE agent brows
 from saisoe-ctl (`browser_open`, `browser_text`, `browser_click`, `browser_type`, `browser_screenshot`, `browser_eval`, \
 `browser_status`, `browser_close`). Do NOT launch or suggest external Chrome or any other external browser, and do not \
 use shell tools to open URLs in an external browser. Use an external browser ONLY if the user explicitly asks for it, \
-or if the built-in browser fails for that page (then say so before switching).";
+or if the built-in browser fails for that page (then say so before switching). \
+In AGY/Antigravity these tools are named exactly `mcp_saisoe_browser_open`, `mcp_saisoe_browser_text`, \
+`mcp_saisoe_browser_snapshot`, `mcp_saisoe_browser_click`, `mcp_saisoe_browser_type`, \
+`mcp_saisoe_browser_screenshot`, `mcp_saisoe_browser_eval`, `mcp_saisoe_browser_status`, \
+`mcp_saisoe_browser_close` — call them by those exact names, never by a shortened or renamed variant.";
 use async_trait::async_trait;
 use saisoe_core::{HandoffPacket, SessionStatus};
 use serde::{Deserialize, Serialize};

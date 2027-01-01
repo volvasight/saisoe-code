@@ -13,7 +13,7 @@ use tar::{Archive, EntryType};
 use tokio::io::AsyncWriteExt;
 
 pub const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const CURRENT_VERSION_CODE: u64 = 48;
+pub const CURRENT_VERSION_CODE: u64 = 50;
 pub const DEFAULT_OTA_FEED_URL: &str = "volvasight/saisoe-code";
 
 pub const SETTING_OTA_FEED_URL: &str = "ota_feed_url";
@@ -277,10 +277,92 @@ pub fn write_web_ota_meta(web_dir: &Path, meta: &WebOtaMeta) -> Result<()> {
 pub fn current_web_version(web_dir: &Path) -> (String, bool) {
     if web_dir.join("index.html").exists() {
         if let Some(meta) = read_web_ota_meta(web_dir) {
-            return (meta.web_version, true);
+            // A leftover .ota_meta from an older APK must never make the
+            // bundled Web UI look older than the app itself: that turned a
+            // stale manifest into a downgrade "update" prompt. Only a Web
+            // OTA bundle strictly newer than the installed app counts.
+            if compare_semver(&meta.web_version, CURRENT_APP_VERSION) == Ordering::Greater {
+                return (meta.web_version, true);
+            }
         }
     }
     (CURRENT_APP_VERSION.to_string(), false)
+}
+
+/// Decide update flags for a manifest against the installed app/web.
+/// Never offer a version that is not strictly newer than what is installed:
+/// a stale/cached manifest (older or equal) yields no prompt at all.
+pub fn evaluate_manifest(
+    manifest: &OtaManifest,
+    installed_app_version: &str,
+    installed_version_code: u64,
+    installed_web_version: &str,
+) -> (bool, bool, bool) {
+    let app_update_available = manifest
+        .app
+        .as_ref()
+        .map(
+            |app| match compare_semver(&app.version, installed_app_version) {
+                Ordering::Greater => true,
+                // Same version name only counts when the build number is also
+                // newer than the installed build; equal/older never prompts.
+                Ordering::Equal => app
+                    .version_code
+                    .map(|code| code > installed_version_code)
+                    .unwrap_or(false),
+                Ordering::Less => false,
+            },
+        )
+        .unwrap_or(false);
+
+    let mut web_update_available = false;
+    let mut web_requires_app_update = false;
+    if let Some(web) = manifest.web.as_ref() {
+        // The Web UI bundled with the installed APK is the floor: a web
+        // bundle at or below the installed app version is a downgrade,
+        // even if a stale .ota_meta claims an older web version.
+        let floor =
+            if compare_semver(installed_web_version, installed_app_version) == Ordering::Greater {
+                installed_web_version
+            } else {
+                installed_app_version
+            };
+        if compare_semver(&web.version, floor) == Ordering::Greater {
+            let min_ok = web
+                .min_app_version
+                .as_deref()
+                .map(|min| compare_semver(installed_app_version, min) != Ordering::Less)
+                .unwrap_or(true);
+            if min_ok {
+                web_update_available = true;
+            } else {
+                web_requires_app_update = true;
+            }
+        }
+    }
+    (
+        web_update_available,
+        app_update_available,
+        web_requires_app_update,
+    )
+}
+
+/// Re-derive the flags of a cached check result against the currently
+/// installed app, so state recorded before an APK update (or from a stale
+/// manifest) can never resurrect an already-installed update prompt.
+pub fn sanitize_check_result(check: &mut OtaCheckResult, installed_web_version: &str) {
+    let (web, app, requires) = evaluate_manifest(
+        &check.manifest,
+        CURRENT_APP_VERSION,
+        CURRENT_VERSION_CODE,
+        installed_web_version,
+    );
+    check.web_update_available = web;
+    check.app_update_available = app;
+    check.web_requires_app_update = requires;
+    check.app_version = CURRENT_APP_VERSION.to_string();
+    check.version_code = CURRENT_VERSION_CODE;
+    check.web_version = installed_web_version.to_string();
 }
 
 fn http_client(timeout_secs: u64) -> Result<reqwest::Client> {
@@ -304,6 +386,10 @@ pub async fn check_for_updates(feed_input: &str, web_dir: &Path) -> Result<OtaCh
     let client = http_client(15)?;
     let resp = client
         .get(&resolved_feed_url)
+        // Always refetch: a CDN-cached "latest" manifest must not keep
+        // offering the previous release after a newer one is installed.
+        .header(reqwest::header::CACHE_CONTROL, "no-cache")
+        .header(reqwest::header::PRAGMA, "no-cache")
         .send()
         .await
         .with_context(|| format!("failed to fetch manifest from {resolved_feed_url}"))?;
@@ -319,41 +405,12 @@ pub async fn check_for_updates(feed_input: &str, web_dir: &Path) -> Result<OtaCh
         .context("invalid JSON in update manifest")?;
 
     let (web_version, _) = current_web_version(web_dir);
-
-    let app_update_available = manifest
-        .app
-        .as_ref()
-        .map(|app| {
-            let ver_cmp = compare_semver(&app.version, CURRENT_APP_VERSION);
-            if ver_cmp == Ordering::Greater {
-                true
-            } else if ver_cmp == Ordering::Equal {
-                app.version_code
-                    .map(|code| code > CURRENT_VERSION_CODE)
-                    .unwrap_or(false)
-            } else {
-                false
-            }
-        })
-        .unwrap_or(false);
-
-    let mut web_update_available = false;
-    let mut web_requires_app_update = false;
-    if let Some(web) = manifest.web.as_ref() {
-        let is_newer = compare_semver(&web.version, &web_version) == Ordering::Greater;
-        if is_newer {
-            let min_ok = web
-                .min_app_version
-                .as_deref()
-                .map(|min| compare_semver(CURRENT_APP_VERSION, min) != Ordering::Less)
-                .unwrap_or(true);
-            if min_ok {
-                web_update_available = true;
-            } else {
-                web_requires_app_update = true;
-            }
-        }
-    }
+    let (web_update_available, app_update_available, web_requires_app_update) = evaluate_manifest(
+        &manifest,
+        CURRENT_APP_VERSION,
+        CURRENT_VERSION_CODE,
+        &web_version,
+    );
 
     Ok(OtaCheckResult {
         checked_at: Utc::now().to_rfc3339(),
@@ -731,6 +788,101 @@ mod tests {
         assert_eq!(compare_semver("0.9.0", "v0.9.0"), Ordering::Equal);
         assert_eq!(compare_semver("0.8.9", "0.9.0"), Ordering::Less);
         assert_eq!(compare_semver("0.9.1-rc1", "0.9.0"), Ordering::Greater);
+    }
+
+    fn manifest_for(version: &str, code: u64) -> OtaManifest {
+        OtaManifest {
+            schema_version: 1,
+            published_at: None,
+            notes: None,
+            app: Some(OtaAppArtifact {
+                version: version.into(),
+                version_code: Some(code),
+                apk_url: "app.apk".into(),
+                apk_sha256: "0".repeat(64),
+                apk_size: None,
+            }),
+            web: Some(OtaWebArtifact {
+                version: version.into(),
+                bundle_url: "web.tar.gz".into(),
+                bundle_sha256: "0".repeat(64),
+                bundle_size: None,
+                min_app_version: Some(version.into()),
+            }),
+        }
+    }
+
+    #[test]
+    fn stale_manifest_never_prompts_downgrade_or_same_version() {
+        // Kyra's case: v1.4.29 installed, cached manifest still v1.4.28.
+        let stale = manifest_for("1.4.28", 48);
+        assert_eq!(
+            evaluate_manifest(&stale, "1.4.29", 49, "1.4.29"),
+            (false, false, false)
+        );
+        // Same version + same build (the version_code lag that looped the
+        // prompt) must not prompt either.
+        let same = manifest_for("1.4.29", 49);
+        assert_eq!(
+            evaluate_manifest(&same, "1.4.29", 49, "1.4.29"),
+            (false, false, false)
+        );
+        // A stale .ota_meta web version must not make an older web bundle
+        // look like an update over the installed app.
+        assert_eq!(
+            evaluate_manifest(&stale, "1.4.29", 49, "1.4.27"),
+            (false, false, false)
+        );
+        // A genuinely newer release still prompts (web bundle requires
+        // the newer app first, since its min_app_version is itself).
+        let newer = manifest_for("1.4.30", 50);
+        assert_eq!(
+            evaluate_manifest(&newer, "1.4.29", 49, "1.4.29"),
+            (false, true, true)
+        );
+    }
+
+    #[test]
+    fn sanitize_clears_pending_prompt_after_install() {
+        let mut check = OtaCheckResult {
+            checked_at: String::new(),
+            feed_url: String::new(),
+            resolved_feed_url: String::new(),
+            app_version: "1.4.28".into(),
+            version_code: 48,
+            web_version: "1.4.28".into(),
+            web_update_available: true,
+            app_update_available: true,
+            web_requires_app_update: false,
+            notes: String::new(),
+            published_at: None,
+            manifest: manifest_for("1.4.28", 48),
+        };
+        sanitize_check_result(&mut check, CURRENT_APP_VERSION);
+        assert!(!check.web_update_available);
+        assert!(!check.app_update_available);
+        assert_eq!(check.app_version, CURRENT_APP_VERSION);
+        assert_eq!(check.version_code, CURRENT_VERSION_CODE);
+    }
+
+    #[test]
+    fn stale_web_ota_meta_is_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("index.html"), "<html></html>").unwrap();
+        write_web_ota_meta(
+            tmp.path(),
+            &WebOtaMeta {
+                web_version: "1.4.28".into(),
+                base_app_version: "1.4.27".into(),
+                sha256: String::new(),
+                applied_at: String::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            current_web_version(tmp.path()),
+            (CURRENT_APP_VERSION.to_string(), false)
+        );
     }
 
     #[test]

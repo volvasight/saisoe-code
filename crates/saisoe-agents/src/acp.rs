@@ -277,9 +277,7 @@ impl AcpManager {
         executor: Arc<dyn ToolExecutor>,
         cancel: watch::Receiver<bool>,
     ) -> Result<AcpSessionInfo> {
-        let entry = self
-            .get_or_spawn_conn(req, None, executor, cancel)
-            .await?;
+        let entry = self.get_or_spawn_conn(req, None, executor, cancel).await?;
         let _guard = entry.acquire_guard();
         let conn = entry.conn.lock().await;
         Ok(conn.info.clone())
@@ -371,7 +369,8 @@ impl AcpManager {
                 *sink = Some(events.clone());
             }
 
-            if conn.info.acp_session_id != "default" && !conn.info.acp_session_id.trim().is_empty() {
+            if conn.info.acp_session_id != "default" && !conn.info.acp_session_id.trim().is_empty()
+            {
                 let current_model = conn
                     .info
                     .config_options
@@ -421,7 +420,9 @@ impl AcpManager {
                 }
                 Err(e) => {
                     fatal_drop = true;
-                    Err(RpcError::IoOrExit(format!("failed sending ACP prompt: {e}")))
+                    Err(RpcError::IoOrExit(format!(
+                        "failed sending ACP prompt: {e}"
+                    )))
                 }
             };
 
@@ -450,19 +451,24 @@ impl AcpManager {
                     fatal_drop = true;
                     Err(anyhow!(msg))
                 }
-                Err(RpcError::JsonRpc { code: -32000, message })
-                    if is_known_auth_hint_provider(&req.provider)
-                        || req
-                            .command
-                            .as_deref()
-                            .and_then(|c| split_command(c).into_iter().next())
-                            .and_then(|bin| {
-                                Path::new(&bin)
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .map(|n| n.eq_ignore_ascii_case("agy") || n.eq_ignore_ascii_case("antigravity"))
-                            })
-                            .unwrap_or(false) =>
+                Err(RpcError::JsonRpc {
+                    code: -32000,
+                    message,
+                }) if is_known_auth_hint_provider(&req.provider)
+                    || req
+                        .command
+                        .as_deref()
+                        .and_then(|c| split_command(c).into_iter().next())
+                        .and_then(|bin| {
+                            Path::new(&bin)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .map(|n| {
+                                    n.eq_ignore_ascii_case("agy")
+                                        || n.eq_ignore_ascii_case("antigravity")
+                                })
+                        })
+                        .unwrap_or(false) =>
                 {
                     Err(anyhow!("{}", format_acp_auth_hint(&req.provider, &message)))
                 }
@@ -515,8 +521,7 @@ impl AcpManager {
             entry.last_used_ms.store(now_millis(), Ordering::SeqCst);
             let reusable = {
                 let mut conn = entry.conn.lock().await;
-                conn.command_key == command_key
-                    && conn.child.try_wait().ok().flatten().is_none()
+                conn.command_key == command_key && conn.child.try_wait().ok().flatten().is_none()
             };
             if reusable {
                 return Ok(entry);
@@ -565,7 +570,13 @@ impl AcpManager {
         // the server's own logs reach stderr (summarised for chat, raw in daemon log)
         // instead of being swallowed.
         cmd.env("PWD", &req.worktree_path);
-        for key in ["TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"] {
+        for key in [
+            "TMPDIR",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_STATE_HOME",
+        ] {
             if let Some((_, dir)) = req.extra_env.iter().find(|(k, _)| k == key) {
                 if !dir.is_empty() {
                     let _ = std::fs::create_dir_all(dir);
@@ -602,7 +613,8 @@ impl AcpManager {
             .take()
             .ok_or_else(|| anyhow!("failed to open ACP stdout"))?;
         let stderr = child.stderr.take();
-        let stderr_sink: Arc<StdMutex<Option<EventSender>>> = Arc::new(StdMutex::new(events.clone()));
+        let stderr_sink: Arc<StdMutex<Option<EventSender>>> =
+            Arc::new(StdMutex::new(events.clone()));
 
         if let Some(se) = stderr {
             let sink_ref = stderr_sink.clone();
@@ -685,19 +697,30 @@ impl AcpManager {
             conn.info.agent_name = name.to_string();
         }
 
-        // 2. session/resume (if saved ID exists) or session/new (registering saisoe-ctl mcp)
+        // 2. session/resume (if saved ID exists) or session/new.
+        // AGY must see saisoe-ctl through ONE path only:
+        // ~/.gemini/config/mcp_config.json with eager tools, giving the
+        // documented names mcp_saisoe_<tool>. Registering it here too
+        // (ACP mcpServers) made AGY namespace the tools with an
+        // undocumented hash (saisoe_86a5a797_browser_status, v1.4.28/29
+        // phone reports) that combo models then mangled. OpenCode has
+        // no such config-file path for saisoe-ctl, so it keeps the ACP
+        // registration.
+        let is_agy_engine = is_known_auth_hint_provider(&req.provider);
         let mut mcp_servers = Vec::new();
-        if let Some(ctl) = &req.saisoe_ctl_path {
-            mcp_servers.push(json!({
-                "name": "saisoe",
-                "command": ctl.to_string_lossy(),
-                "args": ["mcp"],
-                "env": [
-                    { "name": "SAISOE_DAEMON_URL", "value": req.daemon_url },
-                    { "name": "SAISOE_SESSION_ID", "value": req.session_id },
-                    { "name": "SAISOE_TOKEN", "value": req.daemon_token }
-                ]
-            }));
+        if !is_agy_engine {
+            if let Some(ctl) = &req.saisoe_ctl_path {
+                mcp_servers.push(json!({
+                    "name": "saisoe",
+                    "command": ctl.to_string_lossy(),
+                    "args": ["mcp"],
+                    "env": [
+                        { "name": "SAISOE_DAEMON_URL", "value": req.daemon_url },
+                        { "name": "SAISOE_SESSION_ID", "value": req.session_id },
+                        { "name": "SAISOE_TOKEN", "value": req.daemon_token }
+                    ]
+                }));
+            }
         }
 
         let mut resumed_result: Option<(String, Value)> = None;
@@ -1178,7 +1201,8 @@ async fn apply_option_on_conn(
                 "params": { "sessionId": acp_sid, "configId": config_id, "value": value }
             });
             send_json_line(&mut conn.stdin, &req).await?;
-            match read_until_id_on_conn(conn, id, saisoe_session_id, events, executor, cancel).await {
+            match read_until_id_on_conn(conn, id, saisoe_session_id, events, executor, cancel).await
+            {
                 Ok(msg) => msg,
                 Err(RpcError::JsonRpc { code: -32601, .. }) if config_id == "model" => {
                     let fid = conn.alloc_id();
@@ -1212,7 +1236,11 @@ async fn apply_option_on_conn(
     };
 
     if let Some(res_val) = resp.get("result") {
-        if res_val.get("configOptions").and_then(Value::as_array).is_some() {
+        if res_val
+            .get("configOptions")
+            .and_then(Value::as_array)
+            .is_some()
+        {
             conn.info.config_options = parse_session_options(res_val);
         }
     }
@@ -1387,7 +1415,15 @@ fn select_permission_option(params: &Value, approved: bool) -> Option<String> {
 fn is_generic_tool_label(label: &str) -> bool {
     matches!(
         label.trim().to_ascii_lowercase().as_str(),
-        "" | "tool" | "execute" | "read" | "edit" | "other" | "search" | "think" | "fetch" | "acp_tool"
+        "" | "tool"
+            | "execute"
+            | "read"
+            | "edit"
+            | "other"
+            | "search"
+            | "think"
+            | "fetch"
+            | "acp_tool"
     )
 }
 
@@ -1401,14 +1437,20 @@ fn format_diff_preview(path: &str, old_text: &str, new_text: &str) -> String {
         out.push_str(l);
     }
     if old_lines.len() > max_lines {
-        out.push_str(&format!("\n- ... ({} more lines)", old_lines.len() - max_lines));
+        out.push_str(&format!(
+            "\n- ... ({} more lines)",
+            old_lines.len() - max_lines
+        ));
     }
     for l in new_lines.iter().take(max_lines) {
         out.push_str("\n+");
         out.push_str(l);
     }
     if new_lines.len() > max_lines {
-        out.push_str(&format!("\n+ ... ({} more lines)", new_lines.len() - max_lines));
+        out.push_str(&format!(
+            "\n+ ... ({} more lines)",
+            new_lines.len() - max_lines
+        ));
     }
     out
 }
@@ -1611,7 +1653,9 @@ fn handle_session_update(
                 } else {
                     let args = enrich_tool_args(update);
                     let has_args = args.as_object().map(|m| !m.is_empty()).unwrap_or(false);
-                    let has_rich_title = new_title.map(|t| !is_generic_tool_label(t)).unwrap_or(false);
+                    let has_rich_title = new_title
+                        .map(|t| !is_generic_tool_label(t))
+                        .unwrap_or(false);
                     if has_args || has_rich_title {
                         let _ = ev.send(AgentStreamEvent::ToolCall {
                             call_id,
@@ -1623,10 +1667,9 @@ fn handle_session_update(
             }
         }
         "plan" => {
-            if let (Some(ev), Some(entries)) = (
-                events,
-                update.get("entries").and_then(Value::as_array),
-            ) {
+            if let (Some(ev), Some(entries)) =
+                (events, update.get("entries").and_then(Value::as_array))
+            {
                 let mut lines = Vec::new();
                 for entry in entries {
                     let content = entry
@@ -1721,7 +1764,6 @@ mod tests {
     use crate::ToolExecutionResult;
     use async_trait::async_trait;
     use tokio::sync::mpsc;
-
 
     #[test]
     fn acp_stderr_is_summarised_for_chat() {
@@ -1887,8 +1929,11 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
 "#;
         // Avoid escaped double quotes inside Python f-string
-        let script = script.replace(r#"state[\"model\"]"#, "state['model']").replace(r#"state[\"mode\"]"#, "state['mode']");
-        let script_path = std::env::temp_dir().join(format!("saisoe-mock-acp-{}.py", uuid::Uuid::new_v4()));
+        let script = script
+            .replace(r#"state[\"model\"]"#, "state['model']")
+            .replace(r#"state[\"mode\"]"#, "state['mode']");
+        let script_path =
+            std::env::temp_dir().join(format!("saisoe-mock-acp-{}.py", uuid::Uuid::new_v4()));
         std::fs::write(&script_path, &script).unwrap();
         let cmd = format!("python3 {}", script_path.display());
         let mgr = AcpManager::new();
@@ -1920,7 +1965,11 @@ for line in sys.stdin:
                 t1.push_str(&s);
             }
         }
-        assert!(t1.contains("turn=1") && t1.contains("model=opencode/free-b") && t1.contains("mode=plan"));
+        assert!(
+            t1.contains("turn=1")
+                && t1.contains("model=opencode/free-b")
+                && t1.contains("mode=plan")
+        );
 
         let (tx2, mut rx2) = mpsc::unbounded_channel();
         mgr.run_prompt(&req, tx2, Arc::new(DummyExec), crx)
@@ -1934,7 +1983,10 @@ for line in sys.stdin:
         }
         let pid1 = t1.split_whitespace().next().unwrap();
         let pid2 = t2.split_whitespace().next().unwrap();
-        assert_eq!(pid1, pid2, "ACP child process must stay persistent across turns");
+        assert_eq!(
+            pid1, pid2,
+            "ACP child process must stay persistent across turns"
+        );
         assert!(t2.contains("turn=2"));
         mgr.close_session("persist-1").await;
         let _ = std::fs::remove_file(&script_path);
@@ -1982,7 +2034,8 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn acp_diagnoses_missing_shebang_interpreter() {
-        let path = std::env::temp_dir().join(format!("saisoe-bad-shebang-{}.sh", uuid::Uuid::new_v4()));
+        let path =
+            std::env::temp_dir().join(format!("saisoe-bad-shebang-{}.sh", uuid::Uuid::new_v4()));
         std::fs::write(&path, "#!/nonexistent/path/to/sh\necho hi\n").unwrap();
         #[cfg(unix)]
         {
@@ -1997,8 +2050,14 @@ for line in sys.stdin:
             .unwrap_err();
         let msg = err.to_string();
         let _ = std::fs::remove_file(&path);
-        assert!(msg.contains("shebang interpreter '/nonexistent/path/to/sh' is missing"), "got: {msg}");
-        assert!(msg.contains("dash"), "expected dash install hint, got: {msg}");
+        assert!(
+            msg.contains("shebang interpreter '/nonexistent/path/to/sh' is missing"),
+            "got: {msg}"
+        );
+        assert!(
+            msg.contains("dash"),
+            "expected dash install hint, got: {msg}"
+        );
     }
 
     #[tokio::test]
@@ -2028,7 +2087,8 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"plan","entries":[{"content":"Inspect repo","status":"completed"},{"content":"Write patch","status":"in_progress"}]}}}), flush=True)
         print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
 "#;
-        let script_path = std::env::temp_dir().join(format!("saisoe-resume-acp-{}.py", uuid::Uuid::new_v4()));
+        let script_path =
+            std::env::temp_dir().join(format!("saisoe-resume-acp-{}.py", uuid::Uuid::new_v4()));
         std::fs::write(&script_path, script).unwrap();
         let cmd = format!("python3 {}", script_path.display());
 
@@ -2038,11 +2098,16 @@ for line in sys.stdin:
         // Case 1: session/resume succeeds even without echoed sessionId
         let mut req1 = base_req("res-1", cmd.clone());
         req1.resume_session_id = Some("ses_saved_ok".into());
-        let info1 = mgr.ensure_connected(&req1, Arc::new(DummyExec), crx.clone()).await.unwrap();
+        let info1 = mgr
+            .ensure_connected(&req1, Arc::new(DummyExec), crx.clone())
+            .await
+            .unwrap();
         assert_eq!(info1.acp_session_id, "ses_saved_ok");
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        mgr.run_prompt(&req1, tx, Arc::new(DummyExec), crx.clone()).await.unwrap();
+        mgr.run_prompt(&req1, tx, Arc::new(DummyExec), crx.clone())
+            .await
+            .unwrap();
         let mut saw_meta = false;
         let mut saw_enriched_call = false;
         let mut saw_clean_output = false;
@@ -2050,35 +2115,55 @@ for line in sys.stdin:
         let mut saw_plan = false;
         while let Ok(ev) = rx.try_recv() {
             match ev {
-                AgentStreamEvent::SessionMeta { external_session_id, .. } => {
+                AgentStreamEvent::SessionMeta {
+                    external_session_id,
+                    ..
+                } => {
                     if external_session_id.as_deref() == Some("ses_saved_ok") {
                         saw_meta = true;
                     }
                 }
-                AgentStreamEvent::ToolCall { call_id, tool_name, .. } => {
+                AgentStreamEvent::ToolCall {
+                    call_id, tool_name, ..
+                } => {
                     if call_id == "c1" && tool_name == "ls -la src" {
                         saw_enriched_call = true;
                     }
                 }
-                AgentStreamEvent::ToolResult { call_id, tool_name, output, .. } => {
+                AgentStreamEvent::ToolResult {
+                    call_id,
+                    tool_name,
+                    output,
+                    ..
+                } => {
                     if call_id == "c1" && tool_name == "ls -la src" && output == "main.rs\nlib.rs" {
                         saw_clean_output = true;
                     }
-                    if call_id == "c2" && output.contains("--- a/src/main.rs") && output.contains("+new()") {
+                    if call_id == "c2"
+                        && output.contains("--- a/src/main.rs")
+                        && output.contains("+new()")
+                    {
                         saw_diff = true;
                     }
                 }
                 AgentStreamEvent::Notice { text, .. } => {
-                    if text.contains("- [x] Inspect repo") && text.contains("- [ ] **Write patch**") {
+                    if text.contains("- [x] Inspect repo") && text.contains("- [ ] **Write patch**")
+                    {
                         saw_plan = true;
                     }
                 }
                 _ => {}
             }
         }
-        assert!(saw_meta, "expected SessionMeta with preserved saved session id");
+        assert!(
+            saw_meta,
+            "expected SessionMeta with preserved saved session id"
+        );
         assert!(saw_enriched_call, "expected enriched tool_call title");
-        assert!(saw_clean_output, "expected unescaped tool_result text preserving title");
+        assert!(
+            saw_clean_output,
+            "expected unescaped tool_result text preserving title"
+        );
         assert!(saw_diff, "expected diff block formatting");
         assert!(saw_plan, "expected plan checklist notice");
         mgr.close_session("res-1").await;
@@ -2086,7 +2171,10 @@ for line in sys.stdin:
         // Case 2: session/resume fails -> falls back to session/new
         let mut req2 = base_req("res-2", cmd);
         req2.resume_session_id = Some("ses_missing".into());
-        let info2 = mgr.ensure_connected(&req2, Arc::new(DummyExec), crx).await.unwrap();
+        let info2 = mgr
+            .ensure_connected(&req2, Arc::new(DummyExec), crx)
+            .await
+            .unwrap();
         assert_eq!(info2.acp_session_id, "ses_fallback_new");
         mgr.close_session("res-2").await;
 
@@ -2095,7 +2183,8 @@ for line in sys.stdin:
 
     fn write_minimal_mock_acp(tag: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
-        let path = std::env::temp_dir().join(format!("saisoe-mock-acp-{tag}-{}.py", uuid::Uuid::new_v4()));
+        let path =
+            std::env::temp_dir().join(format!("saisoe-mock-acp-{tag}-{}.py", uuid::Uuid::new_v4()));
         let script = r#"#!/usr/bin/env python3
 import sys, json
 for line in sys.stdin:
@@ -2124,20 +2213,32 @@ for line in sys.stdin:
         let mgr = AcpManager::with_limits(2, Duration::from_secs(60));
         let (_ctx, crx) = watch::channel(false);
 
-        mgr.ensure_connected(&base_req("p1", cmd.clone()), Arc::new(DummyExec), crx.clone())
-            .await
-            .unwrap();
+        mgr.ensure_connected(
+            &base_req("p1", cmd.clone()),
+            Arc::new(DummyExec),
+            crx.clone(),
+        )
+        .await
+        .unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
-        mgr.ensure_connected(&base_req("p2", cmd.clone()), Arc::new(DummyExec), crx.clone())
-            .await
-            .unwrap();
+        mgr.ensure_connected(
+            &base_req("p2", cmd.clone()),
+            Arc::new(DummyExec),
+            crx.clone(),
+        )
+        .await
+        .unwrap();
         assert_eq!(mgr.pool_len().await, 2);
 
         // Touch p1 so p2 becomes oldest idle.
         tokio::time::sleep(Duration::from_millis(20)).await;
-        mgr.ensure_connected(&base_req("p1", cmd.clone()), Arc::new(DummyExec), crx.clone())
-            .await
-            .unwrap();
+        mgr.ensure_connected(
+            &base_req("p1", cmd.clone()),
+            Arc::new(DummyExec),
+            crx.clone(),
+        )
+        .await
+        .unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         // Inserting p3 should evict p2 (oldest idle), keeping p1 and p3.
@@ -2145,8 +2246,14 @@ for line in sys.stdin:
             .await
             .unwrap();
         assert_eq!(mgr.pool_len().await, 2);
-        assert!(mgr.has_session("p1").await, "p1 should stay (most recently used)");
-        assert!(!mgr.has_session("p2").await, "p2 should be evicted as oldest idle");
+        assert!(
+            mgr.has_session("p1").await,
+            "p1 should stay (most recently used)"
+        );
+        assert!(
+            !mgr.has_session("p2").await,
+            "p2 should be evicted as oldest idle"
+        );
         assert!(mgr.has_session("p3").await, "p3 should be present");
 
         mgr.close_all().await;

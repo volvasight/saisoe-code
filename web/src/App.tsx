@@ -58,7 +58,31 @@ import { NewSessionModal } from "./components/NewSessionModal";
 import type { SettingsTab } from "./components/SettingsModal";
 import { BottomSheet, SheetOptionRow } from "./components/BottomSheet";
 
+
 const OTA_RECHECK_MS = 60 * 60 * 1000;
+
+// Never show an update prompt for a version that is not strictly newer
+// than the installed app (stale cached manifest/state after an update).
+function semverGreater(a?: string | null, b?: string | null): boolean {
+  if (!a || !b) return false;
+  const pa = a.replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+  const pb = b.replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) > (pb[i] || 0);
+  }
+  return false;
+}
+
+function otaPromptIsNewer(
+  check: { web_update_available: boolean; app_update_available: boolean; manifest: { web?: { version: string } | null; app?: { version: string } | null } } | null,
+  installedVersion?: string | null
+): boolean {
+  if (!check || !installedVersion) return false;
+  return (
+    (check.web_update_available && semverGreater(check.manifest.web?.version, installedVersion)) ||
+    (check.app_update_available && semverGreater(check.manifest.app?.version, installedVersion))
+  );
+}
 
 const TerminalPane = React.lazy(() =>
   import("./components/TerminalPane").then((m) => ({ default: m.TerminalPane }))
@@ -478,8 +502,10 @@ export const App: React.FC = () => {
     try {
       const st = await api.otaStatus();
       setOtaStatus(st);
-      if (st.last_check) {
+      if (st.last_check && st.last_check.app_version === st.app_version) {
         setOtaCheck(st.last_check);
+      } else {
+        setOtaCheck(null);
       }
       if (st.auto_check && st.feed_url.trim()) {
         const res = await api.otaCheck();
@@ -1578,7 +1604,7 @@ export const App: React.FC = () => {
           }}
           onResolveApproval={handleResolveApproval}
           onOpenSettings={() => openSettings("engines")}
-          hasUpdate={!!(otaCheck?.web_update_available || otaCheck?.app_update_available)}
+          hasUpdate={otaPromptIsNewer(otaCheck, otaStatus?.app_version)}
           teams={teams}
           onStopTeam={async (teamId) => {
             try {
@@ -1738,7 +1764,7 @@ export const App: React.FC = () => {
         <div className="center-body">
           {!otaBannerDismissed &&
             otaCheck &&
-            (otaCheck.web_update_available || otaCheck.app_update_available) && (
+            otaPromptIsNewer(otaCheck, otaStatus?.app_version) && (
               <div className="ota-banner" role="status">
                 <span className="ota-banner-text truncate">
                   {otaCheck.web_update_available && otaCheck.manifest.web

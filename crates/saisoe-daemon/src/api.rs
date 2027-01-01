@@ -16,8 +16,7 @@ use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use saisoe_box::{
     install_wrangler, installed_wrangler_version, uninstall_wrangler, wrangler_ready, PkgManager,
-    PRESETS,
-    WRANGLER_DESCRIPTION,
+    PRESETS, WRANGLER_DESCRIPTION,
 };
 use saisoe_core::{
     board, git, AgentKind, BridgeConfig, BridgeKind, Project, Session, SessionStatus, Worktree,
@@ -3004,8 +3003,12 @@ async fn nine_router_autostart(state: &AppState) -> bool {
 async fn nine_router_service_status(state: &AppState) -> Response {
     let autostart = nine_router_autostart(state).await;
     Json(
-        crate::nine_router_service::status(&state.nine_router_service, &state.prefix_dir, autostart)
-            .await,
+        crate::nine_router_service::status(
+            &state.nine_router_service,
+            &state.prefix_dir,
+            autostart,
+        )
+        .await,
     )
     .into_response()
 }
@@ -3747,9 +3750,18 @@ async fn build_ota_snapshot(state: &AppState) -> crate::ota::OtaStatusSnapshot {
     let web_has_backup = crate::ota::web_backup_dir(&state.web_dir)
         .join("index.html")
         .exists();
-    let last_check = state.ota_last_check.read().await.clone();
+    // Pending state recorded before an APK update must not resurrect an
+    // already-installed (or older) update prompt: re-derive the flags
+    // against the installed version and drop a stale downloaded APK.
+    let mut last_check = state.ota_last_check.read().await.clone();
+    if let Some(check) = last_check.as_mut() {
+        crate::ota::sanitize_check_result(check, &web_version);
+    }
     let last_error = state.ota_last_error.read().await.clone();
-    let downloaded_apk = state.ota_downloaded_apk.read().await.clone();
+    let downloaded_apk = state.ota_downloaded_apk.read().await.clone().filter(|apk| {
+        crate::ota::compare_semver(&apk.version, crate::ota::CURRENT_APP_VERSION)
+            == std::cmp::Ordering::Greater
+    });
     crate::ota::OtaStatusSnapshot {
         app_version: crate::ota::CURRENT_APP_VERSION.to_string(),
         version_code: crate::ota::CURRENT_VERSION_CODE,
@@ -3894,6 +3906,14 @@ async fn apply_ota_web(
             "This Web UI update requires updating the app APK first.",
         );
     }
+    if crate::ota::compare_semver(&artifact.version, crate::ota::CURRENT_APP_VERSION)
+        != std::cmp::Ordering::Greater
+    {
+        return err_resp(
+            StatusCode::CONFLICT,
+            "That Web UI bundle is not newer than the installed app; check for updates again.",
+        );
+    }
     let pkg_id = state.target_pkg.as_str().to_string();
     let state_emit = state.clone();
     match crate::ota::apply_web_bundle(
@@ -3983,6 +4003,21 @@ async fn download_ota_apk(
         Some(a) => a,
         None => return err_resp(StatusCode::BAD_REQUEST, "Manifest has no app APK artifact."),
     };
+    let not_newer =
+        match crate::ota::compare_semver(&artifact.version, crate::ota::CURRENT_APP_VERSION) {
+            std::cmp::Ordering::Greater => false,
+            std::cmp::Ordering::Equal => artifact
+                .version_code
+                .map(|code| code <= crate::ota::CURRENT_VERSION_CODE)
+                .unwrap_or(true),
+            std::cmp::Ordering::Less => true,
+        };
+    if not_newer {
+        return err_resp(
+            StatusCode::CONFLICT,
+            "That APK is not newer than the installed app; check for updates again.",
+        );
+    }
     let state_emit = state.clone();
     match crate::ota::download_apk(
         &check.resolved_feed_url,

@@ -208,8 +208,9 @@ impl DaemonClient {
                 };
                 self.get_json(&path).await
             }
-            "browser_open" | "browser_text" | "browser_snapshot" | "browser_click" | "browser_type"
-            | "browser_screenshot" | "browser_eval" | "browser_close" | "browser_status" => {
+            "browser_open" | "browser_text" | "browser_snapshot" | "browser_click"
+            | "browser_type" | "browser_screenshot" | "browser_eval" | "browser_close"
+            | "browser_status" => {
                 let action = name.strip_prefix("browser_").unwrap_or(name);
                 let mut payload = json!({ "action": action, "args": args.clone() });
                 if !self.session_id.is_empty() {
@@ -436,7 +437,7 @@ pub async fn handle_mcp_request(req: &Value, client: &DaemonClient) -> Option<Va
                     "name": "saisoe-mcp",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "BROWSER RULE: the built-in SaIsoE agent browser (browser_open/browser_text/browser_click/browser_type/browser_screenshot/browser_eval) is the FIRST CHOICE for opening websites, reading pages, and screenshots. Do not launch or suggest external Chrome or other external browsers unless the user explicitly asks, or the built-in browser fails on that page (say so before switching)."
+                "instructions": "BROWSER RULE: the built-in SaIsoE agent browser (in AGY named exactly mcp_saisoe_browser_open, mcp_saisoe_browser_text, mcp_saisoe_browser_snapshot, mcp_saisoe_browser_click, mcp_saisoe_browser_type, mcp_saisoe_browser_screenshot, mcp_saisoe_browser_eval, mcp_saisoe_browser_status, mcp_saisoe_browser_close — use those exact names) is the FIRST CHOICE for opening websites, reading pages, and screenshots. Do not launch or suggest external Chrome or other external browsers unless the user explicitly asks, or the built-in browser fails on that page (say so before switching)."
             }
         })),
         "notifications/initialized" | "notifications/cancelled" => None,
@@ -455,8 +456,15 @@ pub async fn handle_mcp_request(req: &Value, client: &DaemonClient) -> Option<Va
         "tools/call" => {
             let params = req.get("params").unwrap_or(&Value::Null);
             let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = params.get("arguments").unwrap_or(&Value::Null);
-            match client.call_tool(tool_name, args).await {
+            // AGY attaches an extra `toolSummary` argument to MCP calls;
+            // tolerate and drop it (and any other unknown extras are
+            // ignored by the per-tool argument readers).
+            let mut args = params.get("arguments").cloned().unwrap_or(Value::Null);
+            if let Some(obj) = args.as_object_mut() {
+                obj.remove("toolSummary");
+                obj.remove("tool_summary");
+            }
+            match client.call_tool(tool_name, &args).await {
                 Ok(val) => Some(json!({
                     "jsonrpc": "2.0",
                     "id": id.unwrap_or(Value::Null),

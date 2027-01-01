@@ -236,7 +236,6 @@ pub fn runtime_available(prefix: &Path, runtime: &str) -> bool {
         .unwrap_or(false)
 }
 
-
 /// Stdio presets that cannot run the upstream way on Android, and the
 /// wrapper command each is registered with instead:
 ///
@@ -272,7 +271,9 @@ pub fn migrate_preset_servers(servers: &mut [McpServer]) -> bool {
                 Some("saisoe-mcp-sqlite")
             }
             ("memory", "npx")
-                if s.args.iter().any(|a| a == "@modelcontextprotocol/server-memory") =>
+                if s.args
+                    .iter()
+                    .any(|a| a == "@modelcontextprotocol/server-memory") =>
             {
                 Some("saisoe-mcp-memory")
             }
@@ -327,8 +328,7 @@ fn write_exec(path: &Path, content: &str) -> Result<(), String> {
 pub fn write_mcp_preset_wrappers(prefix: &Path) -> Result<(), String> {
     let lib_dir = prefix.join("lib/saisoe");
     std::fs::create_dir_all(&lib_dir).map_err(|e| e.to_string())?;
-    std::fs::write(lib_dir.join("mcp-presets.js"), MCP_PRESETS_JS)
-        .map_err(|e| e.to_string())?;
+    std::fs::write(lib_dir.join("mcp-presets.js"), MCP_PRESETS_JS).map_err(|e| e.to_string())?;
     let sh = "#!/system/bin/sh\n# [SaIsoE Code] MCP preset wrapper\n";
     // Prefix node/npm have the Termux openssl.cnf path compiled in
     // (unreachable here); set OPENSSL_CONF explicitly instead of
@@ -393,10 +393,34 @@ pub struct EngineSupport {
 /// documented config are marked supported; the rest are shown in the UI as
 /// not yet supported rather than guessed.
 pub const ENGINE_SUPPORT: &[EngineSupport] = &[
-    EngineSupport { id: "claude", label: "Claude Code", mcp: true, skills: true, note: "~/.claude.json mcpServers, ~/.claude/skills" },
-    EngineSupport { id: "codex", label: "Codex CLI", mcp: true, skills: true, note: "~/.codex/config.toml [mcp_servers], ~/.codex/skills" },
-    EngineSupport { id: "opencode", label: "OpenCode", mcp: true, skills: true, note: "opencode.json mcp, ~/.config/opencode/skills" },
-    EngineSupport { id: "agy", label: "AGY CLI", mcp: true, skills: false, note: "~/.gemini/config/mcp_config.json mcpServers; skills folder not yet proven" },
+    EngineSupport {
+        id: "claude",
+        label: "Claude Code",
+        mcp: true,
+        skills: true,
+        note: "~/.claude.json mcpServers, ~/.claude/skills",
+    },
+    EngineSupport {
+        id: "codex",
+        label: "Codex CLI",
+        mcp: true,
+        skills: true,
+        note: "~/.codex/config.toml [mcp_servers], ~/.codex/skills",
+    },
+    EngineSupport {
+        id: "opencode",
+        label: "OpenCode",
+        mcp: true,
+        skills: true,
+        note: "opencode.json mcp, ~/.config/opencode/skills",
+    },
+    EngineSupport {
+        id: "agy",
+        label: "AGY CLI",
+        mcp: true,
+        skills: false,
+        note: "~/.gemini/config/mcp_config.json mcpServers; skills folder not yet proven",
+    },
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -636,6 +660,29 @@ fn sync_codex(
 /// written here; its env (SAISOE_DAEMON_URL/TOKEN/SESSION_ID) is
 /// inherited from the AGY process environment, never written to disk.
 /// Managed entries we previously wrote into settings.json are removed.
+/// saisoe-ctl tool names, mirrored from saisoe-mcp's mcp_tools().
+/// AGY eager-declares them as mcp_saisoe_<tool>.
+const SAISOE_CTL_TOOLS: &[&str] = &[
+    "saisoe_session_list",
+    "saisoe_session_read",
+    "saisoe_spawn_worker",
+    "saisoe_handoff",
+    "saisoe_send_message",
+    "saisoe_wait",
+    "saisoe_board_read",
+    "saisoe_board_write",
+    "saisoe_git_diff",
+    "browser_open",
+    "browser_text",
+    "browser_snapshot",
+    "browser_click",
+    "browser_type",
+    "browser_screenshot",
+    "browser_eval",
+    "browser_close",
+    "browser_status",
+];
+
 fn sync_agy(
     home: &Path,
     servers: &[McpServer],
@@ -669,9 +716,21 @@ fn sync_agy(
         table.insert(s.id.clone(), mcp_servers_entry(s, "serverUrl", false));
     }
     if let Some(ctl) = saisoe_ctl {
+        // Eager tools (Antigravity MCP docs): every saisoe tool is
+        // declared up front as mcp_saisoe_<tool>, instead of lazy
+        // discovery. This file is the ONLY registration path for AGY;
+        // the ACP mcpServers parameter no longer carries saisoe-ctl.
+        let tools: serde_json::Map<String, Value> = SAISOE_CTL_TOOLS
+            .iter()
+            .map(|name| (name.to_string(), json!({ "eager": true })))
+            .collect();
         table.insert(
             "saisoe".to_string(),
-            json!({ "command": ctl.to_string_lossy(), "args": ["mcp"] }),
+            json!({
+                "command": ctl.to_string_lossy(),
+                "args": ["mcp"],
+                "tools": Value::Object(tools),
+            }),
         );
     }
     if table.is_empty() {
@@ -690,7 +749,13 @@ pub fn sync_mcp_configs(
     vec![
         sync_result(
             "claude",
-            sync_json_mcp_servers(&home.join(".claude.json"), &enabled, managed_prev, "url", true),
+            sync_json_mcp_servers(
+                &home.join(".claude.json"),
+                &enabled,
+                managed_prev,
+                "url",
+                true,
+            ),
         ),
         sync_result("codex", sync_codex(home, &enabled, managed_prev)),
         sync_result("opencode", sync_opencode(home, &enabled, managed_prev)),
@@ -1924,14 +1989,33 @@ mod tests {
         std::fs::read_to_string(path).unwrap()
     }
 
-
     #[test]
     fn old_stdio_presets_migrate_to_wrappers() {
         let mut servers = vec![
-            McpServer { command: "uvx".into(), args: vec!["mcp-server-fetch".into()], ..server("fetch") },
-            McpServer { command: "uvx".into(), args: vec!["mcp-server-sqlite".into(), "--db-path".into(), "mine.db".into()], ..server("sqlite") },
-            McpServer { command: "npx".into(), args: vec!["-y".into(), "@modelcontextprotocol/server-memory".into()], ..server("memory") },
-            McpServer { command: "my-own".into(), args: vec![], ..server("fetch2") },
+            McpServer {
+                command: "uvx".into(),
+                args: vec!["mcp-server-fetch".into()],
+                ..server("fetch")
+            },
+            McpServer {
+                command: "uvx".into(),
+                args: vec![
+                    "mcp-server-sqlite".into(),
+                    "--db-path".into(),
+                    "mine.db".into(),
+                ],
+                ..server("sqlite")
+            },
+            McpServer {
+                command: "npx".into(),
+                args: vec!["-y".into(), "@modelcontextprotocol/server-memory".into()],
+                ..server("memory")
+            },
+            McpServer {
+                command: "my-own".into(),
+                args: vec![],
+                ..server("fetch2")
+            },
         ];
         assert!(migrate_preset_servers(&mut servers));
         assert_eq!(servers[0].command, "saisoe-mcp-fetch");
@@ -1957,7 +2041,10 @@ mod tests {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                assert_ne!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o111, 0);
+                assert_ne!(
+                    std::fs::metadata(&path).unwrap().permissions().mode() & 0o111,
+                    0
+                );
             }
         }
         for (_, wrapper) in PRESET_WRAPPERS {
@@ -1990,7 +2077,12 @@ mod tests {
         )
         .unwrap();
         let servers = vec![server("demo")];
-        let results = sync_mcp_configs(home, &servers, &[], Some(Path::new("/prefix/bin/saisoe-ctl")));
+        let results = sync_mcp_configs(
+            home,
+            &servers,
+            &[],
+            Some(Path::new("/prefix/bin/saisoe-ctl")),
+        );
         assert!(results.iter().all(|r| r.ok), "{results:?}");
         let engines: Vec<&str> = results.iter().map(|r| r.engine.as_str()).collect();
         assert_eq!(engines, vec!["claude", "codex", "opencode", "agy"]);
@@ -2022,7 +2114,12 @@ mod tests {
         // Disable: managed entries removed, user entries kept.
         let mut disabled = servers.clone();
         disabled[0].enabled = false;
-        let results = sync_mcp_configs(home, &disabled, &["demo".to_string()], Some(Path::new("/prefix/bin/saisoe-ctl")));
+        let results = sync_mcp_configs(
+            home,
+            &disabled,
+            &["demo".to_string()],
+            Some(Path::new("/prefix/bin/saisoe-ctl")),
+        );
         assert!(results.iter().all(|r| r.ok), "{results:?}");
         let claude: Value = serde_json::from_str(&read(&home.join(".claude.json"))).unwrap();
         assert!(claude["mcpServers"].get("demo").is_none());
@@ -2034,8 +2131,27 @@ mod tests {
         // AGY actually reads), demo gone after disable, no env refs.
         let agy: Value =
             serde_json::from_str(&read(&home.join(".gemini/config/mcp_config.json"))).unwrap();
-        assert_eq!(agy["mcpServers"]["saisoe"]["command"], "/prefix/bin/saisoe-ctl");
+        assert_eq!(
+            agy["mcpServers"]["saisoe"]["command"],
+            "/prefix/bin/saisoe-ctl"
+        );
         assert_eq!(agy["mcpServers"]["saisoe"]["args"][0], "mcp");
+        // Eager declaration: AGY declares mcp_saisoe_<tool> up front.
+        assert_eq!(
+            agy["mcpServers"]["saisoe"]["tools"]["browser_open"]["eager"],
+            true
+        );
+        assert_eq!(
+            agy["mcpServers"]["saisoe"]["tools"]["browser_status"]["eager"],
+            true
+        );
+        assert_eq!(
+            agy["mcpServers"]["saisoe"]["tools"]
+                .as_object()
+                .unwrap()
+                .len(),
+            SAISOE_CTL_TOOLS.len()
+        );
         assert!(agy["mcpServers"].get("demo").is_none());
         assert!(!home.join(".gemini/antigravity-cli/settings.json").exists());
     }
@@ -2061,13 +2177,15 @@ mod tests {
         assert!(results.iter().all(|r| r.ok), "{results:?}");
         let agy: Value =
             serde_json::from_str(&read(&home.join(".gemini/config/mcp_config.json"))).unwrap();
-        assert_eq!(agy["mcpServers"]["saisoe"]["command"], "/prefix/bin/saisoe-ctl");
+        assert_eq!(
+            agy["mcpServers"]["saisoe"]["command"],
+            "/prefix/bin/saisoe-ctl"
+        );
         // AGY does not expand ${VAR}: no env block may be written.
         assert!(agy["mcpServers"]["demo"].get("env").is_none(), "{agy}");
-        let stale: Value = serde_json::from_str(
-            &read(&home.join(".gemini/antigravity-cli/settings.json")),
-        )
-        .unwrap();
+        let stale: Value =
+            serde_json::from_str(&read(&home.join(".gemini/antigravity-cli/settings.json")))
+                .unwrap();
         assert!(stale["mcpServers"].get("demo").is_none(), "{stale}");
         assert_eq!(stale["mcpServers"]["mine"]["command"], "x");
         assert_eq!(stale["model"], "saisoe-9router");
@@ -2156,7 +2274,9 @@ mod tests {
         }
         assert!(home.join(".claude/skills/demo-skill/SKILL.md").exists());
         assert!(home.join(".codex/skills/demo-skill/SKILL.md").exists());
-        assert!(home.join(".config/opencode/skills/demo-skill/SKILL.md").exists());
+        assert!(home
+            .join(".config/opencode/skills/demo-skill/SKILL.md")
+            .exists());
         let listed = list_skills(home);
         assert_eq!(listed.len(), 1);
         assert!(listed[0].engines.iter().all(|e| e.ok));
