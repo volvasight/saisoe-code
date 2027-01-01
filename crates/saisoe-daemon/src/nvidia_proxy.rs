@@ -1413,34 +1413,80 @@ pub fn rewrite_gemini_model_path(rest: &str, combo: &str) -> String {
 /// into real functionCall parts on the AGY Gemini route. This is a
 /// mitigation for the combo model, not a format AGY asked for.
 pub fn dsml_to_function_calls(text: &str) -> Option<(String, Vec<Value>)> {
-    let marker = ["<｜DSML｜tool_calls>", "<|DSML|tool_calls>"]
-        .into_iter()
-        .find(|m| text.contains(m))?;
-    let (prefix, rest) = text.split_once(marker)?;
+    if !text.contains("DSML") {
+        return None;
+    }
+    // Tag spelling varies by combo model: single or double pipes, ASCII
+    // or fullwidth, flexible spacing, `calls` or `tool_calls` wrapper
+    // (sometimes missing its open tag). Scan invoke tags directly.
+    // e.g. `< | | DSML | | invoke name="saisoe_board_read">`,
+    // `<｜DSML｜invoke name="mcp__saisoe__browser_status">`.
+    const PIPE: &str = r"(?:[|｜]\s*){1,2}";
+    let invoke_re = regex::Regex::new(&format!(
+        r#"(?s)<\s*{PIPE}DSML\s*{PIPE}invoke\s+name\s*=\s*"([^"]+)"\s*>(.*?)</\s*{PIPE}DSML\s*{PIPE}invoke\s*>"#
+    ))
+    .ok()?;
+    let param_re = regex::Regex::new(&format!(
+        r#"(?s)<\s*{PIPE}DSML\s*{PIPE}parameter\s+name\s*=\s*"([^"]+)"([^>]*)>(.*?)</\s*{PIPE}DSML\s*{PIPE}parameter\s*>"#
+    ))
+    .ok()?;
     let mut calls = Vec::new();
-    for invoke in rest.split("invoke name=\"").skip(1) {
-        let Some((name, tail)) = invoke.split_once('"') else { continue };
+    let mut first_start = None;
+    let mut last_end = 0;
+    for cap in invoke_re.captures_iter(text) {
+        let whole = cap.get(0)?;
+        first_start.get_or_insert(whole.start());
+        last_end = whole.end();
+        // AGY registers MCP tools under their bare names; models also
+        // emit Claude-style `mcp__saisoe__`/`mcp__saisoe_` prefixes.
+        let raw_name = cap[1].trim();
+        let name = raw_name
+            .strip_prefix("mcp__saisoe__")
+            .or_else(|| raw_name.strip_prefix("mcp__saisoe_"))
+            .unwrap_or(raw_name);
         let mut args = Map::new();
-        for param in tail.split("parameter name=\"").skip(1) {
-            let Some((pname, ptail)) = param.split_once('"') else { continue };
-            // Value sits between the parameter tag's `>` and its close tag.
-            let Some((_, after)) = ptail.split_once('>') else { continue };
-            let value = after
-                .split("</")
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let parsed: Value = serde_json::from_str(&value)
-                .unwrap_or_else(|_| Value::String(value));
-            args.insert(pname.to_string(), parsed);
+        for param in param_re.captures_iter(&cap[2]) {
+            let value = param[3].trim().to_string();
+            // string="true" means the value is a literal string, even
+            // when it looks like JSON/number/bool.
+            let parsed: Value = if param[2].contains("string=\"true\"")
+                || param[2].contains("string='true'")
+            {
+                Value::String(value)
+            } else {
+                serde_json::from_str(&value).unwrap_or_else(|_| Value::String(value))
+            };
+            args.insert(param[1].to_string(), parsed);
         }
         calls.push(json!({"functionCall": {"name": name, "args": Value::Object(args)}}));
     }
+    let first_start = first_start?;
     if calls.is_empty() {
         return None;
     }
-    Some((prefix.trim_end().to_string(), calls))
+    // Prefix is the prose before the DSML wrapper tag (which may sit
+    // before the first invoke); trailing prose after the wrapper close
+    // is kept too.
+    let tag_re = regex::Regex::new(&format!(r"<\s*/?\s*{PIPE}DSML\b")).ok()?;
+    let prefix_end = tag_re
+        .find_iter(&text[..first_start])
+        .next()
+        .map(|m| m.start())
+        .unwrap_or(first_start);
+    let suffix = tag_re
+        .find_iter(&text[last_end..])
+        .last()
+        .and_then(|m| text[last_end + m.start()..].find('>').map(|i| last_end + m.start() + i + 1))
+        .map(|i| text[i..].trim())
+        .unwrap_or("");
+    let mut prefix = text[..prefix_end].trim_end().to_string();
+    if !suffix.is_empty() {
+        if !prefix.is_empty() {
+            prefix.push('\n');
+        }
+        prefix.push_str(suffix);
+    }
+    Some((prefix, calls))
 }
 
 /// Rewrites DSML text parts inside one Gemini response value in place.
@@ -1503,7 +1549,17 @@ impl GeminiDsmlState {
                     .join("")
             })
             .unwrap_or_default();
-        let marker_start = text.contains("DSML") || text.trim_end().ends_with('<');
+        // Hold on DSML itself or a chunk ending mid-tag (`<`, `< |`,
+        // `< | | DS`...) so a split marker is not leaked as prose.
+        let tail = text.trim_end();
+        let partial_tag = tail.rfind('<').is_some_and(|i| {
+            let frag = &tail[i + 1..];
+            !frag.contains('>')
+                && frag
+                    .chars()
+                    .all(|c| c.is_whitespace() || "|｜/DSML".contains(c))
+        });
+        let marker_start = text.contains("DSML") || partial_tag;
         if self.holding || marker_start {
             // Hold DSML-bearing events until the stream ends, then emit
             // one event with real functionCall parts.
@@ -1802,15 +1858,42 @@ mod tests {
         let text = "Sebentar.\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"mcp__saisoe__browser_status\">\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
         let (prefix, calls) = dsml_to_function_calls(text).unwrap();
         assert_eq!(prefix, "Sebentar.");
-        assert_eq!(calls[0]["functionCall"]["name"], json!("mcp__saisoe__browser_status"));
+        assert_eq!(calls[0]["functionCall"]["name"], json!("browser_status"));
         let text2 = "<|DSML|tool_calls><|DSML|invoke name=\"mcp__saisoe__browser_open\"><|DSML|parameter name=\"url\" string=\"true\">https://muvyn.abah.ai.id</|DSML|parameter></|DSML|invoke></|DSML|tool_calls>";
         let (_, calls2) = dsml_to_function_calls(text2).unwrap();
+        assert_eq!(calls2[0]["functionCall"]["name"], json!("browser_open"));
         assert_eq!(calls2[0]["functionCall"]["args"]["url"], json!("https://muvyn.abah.ai.id"));
         assert!(dsml_to_function_calls("halo biasa").is_none());
         let mut v = json!({"candidates":[{"content":{"role":"model","parts":[{"text":text}]}}]});
         assert!(transform_gemini_dsml(&mut v));
-        assert_eq!(v["candidates"][0]["content"]["parts"][1]["functionCall"]["name"], json!("mcp__saisoe__browser_status"));
+        assert_eq!(v["candidates"][0]["content"]["parts"][1]["functionCall"]["name"], json!("browser_status"));
         assert_eq!(v["candidates"][0]["finishReason"], json!("STOP"));
+        // Exact variants from Kyra's Poco screenshot (v1.4.25): double
+        // pipes with spaces, `calls` wrapper, bare tool name.
+        let shot = "< | | DSML | | calls> < | | DSML | | invoke name=\"saisoe_board_read\">\n\n</ | | DSML | | invoke> </ | | DSML | | calls>";
+        let (prefix, calls) = dsml_to_function_calls(shot).unwrap();
+        assert_eq!(prefix, "");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["functionCall"]["name"], json!("saisoe_board_read"));
+        assert_eq!(calls[0]["functionCall"]["args"], json!({}));
+        // Missing wrapper open tag, prose before it.
+        let shot2 = "Maaf, saya cek sekarang.\n< | DSML | calls> < | DSML | invoke name=\"saisoe_board_read\">\n</ | DSML | invoke> < | | DSML | | invoke name=\"saisoe_board_write\"> < | | DSML | | parameter name=\"key\" string=\"true\">status</ | | DSML | | parameter> < | | DSML | | parameter name=\"content\" string=\"true\">browser check requested by user</ | | DSML | | parameter> </ | DSML | invoke> </ | DSML | calls>";
+        let (prefix, calls) = dsml_to_function_calls(shot2).unwrap();
+        assert_eq!(prefix, "Maaf, saya cek sekarang.");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1]["functionCall"]["name"], json!("saisoe_board_write"));
+        assert_eq!(calls[1]["functionCall"]["args"]["key"], json!("status"));
+        assert_eq!(
+            calls[1]["functionCall"]["args"]["content"],
+            json!("browser check requested by user")
+        );
+        // string="true" keeps a numeric-looking value a string; without
+        // it JSON values parse. mcp__saisoe_ single-underscore prefix.
+        let shot3 = "<|DSML|calls><|DSML|invoke name=\"mcp__saisoe_browser_open\"><|DSML|parameter name=\"url\" string=\"true\">123</|DSML|parameter><|DSML|parameter name=\"wait\">5</|DSML|parameter></|DSML|invoke></|DSML|calls>";
+        let (_, calls) = dsml_to_function_calls(shot3).unwrap();
+        assert_eq!(calls[0]["functionCall"]["name"], json!("browser_open"));
+        assert_eq!(calls[0]["functionCall"]["args"]["url"], json!("123"));
+        assert_eq!(calls[0]["functionCall"]["args"]["wait"], json!(5));
     }
 
     #[test]

@@ -4,6 +4,22 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.26] - 2027-01-01
+
+### Fixed
+- **AGY DSML tool calls still leaked in other spellings**: the
+  v1.4.25 rewrite only matched `<|DSML|tool_calls>` exactly, but
+  the combo also emits `< | | DSML | | calls>` (double pipes,
+  spaces, `calls` wrapper, sometimes no wrapper open tag) with
+  bare tool names like `saisoe_board_read`. The proxy parser now
+  scans invoke tags tolerantly — single/double ASCII or fullwidth
+  pipes, flexible spacing, tool names with or without the
+  `mcp__saisoe__`/`mcp__saisoe_` prefix (normalized to the bare
+  MCP name AGY registers), `string="true"` parameters kept as
+  literal strings — in both streaming and non-streaming replies,
+  and streaming holds chunks that end mid-tag so a split marker
+  cannot leak as prose.
+
 ## [1.4.25] - 2027-01-01
 
 ### Fixed

@@ -21,7 +21,7 @@ import java.io.InputStream;
 public final class RuntimeInstaller {
     private static final String TAG = "SaisoeInstaller";
     private static final String WEB_ASSET_ROOT = "web";
-    private static final String STAMP_VERSION = "1.4.25";
+    private static final String STAMP_VERSION = "1.4.26";
 
     private RuntimeInstaller() {}
 
