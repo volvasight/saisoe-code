@@ -277,6 +277,15 @@ pub fn build_router(state: AppState) -> Router {
             post(crate::nvidia_proxy::proxy_responses),
         )
         .route("/proxy/v1/models", get(crate::nvidia_proxy::proxy_models))
+        // Gemini-native front for AGY (model label rewritten to the combo)
+        .route(
+            "/proxy/v1beta/models",
+            get(crate::nvidia_proxy::proxy_gemini_models),
+        )
+        .route(
+            "/proxy/v1beta/*rest",
+            post(crate::nvidia_proxy::proxy_gemini),
+        )
         .route(
             "/proxy/muse-code/models",
             get(crate::nvidia_proxy::proxy_models),

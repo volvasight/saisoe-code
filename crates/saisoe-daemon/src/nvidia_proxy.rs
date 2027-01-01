@@ -173,6 +173,12 @@ fn presented_key(headers: &HeaderMap) -> Option<String> {
             }
         }
     }
+    if let Some(v) = headers.get("x-goog-api-key").and_then(|v| v.to_str().ok()) {
+        let t = v.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
     headers
         .get("x-api-key")
         .and_then(|v| v.to_str().ok())
@@ -1380,6 +1386,80 @@ pub async fn proxy_responses(
     proxy_request(state, headers, ProxyFormat::Responses, body).await
 }
 
+/// Rewrites the model segment of a Gemini-native path to the preset
+/// combo: `models/gemini-4-neon:streamGenerateContent` becomes
+/// `models/<combo>:streamGenerateContent`. AGY's ACP server only knows
+/// its 8 built-in Gemini labels and ignores customModelsConfig, so the
+/// label it sends must be translated here or the combo is never used.
+/// Other paths pass through unchanged.
+pub fn rewrite_gemini_model_path(rest: &str, combo: &str) -> String {
+    let rest = rest.trim_start_matches('/');
+    if combo.trim().is_empty() {
+        return rest.to_string();
+    }
+    if let Some(tail) = rest.strip_prefix("models/") {
+        if let Some((_, action)) = tail.split_once(':') {
+            return format!("models/{}:{}", combo.trim(), action);
+        }
+        return format!("models/{}", combo.trim());
+    }
+    rest.to_string()
+}
+
+/// Gemini-native front for AGY: forwards `/proxy/v1beta/...` to 9router
+/// with the model rewritten to the preset combo (see above), streaming
+/// the reply back untouched. No NVIDIA translation for Gemini format:
+/// a 9router failure is reported as-is instead of silently changing
+/// engines.
+pub async fn proxy_gemini(
+    State(state): State<AppState>,
+    axum::extract::Path(rest): axum::extract::Path<String>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let ctx = match proxy_context(&state, &headers).await {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
+    let path = rewrite_gemini_model_path(&rest, &ctx.preset.model);
+    let query = uri.query().map(|q| format!("?{q}")).unwrap_or_default();
+    let url = format!("{}/v1beta/{}{}", ctx.preset.root, path, query);
+    let client = http_client();
+    let req = client
+        .post(&url)
+        .bearer_auth(&ctx.preset.api_key)
+        .header("x-goog-api-key", &ctx.preset.api_key)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body.to_vec());
+    match tokio::time::timeout(PRIMARY_TIMEOUT, req.send()).await {
+        Ok(Ok(resp)) => passthrough_response(resp),
+        Ok(Err(_)) | Err(_) => error_response(
+            ProxyFormat::Chat,
+            StatusCode::BAD_GATEWAY,
+            "could not reach 9router (AGY Gemini route)",
+        ),
+    }
+}
+
+/// `GET /proxy/v1beta/models`: the combo as a Gemini model list, so AGY
+/// model discovery sees the preset instead of only built-in labels.
+pub async fn proxy_gemini_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let ctx = match proxy_context(&state, &headers).await {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
+    let mut models = Vec::new();
+    if !ctx.preset.model.trim().is_empty() {
+        models.push(json!({
+            "name": format!("models/{}", ctx.preset.model),
+            "displayName": format!("9router ({})", ctx.preset.model),
+            "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"]
+        }));
+    }
+    Json(json!({ "models": models })).into_response()
+}
+
 /// Model catalog served locally: the configured 9router combo plus the
 /// NVIDIA backup model. Muse Code requires the proprietary `muse-code`
 /// metadata envelope (name/reasoning/limit) or it discards the metadata, so
@@ -1460,6 +1540,24 @@ mod tests {
         }
         let solo = model_catalog("Buddy", None);
         assert_eq!(solo["data"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn gemini_model_path_rewritten_to_combo() {
+        assert_eq!(
+            rewrite_gemini_model_path("models/gemini-4-neon:streamGenerateContent", "Buddy"),
+            "models/Buddy:streamGenerateContent"
+        );
+        assert_eq!(
+            rewrite_gemini_model_path("models/gemini-3.8-flash:countTokens", "Buddy"),
+            "models/Buddy:countTokens"
+        );
+        assert_eq!(rewrite_gemini_model_path("models/gemini-4-neon", "Buddy"), "models/Buddy");
+        assert_eq!(
+            rewrite_gemini_model_path("models/gemini-4-neon:streamGenerateContent", ""),
+            "models/gemini-4-neon:streamGenerateContent"
+        );
+        assert_eq!(rewrite_gemini_model_path("other/path", "Buddy"), "other/path");
     }
 
     #[test]

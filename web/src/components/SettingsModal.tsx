@@ -2005,8 +2005,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 Paste as many <code>nvapi-</code> keys as you like, one per line — they
                 rotate automatically and a rate-limited key cools down for a minute.
                 Keys stay in AndroidKeyStore and only the daemon proxy uses them; they
-                are never written to engine configs. AGY is not proxied and keeps
-                talking to 9router directly.
+                are never written to engine configs. AGY goes through the daemon
+                proxy only to rewrite its built-in Gemini label to your combo;
+                it has no NVIDIA fallback.
               </p>
               {nvidiaMsg && <div className="inspector-banner">{nvidiaMsg}</div>}
               {nvidiaErr && <div className="error-banner">{nvidiaErr}</div>}

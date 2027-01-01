@@ -136,7 +136,14 @@ pub async fn run_muse_cli_turn(
         req.prompt.clone()
     };
     // Prompt goes through a file: stdin is reserved for --api-key-stdin.
-    let prompt_file = std::env::temp_dir().join(format!(
+    // Daemon temp_dir() is /tmp on Android (not writable); use prefix tmp.
+    let prompt_dir = req
+        .prefix_dir
+        .as_ref()
+        .map(|p| p.join("tmp"))
+        .unwrap_or_else(std::env::temp_dir);
+    let _ = std::fs::create_dir_all(&prompt_dir);
+    let prompt_file = prompt_dir.join(format!(
         "saisoe-muse-prompt-{}-{}.txt",
         std::process::id(),
         req.session_id.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
@@ -252,12 +259,19 @@ pub async fn run_muse_cli_turn(
                     .lock()
                     .map(|b| b.trim().to_string())
                     .unwrap_or_default();
+                let sigsys = status.to_string().contains("signal: 31")
+                    || status.to_string().contains("SIGSYS");
                 return Err(anyhow!(
-                    "Muse Code exited with {status}{}",
+                    "Muse Code exited with {status}{}{}",
                     if stderr_text.is_empty() {
                         String::new()
                     } else {
                         format!(": {stderr_text}")
+                    },
+                    if sigsys {
+                        ". Android's app seccomp filter killed the static Linux binary (SIGSYS: a syscall bionic never issues, e.g. rseq/openat2, traps instead of returning ENOSYS). --disable-sandbox was sent; this is a binary/Android limit, not a login problem. With the 9router preset on no Meta login is needed; other engines remain usable."
+                    } else {
+                        ""
                     }
                 ));
             }

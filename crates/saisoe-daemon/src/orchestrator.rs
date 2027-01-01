@@ -1149,6 +1149,33 @@ pub async fn build_agent_request(
     }
 }
 
+/// AGY's ACP server only advertises its built-in Gemini labels; with the
+/// 9router preset on, every label is rewritten to the combo by the daemon
+/// proxy, so the picker shows the combo as the selected model instead of
+/// a Gemini label that will never actually run.
+async fn relabel_agy_model_option(state: &AppState, session: &Session, info: &mut AcpSessionInfo) {
+    if session.agent_kind != AgentKind::AgyCli {
+        return;
+    }
+    let Ok(Some(preset)) = state.effective_nine_router_preset().await else {
+        return;
+    };
+    if !preset.is_active() || preset.model.trim().is_empty() {
+        return;
+    }
+    for opt in info.config_options.iter_mut() {
+        if opt.id == "model" || opt.category == "model" {
+            let current = opt.current_value.clone();
+            opt.options = vec![saisoe_agents::acp::AcpOptionChoice {
+                value: current,
+                name: format!("9router ({})", preset.model.trim()),
+                description: "Preset combo via daemon proxy; AGY label rewritten".into(),
+                group: String::new(),
+            }];
+        }
+    }
+}
+
 pub async fn probe_acp_options(state: &AppState, session_id: &str) -> Result<AcpSessionInfo> {
     let session = state
         .db
@@ -1176,7 +1203,8 @@ pub async fn probe_acp_options(state: &AppState, session_id: &str) -> Result<Acp
         state: state.clone(),
     });
     let (_cancel_tx, cancel_rx) = watch::channel(false);
-    let info = state.acp.ensure_connected(&req, executor, cancel_rx).await?;
+    let mut info = state.acp.ensure_connected(&req, executor, cancel_rx).await?;
+    relabel_agy_model_option(state, &session, &mut info).await;
 
     let acp_sid = info.acp_session_id.trim();
     if !acp_sid.is_empty() && acp_sid != "default" {
@@ -1214,7 +1242,7 @@ pub async fn set_acp_option(
     config_id: &str,
     value: &str,
 ) -> Result<AcpSessionInfo> {
-    let info = match state.acp.set_option(session_id, config_id, value).await {
+    let mut info = match state.acp.set_option(session_id, config_id, value).await {
         Ok(i) => i,
         Err(_) => {
             let _ = probe_acp_options(state, session_id).await?;
@@ -1222,6 +1250,9 @@ pub async fn set_acp_option(
         }
     };
 
+    if let Ok(Some(session)) = state.db.get_session(session_id.to_string()).await {
+        relabel_agy_model_option(state, &session, &mut info).await;
+    }
     let is_model = config_id == "model"
         || info
             .config_options

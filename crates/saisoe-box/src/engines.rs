@@ -182,7 +182,7 @@ pub fn inspect_all_native_engines(prefix: &Path) -> Vec<NativeEngineStatus> {
         agent_kind: "muse_code_cli".into(),
         name: "Muse Code".into(),
         short_name: "Muse".into(),
-        tagline: "Meta's Muse Code CLI. Large download (hundreds of MB); routed via 9router/NVIDIA backup when the preset is on.".into(),
+        tagline: "Meta's Muse Code CLI. Large download (hundreds of MB); routed via 9router/NVIDIA backup when the preset is on. Experimental on Android: the static Linux binary can be killed by Android seccomp (SIGSYS) in chat sessions.".into(),
         protocol: "stream-json".into(),
         runtime: "static".into(),
         installed: muse.installed,

@@ -275,6 +275,42 @@ impl AcpManager {
         req: &AgentTurnRequest,
         events: EventSender,
         executor: Arc<dyn ToolExecutor>,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<()> {
+        // OpenCode 2.x spawns a private standalone server per ACP
+        // process; on a fresh/upgraded database concurrent starts race
+        // its migrations and the loser exits before readiness (upstream
+        // anomalyco/opencode#53879). That failure happens before any
+        // prompt executes, so one fresh-process retry is safe.
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match self
+                .run_prompt_once(req, events.clone(), executor.clone(), cancel.clone())
+                .await
+            {
+                Err(e)
+                    if attempt == 1
+                        && e.to_string()
+                            .contains("Standalone server exited before reporting readiness") =>
+                {
+                    let _ = events.send(AgentStreamEvent::Notice {
+                        level: "info".into(),
+                        text: "[acp] standalone server lost its startup race; retrying once with a fresh process".into(),
+                    });
+                    self.close_session(&req.session_id).await;
+                    tokio::time::sleep(Duration::from_millis(750)).await;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    async fn run_prompt_once(
+        &self,
+        req: &AgentTurnRequest,
+        events: EventSender,
+        executor: Arc<dyn ToolExecutor>,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<()> {
         let _ = events.send(AgentStreamEvent::Status(SessionStatus::Working));
@@ -478,6 +514,28 @@ impl AcpManager {
         cmd.env("SAISOE_DAEMON_URL", &req.daemon_url)
             .env("SAISOE_SESSION_ID", &req.session_id)
             .env("SAISOE_TOKEN", &req.daemon_token);
+        // OpenCode 2.x takes its directory from PWD when set and its
+        // standalone server writes state/db/logs under XDG dirs; a stale
+        // inherited PWD or missing dirs make that server exit before
+        // readiness. Pin PWD to the worktree, create the dirs, and let
+        // the server's own logs reach stderr (surfaced as [acp] notices)
+        // instead of being swallowed.
+        cmd.env("PWD", &req.worktree_path);
+        for key in ["TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"] {
+            if let Some((_, dir)) = req.extra_env.iter().find(|(k, _)| k == key) {
+                if !dir.is_empty() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+            }
+        }
+        let bin_name = Path::new(bin)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(bin);
+        if bin_name.eq_ignore_ascii_case("opencode") {
+            cmd.env("OPENCODE_PRINT_LOGS", "1");
+            cmd.env("OPENCODE_DISABLE_AUTOUPDATE", "1");
+        }
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,

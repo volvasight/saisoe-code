@@ -35,6 +35,13 @@ pub struct NineRouterPreset {
     /// (even without the NVIDIA backup): Muse always goes through the proxy
     /// so its proprietary model catalog is served and the backup can apply.
     pub muse_proxy_root: Option<String>,
+    /// Daemon proxy root for AGY, set whenever the preset is active. AGY's
+    /// ACP server only advertises its 8 built-in Gemini model ids and
+    /// ignores customModelsConfig there, so the proxy rewrites the model
+    /// in `/v1beta/models/<label>:...` to the preset combo before
+    /// forwarding to 9router. Without this AGY silently runs its default
+    /// Gemini label against whatever key/endpoint it finds.
+    pub agy_proxy_root: Option<String>,
 }
 
 impl NineRouterPreset {
@@ -81,6 +88,7 @@ pub fn preset_from_secrets(
             .unwrap_or_default(),
         proxy_root: None,
         muse_proxy_root: None,
+        agy_proxy_root: None,
     }))
 }
 
@@ -139,7 +147,13 @@ pub fn derived_env(kind: &AgentKind, preset: &NineRouterPreset) -> Vec<(String, 
             env
         }
         AgentKind::AgyCli => vec![
-            ("GOOGLE_GEMINI_BASE_URL".into(), preset.root.clone()),
+            (
+                "GOOGLE_GEMINI_BASE_URL".into(),
+                preset
+                    .agy_proxy_root
+                    .clone()
+                    .unwrap_or_else(|| preset.root.clone()),
+            ),
             ("GEMINI_API_KEY".into(), preset.api_key.clone()),
         ],
         _ => Vec::new(),
@@ -380,9 +394,18 @@ fn apply_opencode(
 // behind the router. Still not proven end-to-end on a real device.
 
 const AGY_CUSTOM_MODEL_KEY: &str = "saisoe-9router";
-const AGY_HELPER_MODELS: [&str; 3] = [
+/// Every model id AGY knows: the 8 fixed ACP labels plus helper models it
+/// calls in the background. All map to the combo so no label can leak to
+/// a Gemini free-tier key behind the router.
+const AGY_HELPER_MODELS: [&str; 9] = [
     "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-4-hydrogen",
+    "gemini-4-argon",
     "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.1-pro",
     "gemini-3.1-flash-lite-preview",
 ];
 
@@ -597,6 +620,7 @@ mod tests {
             model: "my-combo".into(),
             proxy_root: None,
             muse_proxy_root: None,
+            agy_proxy_root: None,
         }
     }
 
@@ -644,6 +668,13 @@ mod tests {
         assert!(muse.contains(&(
             "SAISOE_MUSE_BASE_URL".into(),
             "http://127.0.0.1:45207/proxy/v1".into()
+        )));
+        let mut agy_preset = proxied.clone();
+        agy_preset.agy_proxy_root = Some("http://127.0.0.1:45207/proxy".into());
+        let agy = derived_env(&AgentKind::AgyCli, &agy_preset);
+        assert!(agy.contains(&(
+            "GOOGLE_GEMINI_BASE_URL".into(),
+            "http://127.0.0.1:45207/proxy".into()
         )));
         let agy = derived_env(&AgentKind::AgyCli, &proxied);
         assert!(agy.contains(&(

@@ -4,6 +4,36 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.20] - 2027-01-01
+
+### Fixed
+- **AGY still ran Gemini 4 Neon instead of the 9router combo**: AGY's
+  ACP server only advertises its 8 built-in Gemini model labels and
+  ignores `customModelsConfig`, so the preset combo never appeared in
+  the model picker. AGY now talks to the daemon proxy, which rewrites
+  `/v1beta/models/<label>:...` to the preset combo before forwarding
+  to 9router, and the picker shows `9router (<combo>)` as the selected
+  model. All 8 ACP labels plus helper models are also mapped in
+  settings for TUI use. AGY has no NVIDIA fallback (Gemini format is
+  not translated).
+- **OpenCode ACP "Standalone server exited before reporting
+  readiness"**: OpenCode 2.x spawns a private server that takes its
+  directory from `PWD` and writes state/db/logs under XDG dirs; the
+  ACP spawn now pins `PWD` to the worktree, creates TMPDIR/XDG dirs
+  (including `XDG_STATE_HOME`), and surfaces the server logs
+  (`OPENCODE_PRINT_LOGS=1`) instead of swallowing them. A standalone
+  startup-race failure (fresh-database migration race) is retried
+  once with a fresh process.
+- **Muse Code chat died with SIGSYS**: Android's app seccomp filter
+  traps syscalls bionic never issues (rseq/openat2) with SIGSYS
+  instead of ENOSYS, killing the static Linux binary; `--disable-sandbox`
+  was already sent. The wrapper now asks glibc not to register rseq
+  (`GLIBC_TUNABLES=glibc.pthread.rseq=0`), the prompt file moved from
+  unwritable `/tmp` to the prefix tmp, a SIGSYS exit explains itself
+  honestly, and the engine card marks Muse experimental on Android.
+  `muse login` transport errors are direct-Meta DNS from the static
+  binary; with the 9router preset on, no Meta login is needed.
+
 ## [1.4.19] - 2027-01-01
 
 ### Fixed

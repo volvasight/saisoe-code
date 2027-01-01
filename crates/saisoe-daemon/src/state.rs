@@ -403,6 +403,10 @@ impl AppState {
                 let proxy = format!("{}/proxy", self.daemon_url.trim_end_matches('/'));
                 // Muse Code always uses the proxy (catalog + backup).
                 p.muse_proxy_root = Some(proxy.clone());
+                // AGY always uses the proxy too: its ACP server only knows
+                // built-in Gemini labels, the proxy rewrites them to the
+                // preset combo (see nine_router::agy_proxy_root).
+                p.agy_proxy_root = Some(proxy.clone());
                 if crate::nvidia_proxy::nvidia_from_secrets(&secrets).is_some_and(|n| n.is_active())
                 {
                     p.proxy_root = Some(proxy);
@@ -506,6 +510,10 @@ impl AppState {
         env.push((
             "XDG_DATA_HOME".into(),
             home_path.join(".local/share").to_string_lossy().to_string(),
+        ));
+        env.push((
+            "XDG_STATE_HOME".into(),
+            home_path.join(".local/state").to_string_lossy().to_string(),
         ));
         env.push((
             "XDG_CACHE_HOME".into(),

@@ -117,6 +117,9 @@ pub fn write_muse_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<Path
          export HOME=\"$HOME_DIR\"\n\
          export TMPDIR=\"${{TMPDIR:-$PREFIX_DIR/tmp}}\"\n\
          export MUSE_NO_AUTO_UPDATE=\"${{MUSE_NO_AUTO_UPDATE:-1}}\"\n\
+         # Android's app seccomp filter kills rseq/openat2 with SIGSYS\n\
+         # instead of ENOSYS; ask glibc not to register rseq.\n\
+         export GLIBC_TUNABLES=\"${{GLIBC_TUNABLES:+$GLIBC_TUNABLES:}}glibc.pthread.rseq=0\"\n\
          if [ -f \"$PREFIX_DIR/etc/tls/cert.pem\" ]; then\n\
            export SSL_CERT_FILE=\"${{SSL_CERT_FILE:-$PREFIX_DIR/etc/tls/cert.pem}}\"\n\
          fi\n\
