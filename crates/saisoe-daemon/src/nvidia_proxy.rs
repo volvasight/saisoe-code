@@ -1406,6 +1406,211 @@ pub fn rewrite_gemini_model_path(rest: &str, combo: &str) -> String {
     rest.to_string()
 }
 
+
+/// Some combo models behind 9router (DeepSeek-style) emit tool calls as
+/// DSML text instead of Gemini `functionCall` parts, so AGY shows the
+/// raw markup in chat and never executes the tool. Rewrite that text
+/// into real functionCall parts on the AGY Gemini route. This is a
+/// mitigation for the combo model, not a format AGY asked for.
+pub fn dsml_to_function_calls(text: &str) -> Option<(String, Vec<Value>)> {
+    let marker = ["<｜DSML｜tool_calls>", "<|DSML|tool_calls>"]
+        .into_iter()
+        .find(|m| text.contains(m))?;
+    let (prefix, rest) = text.split_once(marker)?;
+    let mut calls = Vec::new();
+    for invoke in rest.split("invoke name=\"").skip(1) {
+        let Some((name, tail)) = invoke.split_once('"') else { continue };
+        let mut args = Map::new();
+        for param in tail.split("parameter name=\"").skip(1) {
+            let Some((pname, ptail)) = param.split_once('"') else { continue };
+            // Value sits between the parameter tag's `>` and its close tag.
+            let Some((_, after)) = ptail.split_once('>') else { continue };
+            let value = after
+                .split("</")
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let parsed: Value = serde_json::from_str(&value)
+                .unwrap_or_else(|_| Value::String(value));
+            args.insert(pname.to_string(), parsed);
+        }
+        calls.push(json!({"functionCall": {"name": name, "args": Value::Object(args)}}));
+    }
+    if calls.is_empty() {
+        return None;
+    }
+    Some((prefix.trim_end().to_string(), calls))
+}
+
+/// Rewrites DSML text parts inside one Gemini response value in place.
+/// Returns true when anything changed.
+pub fn transform_gemini_dsml(v: &mut Value) -> bool {
+    let mut changed = false;
+    if let Some(candidates) = v.get_mut("candidates").and_then(Value::as_array_mut) {
+        for cand in candidates {
+            let Some(parts) = cand
+                .pointer_mut("/content/parts")
+                .and_then(Value::as_array_mut)
+            else {
+                continue;
+            };
+            let mut out: Vec<Value> = Vec::new();
+            for part in parts.drain(..) {
+                match part.get("text").and_then(Value::as_str).and_then(dsml_to_function_calls) {
+                    Some((prefix, calls)) => {
+                        changed = true;
+                        if !prefix.is_empty() {
+                            out.push(json!({"text": prefix}));
+                        }
+                        out.extend(calls);
+                    }
+                    None => out.push(part),
+                }
+            }
+            *parts = out;
+            if changed {
+                if let Some(obj) = cand.as_object_mut() {
+                    obj.insert("finishReason".into(), json!("STOP"));
+                }
+            }
+        }
+    }
+    changed
+}
+
+struct GeminiDsmlState {
+    stream: std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    buffer: String,
+    pending: VecDeque<String>,
+    held_text: String,
+    holding: bool,
+    last_event: Option<Value>,
+    upstream_done: bool,
+    finished: bool,
+}
+
+impl GeminiDsmlState {
+    fn feed_event(&mut self, mut event: Value) {
+        let text: String = event
+            .pointer("/candidates/0/content/parts")
+            .and_then(Value::as_array)
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .unwrap_or_default();
+        let marker_start = text.contains("DSML") || text.trim_end().ends_with('<');
+        if self.holding || marker_start {
+            // Hold DSML-bearing events until the stream ends, then emit
+            // one event with real functionCall parts.
+            self.holding = true;
+            self.held_text.push_str(&text);
+            self.last_event = Some(event);
+            return;
+        }
+        if transform_gemini_dsml(&mut event) {
+            self.pending.push_back(format!("data: {event}\n\n"));
+        } else {
+            self.pending.push_back(format!("data: {event}\n\n"));
+        }
+    }
+
+    fn finish(&mut self) {
+        if !self.holding {
+            return;
+        }
+        self.holding = false;
+        let mut event = self.last_event.take().unwrap_or_else(|| json!({}));
+        if let Some((prefix, calls)) = dsml_to_function_calls(&self.held_text) {
+            let mut parts: Vec<Value> = Vec::new();
+            if !prefix.is_empty() {
+                parts.push(json!({"text": prefix}));
+            }
+            parts.extend(calls);
+            if event.get("candidates").is_none() {
+                event["candidates"] = json!([{}]);
+            }
+            event["candidates"][0]["content"] = json!({"role": "model", "parts": parts});
+            event["candidates"][0]["finishReason"] = json!("STOP");
+        } else if !self.held_text.is_empty() {
+            // Not DSML after all: give the held text back untouched.
+            event["candidates"][0]["content"] =
+                json!({"role": "model", "parts": [{"text": self.held_text}]});
+        }
+        self.held_text.clear();
+        self.pending.push_back(format!("data: {event}\n\n"));
+    }
+}
+
+fn gemini_dsml_stream_response(resp: reqwest::Response) -> Response {
+    let state = GeminiDsmlState {
+        stream: Box::pin(resp.bytes_stream()),
+        buffer: String::new(),
+        pending: VecDeque::new(),
+        held_text: String::new(),
+        holding: false,
+        last_event: None,
+        upstream_done: false,
+        finished: false,
+    };
+    let stream = futures_util::stream::unfold(state, |mut st| async move {
+        loop {
+            if let Some(event) = st.pending.pop_front() {
+                return Some((Ok::<Bytes, std::io::Error>(Bytes::from(event)), st));
+            }
+            if st.finished {
+                return None;
+            }
+            if st.upstream_done {
+                st.finish();
+                st.finished = true;
+                continue;
+            }
+            match st.stream.next().await {
+                Some(Ok(bytes)) => {
+                    st.buffer.push_str(&String::from_utf8_lossy(&bytes));
+                    while let Some(pos) = st.buffer.find("\n\n") {
+                        let block: String = st.buffer.drain(..pos + 2).collect();
+                        for line in block.lines() {
+                            let Some(data) = line.strip_prefix("data:") else { continue };
+                            let data = data.trim();
+                            if data == "[DONE]" {
+                                st.upstream_done = true;
+                            } else if let Ok(event) = serde_json::from_str::<Value>(data) {
+                                st.feed_event(event);
+                            }
+                        }
+                    }
+                }
+                Some(Err(_)) | None => {
+                    let rest = std::mem::take(&mut st.buffer);
+                    for line in rest.lines() {
+                        if let Some(data) = line.strip_prefix("data:") {
+                            let data = data.trim();
+                            if data != "[DONE]" {
+                                if let Ok(event) = serde_json::from_str::<Value>(data) {
+                                    st.feed_event(event);
+                                }
+                            }
+                        }
+                    }
+                    st.upstream_done = true;
+                }
+            }
+        }
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| error_response(ProxyFormat::Chat, StatusCode::BAD_GATEWAY, "proxy error"))
+}
+
 /// Gemini-native front for AGY: forwards `/proxy/v1beta/...` to 9router
 /// with the model rewritten to the preset combo (see above), streaming
 /// the reply back untouched. No NVIDIA translation for Gemini format:
@@ -1433,7 +1638,49 @@ pub async fn proxy_gemini(
         .header(header::CONTENT_TYPE, "application/json")
         .body(body.to_vec());
     match tokio::time::timeout(PRIMARY_TIMEOUT, req.send()).await {
-        Ok(Ok(resp)) => passthrough_response(resp),
+        Ok(Ok(resp)) => {
+            let is_sse = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.contains("text/event-stream"));
+            if is_sse && resp.status().is_success() {
+                gemini_dsml_stream_response(resp)
+            } else if resp.status().is_success() {
+                // Non-streaming Gemini JSON: rewrite DSML text parts.
+                let status = StatusCode::from_u16(resp.status().as_u16())
+                    .unwrap_or(StatusCode::BAD_GATEWAY);
+                match resp.bytes().await {
+                    Ok(bytes) => {
+                        let body = match serde_json::from_slice::<Value>(&bytes) {
+                            Ok(mut v) => {
+                                if transform_gemini_dsml(&mut v) {
+                                    Bytes::from(v.to_string())
+                                } else {
+                                    bytes
+                                }
+                            }
+                            _ => bytes,
+                        };
+                        Response::builder()
+                            .status(status)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header(header::CACHE_CONTROL, "no-store")
+                            .body(Body::from(body))
+                            .unwrap_or_else(|_| {
+                                error_response(ProxyFormat::Chat, StatusCode::BAD_GATEWAY, "proxy error")
+                            })
+                    }
+                    Err(_) => error_response(
+                        ProxyFormat::Chat,
+                        StatusCode::BAD_GATEWAY,
+                        "could not read 9router reply (AGY Gemini route)",
+                    ),
+                }
+            } else {
+                passthrough_response(resp)
+            }
+        }
         Ok(Err(_)) | Err(_) => error_response(
             ProxyFormat::Chat,
             StatusCode::BAD_GATEWAY,
@@ -1548,6 +1795,22 @@ mod tests {
             "models/gemini-4-neon:streamGenerateContent"
         );
         assert_eq!(rewrite_gemini_model_path("other/path", "Buddy"), "other/path");
+    }
+
+    #[test]
+    fn dsml_text_becomes_function_call() {
+        let text = "Sebentar.\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"mcp__saisoe__browser_status\">\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
+        let (prefix, calls) = dsml_to_function_calls(text).unwrap();
+        assert_eq!(prefix, "Sebentar.");
+        assert_eq!(calls[0]["functionCall"]["name"], json!("mcp__saisoe__browser_status"));
+        let text2 = "<|DSML|tool_calls><|DSML|invoke name=\"mcp__saisoe__browser_open\"><|DSML|parameter name=\"url\" string=\"true\">https://muvyn.abah.ai.id</|DSML|parameter></|DSML|invoke></|DSML|tool_calls>";
+        let (_, calls2) = dsml_to_function_calls(text2).unwrap();
+        assert_eq!(calls2[0]["functionCall"]["args"]["url"], json!("https://muvyn.abah.ai.id"));
+        assert!(dsml_to_function_calls("halo biasa").is_none());
+        let mut v = json!({"candidates":[{"content":{"role":"model","parts":[{"text":text}]}}]});
+        assert!(transform_gemini_dsml(&mut v));
+        assert_eq!(v["candidates"][0]["content"]["parts"][1]["functionCall"]["name"], json!("mcp__saisoe__browser_status"));
+        assert_eq!(v["candidates"][0]["finishReason"], json!("STOP"));
     }
 
     #[test]

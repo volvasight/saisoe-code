@@ -817,6 +817,13 @@ export const App: React.FC = () => {
             case "handoff_created":
               notify(`Handoff created: ${msg.handoff.goal}`);
               break;
+            case "browser_command": {
+              // An engine asked for the built-in browser: bring the
+              // BrowserActivity forward or the command sits in the
+              // daemon queue until it times out on about:blank.
+              if (msg.action === "open") openHostBrowser();
+              break;
+            }
             case "open_external_url": {
               const cap =
                 window.__SAISOE_CAP__ ||

@@ -350,14 +350,16 @@ pub fn uninstall_engine_by_id(prefix: &Path, id: &str) -> Result<usize> {
             Ok(n) => removed += n,
             Err(_) => {
                 let bin = prefix.join("bin/opencode");
-                if bin.symlink_metadata().is_ok() && std::fs::remove_file(&bin).is_ok() {
+                if bin.symlink_metadata().is_ok()
+                    && crate::prefix::remove_path_any(&bin).is_ok()
+                {
                     removed += 1;
                 }
             }
         }
     } else {
         let store = prefix.join("home/.local/share").join(id);
-        if store.is_dir() && std::fs::remove_dir_all(&store).is_ok() {
+        if store.symlink_metadata().is_ok() && crate::prefix::remove_path_any(&store).is_ok() {
             removed += 1;
         }
         let mut rels = vec![format!("bin/{id}"), format!("home/.local/bin/{id}")];
@@ -366,7 +368,9 @@ pub fn uninstall_engine_by_id(prefix: &Path, id: &str) -> Result<usize> {
         }
         for rel in rels {
             let path = prefix.join(&rel);
-            if path.symlink_metadata().is_ok() && std::fs::remove_file(&path).is_ok() {
+            if path.symlink_metadata().is_ok()
+                && crate::prefix::remove_path_any(&path).is_ok()
+            {
                 removed += 1;
             }
         }
@@ -384,13 +388,15 @@ pub fn uninstall_engine_by_id(prefix: &Path, id: &str) -> Result<usize> {
 pub fn cleanup_removed_muse(prefix: &Path) -> usize {
     let mut removed = 0;
     let store = prefix.join("home/.local/share/muse");
-    if store.is_dir() && std::fs::remove_dir_all(&store).is_ok() {
+    if store.symlink_metadata().is_ok() && crate::prefix::remove_path_any(&store).is_ok() {
         removed += 1;
     }
     for rel in ["bin/muse", "home/.local/bin/muse"] {
         let path = prefix.join(rel);
         if wrapper_is_ours(prefix, "muse") || rel.starts_with("home/") {
-            if path.symlink_metadata().is_ok() && std::fs::remove_file(&path).is_ok() {
+            if path.symlink_metadata().is_ok()
+                && crate::prefix::remove_path_any(&path).is_ok()
+            {
                 removed += 1;
             }
         }

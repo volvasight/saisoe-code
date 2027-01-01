@@ -345,6 +345,7 @@ export type WsMessage =
   | { type: "board_updated"; project_id: string; doc: string }
   | { type: "pkg_log"; job_id: string; line: string; done: boolean; error: string | null }
   | { type: "open_external_url"; url: string }
+  | { type: "browser_command"; id: string; action: string }
   | ({ type: "ota_progress" } & OtaProgressEvent);
 
 declare global {

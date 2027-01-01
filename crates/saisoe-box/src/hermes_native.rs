@@ -65,26 +65,41 @@ pub fn inspect_native_hermes_status(prefix: &Path) -> NativeHermesStatus {
     }
 }
 
+/// A leftover venv from a failed install is reusable only when uv
+/// finished creating it (pyvenv.cfg + bin/python). Anything else is
+/// half-made and must be replaced, not reused.
+pub fn hermes_venv_is_valid(prefix: &Path) -> bool {
+    let venv = hermes_store(prefix).join("venv");
+    venv.join("pyvenv.cfg").is_file() && venv.join("bin/python").is_file()
+}
+
 /// The exact uv commands the installer runs (unit-tested so the pin and
-/// the termux extra cannot silently drift).
-pub fn hermes_install_commands(prefix: &Path) -> Vec<Vec<String>> {
+/// the termux extra cannot silently drift). Idempotent over leftovers
+/// from a failed install: a valid venv is reused (only pip reruns, so
+/// a working Hermes is never wiped before the reinstall succeeds);
+/// a half-made venv is replaced with `uv venv --clear` instead of
+/// dying with "virtual environment already exists".
+pub fn hermes_install_commands(prefix: &Path, reuse_venv: bool) -> Vec<Vec<String>> {
     let venv = hermes_store(prefix).join("venv");
     let python = venv.join("bin/python");
-    vec![
-        vec![
+    let mut cmds = Vec::new();
+    if !reuse_venv {
+        cmds.push(vec![
             "venv".into(),
+            "--clear".into(),
             "--python".into(),
             prefix.join("bin/python").to_string_lossy().to_string(),
             venv.to_string_lossy().to_string(),
-        ],
-        vec![
-            "pip".into(),
-            "install".into(),
-            "--python".into(),
-            python.to_string_lossy().to_string(),
-            format!("hermes-agent[termux] @ git+{HERMES_REPO}@{HERMES_PINNED_COMMIT}"),
-        ],
-    ]
+        ]);
+    }
+    cmds.push(vec![
+        "pip".into(),
+        "install".into(),
+        "--python".into(),
+        python.to_string_lossy().to_string(),
+        format!("hermes-agent[termux] @ git+{HERMES_REPO}@{HERMES_PINNED_COMMIT}"),
+    ]);
+    cmds
 }
 
 pub fn write_hermes_wrappers(prefix: &Path, target_pkg: &str) -> Result<PathBuf> {
@@ -171,8 +186,19 @@ where
         ));
     }
     let home = prefix.join("home");
-    std::fs::create_dir_all(hermes_store(prefix))?;
-    for args in hermes_install_commands(prefix) {
+    crate::prefix::ensure_dir(&hermes_store(prefix))
+        .context("prepare Hermes store directory")?;
+    // A file/symlink squatting on the venv path would make even
+    // `uv venv --clear` fail; clear it first.
+    let venv = hermes_store(prefix).join("venv");
+    if venv.symlink_metadata().is_ok() && !venv.is_dir() {
+        crate::prefix::remove_path_any(&venv).context("clear leftover Hermes venv path")?;
+    }
+    let reuse_venv = hermes_venv_is_valid(prefix);
+    if reuse_venv {
+        on_log("Reusing existing Hermes venv from previous install attempt".into());
+    }
+    for args in hermes_install_commands(prefix, reuse_venv) {
         on_log(format!("uv {}", args.join(" ")));
         let mut cmd = tokio::process::Command::new(&uv);
         cmd.args(&args)
@@ -215,10 +241,10 @@ where
         version: HERMES_PINNED_VERSION.to_string(),
         commit: HERMES_PINNED_COMMIT.to_string(),
     };
-    std::fs::write(
-        hermes_store(prefix).join("saisoe-native.json"),
-        serde_json::to_string(&meta)?,
-    )?;
+    let meta_path = hermes_store(prefix).join("saisoe-native.json");
+    crate::prefix::remove_path_any(&meta_path).context("clear leftover Hermes metadata")?;
+    std::fs::write(&meta_path, serde_json::to_string(&meta)?)
+        .context("write Hermes metadata")?;
     let wrapper = write_hermes_wrappers(prefix, target_pkg)?;
     on_log(format!(
         "Hermes Agent {HERMES_PINNED_VERSION} installed (pinned commit {})",
@@ -237,12 +263,33 @@ mod tests {
     #[test]
     fn install_commands_are_pinned_termux_extra() {
         let tmp = tempfile::tempdir().unwrap();
-        let cmds = hermes_install_commands(tmp.path());
+        // Fresh/half-made venv: --clear replaces any leftover instead
+        // of dying with "virtual environment already exists".
+        let cmds = hermes_install_commands(tmp.path(), false);
         assert_eq!(cmds[0][0], "venv");
+        assert!(cmds[0].contains(&"--clear".to_string()), "{:?}", cmds[0]);
         let spec = cmds[1].last().unwrap();
         assert!(spec.contains("hermes-agent[termux]"), "{spec}");
         assert!(spec.contains(HERMES_PINNED_COMMIT), "{spec}");
         assert!(!spec.contains("@main"), "{spec}");
+        // Valid leftover venv: reused, only pip reruns.
+        let cmds = hermes_install_commands(tmp.path(), true);
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0][0], "pip");
+    }
+
+    #[test]
+    fn venv_validity_needs_pyvenv_cfg_and_python() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!hermes_venv_is_valid(tmp.path()));
+        // Half-made leftover (the Poco case: venv dir exists, pip died).
+        let venv = hermes_store(tmp.path()).join("venv");
+        std::fs::create_dir_all(venv.join("bin")).unwrap();
+        assert!(!hermes_venv_is_valid(tmp.path()));
+        std::fs::write(venv.join("pyvenv.cfg"), "home = /x\n").unwrap();
+        assert!(!hermes_venv_is_valid(tmp.path()));
+        std::fs::write(venv.join("bin/python"), "").unwrap();
+        assert!(hermes_venv_is_valid(tmp.path()));
     }
 
     #[test]

@@ -18,10 +18,15 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
-import android.widget.Button;
+import android.graphics.drawable.GradientDrawable;
+import android.view.Gravity;
+import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.PopupMenu;
+import android.widget.ProgressBar;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -46,7 +51,10 @@ import java.nio.charset.StandardCharsets;
 public class BrowserActivity extends Activity {
     private WebView webView;
     private EditText urlBar;
-    private TextView statusView;
+    private TextView lockView;
+    private TextView backBtn;
+    private TextView fwdBtn;
+    private ProgressBar progress;
     private String hostToken;
     private volatile boolean polling = true;
     private volatile boolean pageLoading = false;
@@ -66,52 +74,87 @@ public class BrowserActivity extends Activity {
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.parseColor("#111112"));
+        root.setBackgroundColor(Color.parseColor("#202124"));
 
+        // Chrome-like headbar: one slim dark row, round URL pill.
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(4), dp(6), dp(4), dp(6));
+        backBtn = iconButton("\u2190", v -> {
+            if (webView != null && webView.canGoBack()) webView.goBack();
+            else minimize();
+        });
+        bar.addView(backBtn);
+        fwdBtn = iconButton("\u2192", v -> {
+            if (webView != null && webView.canGoForward()) webView.goForward();
+        });
+        bar.addView(fwdBtn);
+        bar.addView(iconButton("\u21bb", v -> {
+            if (webView != null) webView.reload();
+        }));
+
+        LinearLayout pill = new LinearLayout(this);
+        pill.setOrientation(LinearLayout.HORIZONTAL);
+        pill.setGravity(Gravity.CENTER_VERTICAL);
+        GradientDrawable pillBg = new GradientDrawable();
+        pillBg.setColor(Color.parseColor("#303134"));
+        pillBg.setCornerRadius(dp(24));
+        pill.setBackground(pillBg);
+        pill.setPadding(dp(12), 0, dp(8), 0);
+        lockView = new TextView(this);
+        lockView.setText("\uD83D\uDD12");
+        lockView.setTextSize(12);
+        pill.addView(lockView);
         urlBar = new EditText(this);
-        urlBar.setHint("https://…");
+        urlBar.setHint("Search or type URL");
         urlBar.setSingleLine(true);
         urlBar.setTextColor(Color.WHITE);
-        urlBar.setHintTextColor(Color.GRAY);
-        LinearLayout.LayoutParams urlLp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        bar.addView(urlBar, urlLp);
-        Button go = new Button(this);
-        go.setText("Go");
-        go.setOnClickListener(v -> {
+        urlBar.setHintTextColor(Color.parseColor("#9aa0a6"));
+        urlBar.setTextSize(14);
+        urlBar.setBackgroundColor(Color.TRANSPARENT);
+        urlBar.setImeOptions(EditorInfo.IME_ACTION_GO);
+        urlBar.setOnEditorActionListener((v, actionId, event) -> {
             String u = urlBar.getText().toString().trim();
             if (!u.isEmpty()) {
                 if (!u.contains("://")) u = "https://" + u;
                 if (isAllowedUrl(u)) webView.loadUrl(u);
                 else setStatus("Blocked URL (http/https only, daemon port refused)");
             }
+            return true;
         });
-        bar.addView(go);
-        Button back = new Button(this);
-        back.setText("Back");
-        back.setOnClickListener(v -> minimize());
-        bar.addView(back);
-        Button minimize = new Button(this);
-        minimize.setText("Minimize");
-        minimize.setOnClickListener(v -> minimize());
-        bar.addView(minimize);
-        Button stop = new Button(this);
-        stop.setText("Stop");
-        stop.setOnClickListener(v -> {
-            webView.stopLoading();
-            new Thread(() -> postJson("/api/browser/stop", new JSONObject())).start();
-            finish();
-        });
-        bar.addView(stop);
+        pill.addView(urlBar, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(
+                0, dp(44), 1f);
+        pillLp.setMargins(dp(4), 0, dp(4), 0);
+        bar.addView(pill, pillLp);
+
+        bar.addView(iconButton("\u22ee", v -> {
+            PopupMenu menu = new PopupMenu(this, v);
+            menu.getMenu().add("Minimize");
+            menu.getMenu().add("9router dashboard");
+            menu.getMenu().add("Stop browser");
+            menu.setOnMenuItemClickListener(item -> {
+                String t = String.valueOf(item.getTitle());
+                if (t.equals("Minimize")) minimize();
+                else if (t.equals("9router dashboard")) webView.loadUrl("http://127.0.0.1:20128");
+                else if (t.equals("Stop browser")) {
+                    webView.stopLoading();
+                    new Thread(() -> postJson("/api/browser/stop", new JSONObject())).start();
+                    finish();
+                }
+                return true;
+            });
+            menu.show();
+        }));
         root.addView(bar);
 
-        statusView = new TextView(this);
-        statusView.setTextColor(Color.LTGRAY);
-        statusView.setText("Agent browser — engines drive this via browser_* tools. Back/Minimize keeps the page alive; Stop closes it.");
-        statusView.setPadding(16, 4, 16, 4);
-        root.addView(statusView);
+        progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progress.setMax(100);
+        progress.setProgress(0);
+        root.addView(progress, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(2)));
 
         webView = new WebView(this);
         WebSettings ws = webView.getSettings();
@@ -121,7 +164,15 @@ public class BrowserActivity extends Activity {
         ws.setAllowContentAccess(false);
         ws.setDatabaseEnabled(true);
         ws.setMediaPlaybackRequiresUserGesture(true);
-        webView.setWebChromeClient(new WebChromeClient());
+        webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onProgressChanged(WebView view, int newProgress) {
+                handler.post(() -> {
+                    progress.setProgress(newProgress);
+                    progress.setVisibility(newProgress >= 100 ? View.GONE : View.VISIBLE);
+                });
+            }
+        });
         webView.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) ->
                 setStatus("Download blocked: " + url));
         webView.setWebViewClient(new WebViewClient() {
@@ -139,7 +190,7 @@ public class BrowserActivity extends Activity {
                 pageLoading = true;
                 handler.post(() -> {
                     urlBar.setText(url);
-                    setStatus("Loading " + url);
+                    updateChrome(url);
                 });
             }
 
@@ -148,7 +199,7 @@ public class BrowserActivity extends Activity {
                 pageLoading = false;
                 handler.post(() -> {
                     urlBar.setText(url);
-                    setStatus(view.getTitle() != null ? view.getTitle() : url);
+                    updateChrome(url);
                 });
             }
         });
@@ -224,10 +275,32 @@ public class BrowserActivity extends Activity {
         }
     }
 
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private TextView iconButton(String glyph, View.OnClickListener click) {
+        TextView b = new TextView(this);
+        b.setText(glyph);
+        b.setTextColor(Color.parseColor("#e8eaed"));
+        b.setTextSize(20);
+        b.setGravity(Gravity.CENTER);
+        b.setOnClickListener(click);
+        b.setLayoutParams(new LinearLayout.LayoutParams(dp(40), dp(44)));
+        return b;
+    }
+
+    private void updateChrome(String url) {
+        if (lockView != null) {
+            lockView.setText(url != null && url.startsWith("https://")
+                    ? "\uD83D\uDD12" : "\u26a0");
+        }
+        if (backBtn != null) backBtn.setAlpha(webView != null && webView.canGoBack() ? 1f : 0.45f);
+        if (fwdBtn != null) fwdBtn.setAlpha(webView != null && webView.canGoForward() ? 1f : 0.45f);
+    }
+
     private void setStatus(String s) {
-        handler.post(() -> {
-            if (statusView != null) statusView.setText(s);
-        });
+        handler.post(() -> Toast.makeText(this, s, Toast.LENGTH_SHORT).show());
     }
 
     static boolean isAllowedUrl(String url) {

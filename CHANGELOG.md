@@ -4,6 +4,37 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.25] - 2027-01-01
+
+### Fixed
+- **Hermes reinstall died with "virtual environment already
+  exists"**: a failed first install left its venv behind and
+  `uv venv` refused to touch it. The installer is now idempotent
+  over leftovers — a valid venv (pyvenv.cfg + bin/python) is
+  reused and only pip reruns, a half-made venv is replaced with
+  `uv venv --clear`, and a file/symlink squatting on the venv or
+  metadata path is cleared first.
+- **Engine uninstall/cleanup leftovers**: uninstall and the
+  removed-Muse cleanup now clear wrapper/store paths of any kind
+  (file, symlink, or leftover directory) instead of silently
+  skipping directories. Claude/Codex/AGY/OpenCode installers were
+  audited for the same half-made-leftover pattern; they already
+  clear-then-replace every destination.
+- **Built-in browser never opened for engine commands**: the
+  daemon broadcast `browser_command` over the WebSocket but the
+  web UI ignored it, so `browser_open` sat in the queue until it
+  timed out and the manually opened browser showed `about:blank`.
+  The UI now brings the BrowserActivity forward on `browser_open`.
+- **AGY tool calls leaked as DSML text**: combo models behind
+  9router can emit DeepSeek-style DSML markup instead of Gemini
+  `functionCall` parts, so AGY printed it and never ran the tool.
+  The AGY Gemini proxy route now rewrites DSML text into real
+  `functionCall` parts (streaming and non-streaming).
+- **Browser headbar redesigned** Chrome-style: one slim dark row,
+  round URL pill with lock/status icon, back/forward/reload icons,
+  loading progress line, and a ⋮ menu (Minimize, 9router
+  dashboard, Stop browser) instead of square text buttons.
+
 ## [1.4.24] - 2027-01-01
 
 ### Fixed
