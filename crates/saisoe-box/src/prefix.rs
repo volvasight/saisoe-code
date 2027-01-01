@@ -39,10 +39,23 @@ pub fn replace_path(src: &Path, dest: &Path) -> Result<()> {
 /// `create_dir_all` that also clears a leftover file/symlink sitting
 /// where the directory belongs instead of failing with EEXIST.
 pub fn ensure_dir(path: &Path) -> Result<()> {
-    if path.is_dir() && !path.is_symlink() {
+    if path.is_dir() {
         return Ok(());
     }
-    remove_path_any(path)?;
+    // A leftover file/broken symlink anywhere in the chain (not just
+    // the leaf) makes create_dir_all die with EEXIST; clear blockers
+    // top-down. A symlink TO a directory is fine and kept.
+    let mut chain: Vec<&Path> = Vec::new();
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        chain.push(p);
+        cur = p.parent();
+    }
+    for p in chain.iter().rev() {
+        if p.symlink_metadata().is_ok() && !p.is_dir() {
+            remove_path_any(p)?;
+        }
+    }
     std::fs::create_dir_all(path)?;
     Ok(())
 }
@@ -152,8 +165,9 @@ pub fn prefix_dir_snippet(rel: &str) -> String {
 pub fn write_shell_env_script(prefix: &Path) -> Result<PathBuf> {
     let path = prefix.join("etc/shell-env.sh");
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        ensure_dir(parent)?;
     }
+    remove_path_any(&path)?;
     std::fs::write(&path, SHELL_ENV_SCRIPT)?;
     write_saisoe_shell_launcher(prefix)?;
     Ok(path)
@@ -240,11 +254,25 @@ pub const SAISOE_SHELL_SCRIPT: &str = concat!(
 /// and whenever an engine wrapper is (re)written, so existing installs heal
 /// without reinstalling anything. Returns the `bin/saisoe/bash` path.
 pub fn write_saisoe_shell_launcher(prefix: &Path) -> Result<PathBuf> {
-    let bash_path = prefix.join("bin/saisoe/bash");
-    for path in [&bash_path, &prefix.join("bin/saisoe-shell")] {
+    // On a real phone `bin/saisoe` is the multicall symlink to
+    // libsaisoe_box.so (RuntimeInstaller), NOT a directory, so
+    // create_dir_all(bin/saisoe) dies with EEXIST and took every engine
+    // install down with it (Muse v1.4.18 phone report: cache reused,
+    // then "File exists (os error 17)"). Never remove that symlink;
+    // when it occupies the name, only bin/saisoe-shell is written and
+    // engines fall back to the bin/bash shim.
+    let saisoe_entry = prefix.join("bin/saisoe");
+    let bash_path = saisoe_entry.join("bash");
+    let mut targets = vec![prefix.join("bin/saisoe-shell")];
+    let entry_is_dir = saisoe_entry.is_dir() && !saisoe_entry.is_symlink();
+    if entry_is_dir || saisoe_entry.symlink_metadata().is_err() {
+        targets.push(bash_path.clone());
+    }
+    for path in &targets {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            ensure_dir(parent)?;
         }
+        remove_path_any(path)?;
         std::fs::write(path, SAISOE_SHELL_SCRIPT)?;
         #[cfg(unix)]
         {
@@ -252,7 +280,11 @@ pub fn write_saisoe_shell_launcher(prefix: &Path) -> Result<PathBuf> {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
         }
     }
-    Ok(bash_path)
+    if targets.contains(&bash_path) {
+        Ok(bash_path)
+    } else {
+        Ok(prefix.join("bin/saisoe-shell"))
+    }
 }
 
 /// Marker identifying the `bin/bash` shim script written by
@@ -342,13 +374,14 @@ fn is_bash_shim(path: &Path) -> bool {
 
 fn write_executable_atomic(path: &Path, content: &str) -> Result<()> {
     let tmp = path.with_extension("saisoe-tmp");
+    remove_path_any(&tmp)?;
     std::fs::write(&tmp, content)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
     }
-    std::fs::rename(&tmp, path)?;
+    replace_path(&tmp, path)?;
     Ok(())
 }
 
@@ -506,7 +539,7 @@ pub fn patch_bash_sys_startup_paths(real: &Path) -> bool {
 pub fn ensure_bash_shim(prefix: &Path) -> Result<bool> {
     ensure_shell_startup_readable(prefix);
     let bin_dir = prefix.join("bin");
-    std::fs::create_dir_all(&bin_dir)?;
+    ensure_dir(&bin_dir)?;
     let bash = bin_dir.join("bash");
     let real = bin_dir.join("bash.real");
     // Heal an already-moved bash.real from an older install.
@@ -527,7 +560,8 @@ pub fn ensure_bash_shim(prefix: &Path) -> Result<bool> {
         Ok(_) if is_elf_file(&bash) => {
             // Move the real bash aside. Rename within the same directory;
             // fall back to copy+remove if the filesystem refuses.
-            if std::fs::rename(&bash, &real).is_err() {
+            if replace_path(&bash, &real).is_err() {
+                remove_path_any(&real)?;
                 std::fs::copy(&bash, &real)?;
                 std::fs::remove_file(&bash)?;
             }
@@ -846,6 +880,31 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o755);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_launcher_survives_multicall_saisoe_symlink() {
+        // Real phone: bin/saisoe -> libsaisoe_box.so (RuntimeInstaller).
+        // create_dir_all(bin/saisoe) died EEXIST and killed Muse install
+        // after cache reuse (v1.4.18). Launcher must skip bin/saisoe/bash,
+        // keep the symlink, and still write bin/saisoe-shell.
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path();
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        std::fs::write(prefix.join("bin/libsaisoe_box.so"), b"elf").unwrap();
+        std::os::unix::fs::symlink("libsaisoe_box.so", prefix.join("bin/saisoe")).unwrap();
+        // Leftover directory where saisoe-shell belongs, too.
+        std::fs::create_dir_all(prefix.join("bin/saisoe-shell/junk")).unwrap();
+        let path = write_saisoe_shell_launcher(prefix).unwrap();
+        assert_eq!(path, prefix.join("bin/saisoe-shell"));
+        assert!(prefix.join("bin/saisoe-shell").is_file());
+        assert_eq!(
+            std::fs::read_link(prefix.join("bin/saisoe")).unwrap(),
+            Path::new("libsaisoe_box.so")
+        );
+        write_shell_env_script(prefix).unwrap();
+        assert!(prefix.join("etc/shell-env.sh").is_file());
     }
 
     #[cfg(unix)]

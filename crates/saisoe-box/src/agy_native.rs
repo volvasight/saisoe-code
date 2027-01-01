@@ -133,13 +133,13 @@ pub fn write_agy_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<PathB
 
     let bin_wrapper = prefix.join("bin/agy");
     if let Some(parent) = bin_wrapper.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::prefix::ensure_dir(parent)?;
     }
     write_exec_file(&bin_wrapper, &script)?;
 
     let local_wrapper = prefix.join("home/.local/bin/agy");
     if let Some(parent) = local_wrapper.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::prefix::ensure_dir(parent)?;
     }
     let prefix_snippet = crate::prefix::prefix_dir_snippet("../../..");
     let local_script = format!(
@@ -158,10 +158,13 @@ pub fn write_agy_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<PathB
 }
 
 fn write_exec_file(path: &Path, content: &str) -> Result<()> {
-    if path.exists() || path.symlink_metadata().is_ok() {
-        let _ = crate::prefix::remove_path_any(path);
+    if let Some(parent) = path.parent() {
+        crate::prefix::ensure_dir(parent)
+            .with_context(|| format!("create wrapper directory {}", parent.display()))?;
     }
-    std::fs::write(path, content)?;
+    crate::prefix::remove_path_any(path)
+        .with_context(|| format!("clear leftover wrapper {}", path.display()))?;
+    std::fs::write(path, content).with_context(|| format!("write wrapper {}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -179,14 +182,18 @@ fn update_current_symlink(versions_dir: &Path, version: &str) -> Result<()> {
         .parent()
         .ok_or_else(|| anyhow!("missing parent directory for versions"))?
         .join("current");
-    if current.exists() || current.symlink_metadata().is_ok() {
-        let _ = crate::prefix::remove_path_any(&current);
-    }
     let rel = format!("versions/{version}");
+    let tmp_link = current.with_file_name(".current.tmp");
+    crate::prefix::remove_path_any(&tmp_link)
+        .with_context(|| format!("clear leftover {}", tmp_link.display()))?;
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&rel, &current)?;
+    std::os::unix::fs::symlink(&rel, &tmp_link)
+        .with_context(|| format!("link current -> {rel}"))?;
     #[cfg(not(unix))]
-    std::fs::copy(versions_dir.join(version), &current)?;
+    std::fs::copy(versions_dir.join(version), &tmp_link)
+        .with_context(|| format!("copy current binary {rel}"))?;
+    crate::prefix::replace_path(&tmp_link, &current)
+        .with_context(|| format!("install current link {}", current.display()))?;
     Ok(())
 }
 
@@ -197,6 +204,10 @@ fn extract_agy_tar_gz(archive_path: &Path, dest_bin: &Path) -> Result<u64> {
     let mut archive = Archive::new(gz);
 
     let fallback_path = dest_bin.with_extension("fallback.tmp");
+    crate::prefix::remove_path_any(dest_bin)
+        .with_context(|| format!("clear leftover {}", dest_bin.display()))?;
+    crate::prefix::remove_path_any(&fallback_path)
+        .with_context(|| format!("clear leftover {}", fallback_path.display()))?;
     let mut found_exact = false;
     let mut exact_size = 0u64;
     let mut found_fallback = false;
@@ -220,7 +231,9 @@ fn extract_agy_tar_gz(archive_path: &Path, dest_bin: &Path) -> Result<u64> {
             found_exact = true;
             break;
         } else if !found_fallback {
-            entry.unpack(&fallback_path).context("unpack fallback entry")?;
+            entry
+                .unpack(&fallback_path)
+                .context("unpack fallback entry")?;
             fallback_size = std::fs::metadata(&fallback_path)?.len();
             found_fallback = true;
         }
@@ -277,7 +290,11 @@ where
         .get("version")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+        .filter(|s| {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        })
         .ok_or_else(|| anyhow!("missing or invalid version in AGY manifest"))?
         .to_string();
 
@@ -300,14 +317,16 @@ where
         .trim()
         .to_ascii_lowercase();
     if !is_hex_sha512(&expected_sha512) {
-        return Err(anyhow!("invalid sha512 checksum in AGY manifest for {platform}"));
+        return Err(anyhow!(
+            "invalid sha512 checksum in AGY manifest for {platform}"
+        ));
     }
 
     on_log(format!("Latest AGY CLI version: {version}"));
 
     let root = agy_home_root(prefix);
     let versions_dir = root.join("versions");
-    std::fs::create_dir_all(&versions_dir)?;
+    crate::prefix::ensure_dir(&versions_dir)?;
     let final_bin = versions_dir.join(&version);
     let tmp_archive = versions_dir.join(format!("{version}.tar.gz.tmp"));
     let tmp_bin = versions_dir.join(format!("{version}.tmp"));
@@ -322,6 +341,8 @@ where
         .context("AGY archive download HTTP error")?;
 
     let total = resp.content_length().unwrap_or(0);
+    crate::prefix::remove_path_any(&tmp_archive)
+        .with_context(|| format!("clear leftover {}", tmp_archive.display()))?;
     let mut file = tokio::fs::File::create(&tmp_archive)
         .await
         .with_context(|| format!("create {}", tmp_archive.display()))?;
@@ -394,7 +415,9 @@ where
         sha512: expected_sha512.clone(),
         size,
     };
-    std::fs::write(agy_meta_path(prefix), serde_json::to_string_pretty(&meta)?)?;
+    crate::prefix::remove_path_any(&agy_meta_path(prefix))?;
+    std::fs::write(agy_meta_path(prefix), serde_json::to_string_pretty(&meta)?)
+        .context("write AGY install metadata")?;
     let wrapper_path = write_agy_native_wrapper(prefix, target_pkg)?;
 
     on_log(format!("AGY CLI v{version} ready."));

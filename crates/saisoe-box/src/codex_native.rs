@@ -86,7 +86,6 @@ pub fn inspect_native_codex_status(prefix: &Path) -> NativeCodexStatus {
     }
 }
 
-
 /// Rewrites the launcher of an existing installation so app updates reach it
 /// without reinstalling Codex. Launchers not written by SaIsoE Code are left alone.
 pub fn refresh_codex_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<bool> {
@@ -147,13 +146,13 @@ pub fn write_codex_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<Pat
 
     let bin_wrapper = prefix.join("bin/codex");
     if let Some(parent) = bin_wrapper.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::prefix::ensure_dir(parent)?;
     }
     write_exec_file(&bin_wrapper, &script)?;
 
     let local_wrapper = prefix.join("home/.local/bin/codex");
     if let Some(parent) = local_wrapper.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::prefix::ensure_dir(parent)?;
     }
     let prefix_snippet = crate::prefix::prefix_dir_snippet("../../..");
     let local_script = format!(
@@ -171,10 +170,13 @@ pub fn write_codex_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<Pat
 }
 
 fn write_exec_file(path: &Path, content: &str) -> Result<()> {
-    if path.exists() || path.symlink_metadata().is_ok() {
-        let _ = crate::prefix::remove_path_any(path);
+    if let Some(parent) = path.parent() {
+        crate::prefix::ensure_dir(parent)
+            .with_context(|| format!("create wrapper directory {}", parent.display()))?;
     }
-    std::fs::write(path, content)?;
+    crate::prefix::remove_path_any(path)
+        .with_context(|| format!("clear leftover wrapper {}", path.display()))?;
+    std::fs::write(path, content).with_context(|| format!("write wrapper {}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -207,14 +209,18 @@ fn update_current_symlink(versions_dir: &Path, version: &str) -> Result<()> {
         .parent()
         .ok_or_else(|| anyhow!("missing parent directory for versions"))?
         .join("current");
-    if current.exists() || current.symlink_metadata().is_ok() {
-        let _ = crate::prefix::remove_path_any(&current);
-    }
     let rel = format!("versions/{version}");
+    let tmp_link = current.with_file_name(".current.tmp");
+    crate::prefix::remove_path_any(&tmp_link)
+        .with_context(|| format!("clear leftover {}", tmp_link.display()))?;
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&rel, &current)?;
+    std::os::unix::fs::symlink(&rel, &tmp_link)
+        .with_context(|| format!("link current -> {rel}"))?;
     #[cfg(not(unix))]
-    std::fs::copy(versions_dir.join(version), &current)?;
+    std::fs::copy(versions_dir.join(version), &tmp_link)
+        .with_context(|| format!("copy current binary {rel}"))?;
+    crate::prefix::replace_path(&tmp_link, &current)
+        .with_context(|| format!("install current link {}", current.display()))?;
     Ok(())
 }
 
@@ -225,6 +231,13 @@ fn extract_codex_tar_gz(archive_path: &Path, dest_bin: &Path) -> Result<u64> {
     let mut archive = Archive::new(gz);
 
     let fallback_path = dest_bin.with_extension("fallback.tmp");
+    // tar unpack creates with O_EXCL: a leftover tmp binary from a
+    // previous update attempt dies with EEXIST after the whole
+    // download (v1.4.18 phone report). Clear both destinations first.
+    crate::prefix::remove_path_any(dest_bin)
+        .with_context(|| format!("clear leftover {}", dest_bin.display()))?;
+    crate::prefix::remove_path_any(&fallback_path)
+        .with_context(|| format!("clear leftover {}", fallback_path.display()))?;
     let mut found_exact = false;
     let mut exact_size = 0u64;
     let mut found_fallback = false;
@@ -247,7 +260,9 @@ fn extract_codex_tar_gz(archive_path: &Path, dest_bin: &Path) -> Result<u64> {
             found_exact = true;
             break;
         } else if !found_fallback {
-            entry.unpack(&fallback_path).context("unpack fallback entry")?;
+            entry
+                .unpack(&fallback_path)
+                .context("unpack fallback entry")?;
             fallback_size = std::fs::metadata(&fallback_path)?.len();
             found_fallback = true;
         }
@@ -323,11 +338,7 @@ where
             .get(reqwest::header::LOCATION)
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| anyhow!("missing Location header from {latest_url}"))?;
-        loc.rsplit('/')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string()
+        loc.rsplit('/').next().unwrap_or("").trim().to_string()
     } else if latest_resp.status().is_success() {
         latest_resp.text().await?.trim().to_string()
     } else {
@@ -355,7 +366,7 @@ where
 
     let root = codex_home_root(prefix);
     let versions_dir = root.join("versions");
-    std::fs::create_dir_all(&versions_dir)?;
+    crate::prefix::ensure_dir(&versions_dir)?;
     let final_bin = versions_dir.join(&version);
     let tmp_archive = versions_dir.join(format!("{version}.tar.gz.tmp"));
     let tmp_bin = versions_dir.join(format!("{version}.tmp"));
@@ -370,6 +381,8 @@ where
         .context("Codex CLI download HTTP error")?;
 
     let total = resp.content_length().unwrap_or(0);
+    crate::prefix::remove_path_any(&tmp_archive)
+        .with_context(|| format!("clear leftover {}", tmp_archive.display()))?;
     let mut file = tokio::fs::File::create(&tmp_archive)
         .await
         .with_context(|| format!("create {}", tmp_archive.display()))?;
@@ -451,7 +464,12 @@ where
         sha256: bin_sha.clone(),
         size,
     };
-    std::fs::write(codex_meta_path(prefix), serde_json::to_string_pretty(&meta)?)?;
+    crate::prefix::remove_path_any(&codex_meta_path(prefix))?;
+    std::fs::write(
+        codex_meta_path(prefix),
+        serde_json::to_string_pretty(&meta)?,
+    )
+    .context("write Codex install metadata")?;
     let wrapper_path = write_codex_native_wrapper(prefix, target_pkg)?;
 
     on_log(format!("Codex CLI v{version} ready."));
@@ -574,6 +592,16 @@ mod tests {
         });
 
         let tmp = tempfile::tempdir().unwrap();
+        // Leftovers from a failed previous update: tmp binary + archive
+        // as non-empty directories, current as directory, multicall
+        // bin/saisoe symlink. None may EEXIST the update.
+        let versions = codex_home_root(tmp.path()).join("versions");
+        std::fs::create_dir_all(versions.join("0.180.0.tmp/junk")).unwrap();
+        std::fs::create_dir_all(versions.join("0.180.0.tar.gz.tmp/junk")).unwrap();
+        std::fs::create_dir_all(codex_home_root(tmp.path()).join("current/junk")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("bin")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("libsaisoe_box.so", tmp.path().join("bin/saisoe")).unwrap();
         let mut logs = Vec::new();
         let res = install_official_codex_native(
             tmp.path(),

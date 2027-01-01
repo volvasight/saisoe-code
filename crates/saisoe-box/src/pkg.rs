@@ -1,4 +1,6 @@
-use crate::prefix::{ensure_bash_shim, rewrite_file_bytes, rewrite_symlink_target};
+use crate::prefix::{
+    ensure_bash_shim, ensure_dir, remove_path_any, rewrite_file_bytes, rewrite_symlink_target,
+};
 use anyhow::{anyhow, Context, Result};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
@@ -67,7 +69,7 @@ pub fn ensure_cc_symlink(prefix: &Path) -> Result<bool> {
     if !clang.exists() || cc.symlink_metadata().is_ok() {
         return Ok(false);
     }
-    std::fs::create_dir_all(&bin)?;
+    ensure_dir(&bin)?;
     #[cfg(unix)]
     std::os::unix::fs::symlink("clang", &cc)?;
     #[cfg(not(unix))]
@@ -406,12 +408,13 @@ pub fn resolve_dependencies(
 pub fn ensure_dns_files(prefix: &Path) -> Result<()> {
     for rel in ["etc", "glibc/etc"] {
         let dir = prefix.join(rel);
-        std::fs::create_dir_all(&dir)?;
+        ensure_dir(&dir)?;
         let resolv = dir.join("resolv.conf");
         let resolv_empty = std::fs::metadata(&resolv)
             .map(|m| m.len() == 0)
             .unwrap_or(true);
         if resolv_empty {
+            remove_path_any(&resolv)?;
             std::fs::write(&resolv, "nameserver 1.1.1.1\nnameserver 8.8.8.8\n")?;
         }
         let hosts = dir.join("hosts");
@@ -419,6 +422,7 @@ pub fn ensure_dns_files(prefix: &Path) -> Result<()> {
             .map(|m| m.len() == 0)
             .unwrap_or(true);
         if hosts_empty {
+            remove_path_any(&hosts)?;
             std::fs::write(&hosts, "127.0.0.1 localhost\n::1 ip6-localhost\n")?;
         }
         let nss = dir.join("nsswitch.conf");
@@ -426,6 +430,7 @@ pub fn ensure_dns_files(prefix: &Path) -> Result<()> {
             .map(|m| m.len() == 0)
             .unwrap_or(true);
         if nss_empty {
+            remove_path_any(&nss)?;
             std::fs::write(&nss, "hosts: files dns\n")?;
         }
     }
@@ -454,12 +459,10 @@ pub fn ensure_open_url_wrapper(prefix: &Path, target_pkg: &str) -> Result<()> {
              echo \"$URL\"\n"
         );
         let bin_dir = prefix.join("bin");
-        std::fs::create_dir_all(&bin_dir)?;
+        ensure_dir(&bin_dir)?;
         for name in ["saisoe-open-url", "xdg-open"] {
             let p = bin_dir.join(name);
-            if p.symlink_metadata().is_ok() {
-                let _ = std::fs::remove_file(&p);
-            }
+            remove_path_any(&p)?;
             std::fs::write(&p, &script)?;
             let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755));
         }
@@ -480,10 +483,13 @@ pub fn bootstrap_prefix(prefix: &Path, target_pkg: &str) -> Result<()> {
         "var/cache/saisoe-pkg",
     ];
     for d in dirs {
-        std::fs::create_dir_all(prefix.join(d))?;
+        ensure_dir(&prefix.join(d))?;
     }
     let pkg_str = target_pkg;
     let profile = prefix.join("etc/profile");
+    if profile.is_dir() {
+        remove_path_any(&profile)?;
+    }
     if !profile.exists() {
         std::fs::write(
             &profile,
@@ -583,11 +589,11 @@ pub fn extract_deb_bytes_files(
         let mode = entry.header().mode().unwrap_or(0o644);
 
         if entry_type.is_dir() {
-            std::fs::create_dir_all(&dest)?;
+            ensure_dir(&dest)?;
             continue;
         }
         if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
+            ensure_dir(parent)?;
         }
 
         if entry_type.is_symlink() {
@@ -596,9 +602,7 @@ pub fn extract_deb_bytes_files(
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default();
             let (patched_link, _) = rewrite_symlink_target(&link_name, target_pkg);
-            if dest.exists() || dest.symlink_metadata().is_ok() {
-                let _ = std::fs::remove_file(&dest);
-            }
+            remove_path_any(&dest)?;
             #[cfg(unix)]
             std::os::unix::fs::symlink(&patched_link, &dest)?;
             extracted_files += 1;
@@ -611,9 +615,7 @@ pub fn extract_deb_bytes_files(
                 let lt = link_target.to_string_lossy().to_string();
                 if let Some(lt_rel) = remap_termux_usr_path(&lt) {
                     let lt_dest = safe_join_rel(prefix, &lt_rel)?;
-                    if dest.exists() {
-                        let _ = std::fs::remove_file(&dest);
-                    }
+                    remove_path_any(&dest)?;
                     if lt_dest.exists() {
                         let _ = std::fs::hard_link(&lt_dest, &dest);
                     }
@@ -626,10 +628,8 @@ pub fn extract_deb_bytes_files(
             let mut buf = Vec::new();
             entry.read_to_end(&mut buf)?;
             let (buf, _) = rewrite_file_bytes(&buf, target_pkg);
-            if dest.exists() || dest.symlink_metadata().is_ok() {
-                let _ = std::fs::remove_file(&dest);
-            }
-            std::fs::write(&dest, &buf)?;
+            remove_path_any(&dest)?;
+            std::fs::write(&dest, &buf).with_context(|| format!("write {}", dest.display()))?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -749,7 +749,8 @@ impl PkgManager {
                 "APT index parsed to 0 packages; keeping the previous index"
             ));
         }
-        std::fs::write(self.index_path(), &text)?;
+        remove_path_any(&self.index_path())?;
+        std::fs::write(self.index_path(), &text).context("write package index")?;
         let mut count = parse_packages_index(&text).len();
 
         let glibc_url = format!(
@@ -762,6 +763,7 @@ impl PkgManager {
                     let mut gdec = GzDecoder::new(Cursor::new(&gbytes));
                     let mut gtext = String::new();
                     if gdec.read_to_string(&mut gtext).is_ok() {
+                        let _ = remove_path_any(&self.glibc_index_path());
                         if std::fs::write(self.glibc_index_path(), &gtext).is_ok() {
                             count += parse_packages_index(&gtext).len();
                         }
@@ -842,9 +844,10 @@ impl PkgManager {
     }
 
     fn save_installed(&self, items: &[InstalledPackage]) -> Result<()> {
-        std::fs::create_dir_all(self.state_dir())?;
+        ensure_dir(&self.state_dir())?;
         let json = serde_json::to_string_pretty(items)?;
-        std::fs::write(self.installed_path(), json)?;
+        remove_path_any(&self.installed_path())?;
+        std::fs::write(self.installed_path(), json).context("write installed.json")?;
         Ok(())
     }
 
@@ -881,8 +884,7 @@ impl PkgManager {
         // A record alone is not installed: payload must exist and be
         // >0 bytes, otherwise reinstall for real instead of reporting
         // "already installed" over a missing/0-byte binary.
-        let (mut installed_set, broken) =
-            verified_installed_set(&self.prefix, &installed_list);
+        let (mut installed_set, broken) = verified_installed_set(&self.prefix, &installed_list);
         for name in &broken {
             on_log(format!(
                 "{name} is recorded as installed but its binary is missing, 0 bytes, or not a runnable ARM64 payload; reinstalling."
@@ -924,65 +926,37 @@ impl PkgManager {
                 .join(", ")
         ));
 
-        // Download up to 4 .deb packages concurrently.
-        let sem = Arc::new(Semaphore::new(4));
-        let mut tasks = Vec::new();
-        for rec in &plan {
-            let sem_c = sem.clone();
-            let http_c = self.http.clone();
-            let repo_base = rec.repo_base.as_deref().unwrap_or(&self.repo_url);
-            let url = format!("{repo_base}/{}", rec.filename);
-            let pkg_name = rec.package.clone();
-            let expected_sha = rec.sha256.clone();
-            let expected_size = rec.size;
-            tasks.push(tokio::spawn(async move {
-                let _permit = sem_c.acquire().await.map_err(|e| anyhow!("{e}"))?;
-                let resp = http_c
-                    .get(&url)
-                    .send()
-                    .await
-                    .with_context(|| format!("download {pkg_name}"))?;
-                if !resp.status().is_success() {
-                    return Err(anyhow!(
-                        "download {pkg_name} failed: HTTP {}",
-                        resp.status()
-                    ));
+        // A stale index points at .deb files the repo already rotated
+        // away (opencode 404 on Kyra's phone: index had an old version,
+        // pool only carries the current one). On 404, refresh the index
+        // once, re-resolve, and retry instead of failing the install.
+        let mut plan = plan;
+        let downloaded = match self.download_plan(&plan, &mut on_log).await {
+            Ok(d) => d,
+            Err(e) if e.to_string().contains("HTTP 404") => {
+                on_log(format!(
+                    "Download hit a stale package index ({e}); refreshing index and retrying once..."
+                ));
+                self.update().await?;
+                let fresh = self.load_index_map()?;
+                plan = resolve_dependencies(&fresh, &effective_names, &installed_set)?;
+                if plan.is_empty() {
+                    on_log("All requested packages are already installed.".to_string());
+                    return Ok(Vec::new());
                 }
-                let bytes = resp.bytes().await?.to_vec();
-                // A truncated/empty download must be a loud error, never a
-                // 0-byte "installed" binary (Kyra's cloudflared report).
-                if bytes.is_empty() {
-                    return Err(anyhow!(
-                        "download {pkg_name} returned 0 bytes; nothing installed, check connection and retry"
-                    ));
-                }
-                if expected_size > 0 && bytes.len() as u64 != expected_size {
-                    return Err(anyhow!(
-                        "download {pkg_name} size mismatch: index says {expected_size} bytes, got {} bytes; nothing installed, retry",
-                        bytes.len()
-                    ));
-                }
-                if !expected_sha.is_empty() {
-                    let digest = hex::encode(Sha256::digest(&bytes));
-                    if digest != expected_sha {
-                        return Err(anyhow!(
-                            "SHA-256 mismatch for {pkg_name}: expected {expected_sha}, got {digest}"
-                        ));
-                    }
-                }
-                Ok::<(String, Vec<u8>), anyhow::Error>((pkg_name, bytes))
-            }));
-        }
-
-        let mut downloaded: HashMap<String, Vec<u8>> = HashMap::new();
-        for t in tasks {
-            let (name, bytes) = t.await.context("download task join")??;
-            on_log(format!(
-                "Downloaded & verified {name} ({} KB)",
-                bytes.len() / 1024
-            ));
-            downloaded.insert(name, bytes);
-        }
+                on_log(format!(
+                    "Installing {} package(s): {}",
+                    plan.len(),
+                    plan.iter()
+                        .map(|p| p.package.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+                self.download_plan(&plan, &mut on_log).await?
+            }
+            Err(e) => return Err(e),
+        };
+        let mut downloaded = downloaded;
 
         // Extract sequentially in dependency order.
         let mut newly_installed = Vec::new();
@@ -1046,6 +1020,79 @@ impl PkgManager {
         Ok(newly_installed)
     }
 
+    /// Downloads every .deb in `plan` (up to 4 concurrently), verifying
+    /// size + SHA-256 from the index.
+    async fn download_plan<F>(
+        &self,
+        plan: &[PackageRecord],
+        on_log: &mut F,
+    ) -> Result<HashMap<String, Vec<u8>>>
+    where
+        F: FnMut(String) + Send,
+    {
+        // Download up to 4 .deb packages concurrently.
+        let sem = Arc::new(Semaphore::new(4));
+        let mut tasks = Vec::new();
+        for rec in plan {
+            let sem_c = sem.clone();
+            let http_c = self.http.clone();
+            let repo_base = rec.repo_base.as_deref().unwrap_or(&self.repo_url);
+            let url = format!("{repo_base}/{}", rec.filename);
+            let pkg_name = rec.package.clone();
+            let expected_sha = rec.sha256.clone();
+            let expected_size = rec.size;
+            tasks.push(tokio::spawn(async move {
+            let _permit = sem_c.acquire().await.map_err(|e| anyhow!("{e}"))?;
+            let resp = http_c
+                .get(&url)
+                .send()
+                .await
+                .with_context(|| format!("download {pkg_name}"))?;
+            if !resp.status().is_success() {
+                return Err(anyhow!(
+                    "download {pkg_name} failed: HTTP {}",
+                    resp.status()
+                ));
+            }
+            let bytes = resp.bytes().await?.to_vec();
+            // A truncated/empty download must be a loud error, never a
+            // 0-byte "installed" binary (Kyra's cloudflared report).
+            if bytes.is_empty() {
+                return Err(anyhow!(
+                    "download {pkg_name} returned 0 bytes; nothing installed, check connection and retry"
+                ));
+            }
+            if expected_size > 0 && bytes.len() as u64 != expected_size {
+                return Err(anyhow!(
+                    "download {pkg_name} size mismatch: index says {expected_size} bytes, got {} bytes; nothing installed, retry",
+                    bytes.len()
+                ));
+            }
+            if !expected_sha.is_empty() {
+                let digest = hex::encode(Sha256::digest(&bytes));
+                if digest != expected_sha {
+                    return Err(anyhow!(
+                        "SHA-256 mismatch for {pkg_name}: expected {expected_sha}, got {digest}"
+                    ));
+                }
+            }
+            Ok::<(String, Vec<u8>), anyhow::Error>((pkg_name, bytes))
+        }));
+        }
+
+        let mut downloaded: HashMap<String, Vec<u8>> = HashMap::new();
+        for t in tasks {
+            let (name, bytes) = t.await.context("download task join")??;
+            on_log(format!(
+                "Downloaded & verified {name} ({} KB)",
+                bytes.len() / 1024
+            ));
+            downloaded.insert(name, bytes);
+        }
+
+        Ok(downloaded)
+    }
+
     /// Uninstall one package: delete exactly the files recorded for it
     /// (pre-v1.4.15 records: only the known payload candidates), then
     /// drop its record. Shared dependencies are never touched.
@@ -1053,10 +1100,7 @@ impl PkgManager {
     pub fn uninstall(&self, name: &str) -> Result<usize> {
         let mut installed_list = self.list_installed();
         let record = installed_list.iter().find(|i| i.package == name).cloned();
-        let mut targets: Vec<String> = record
-            .as_ref()
-            .map(|r| r.files.clone())
-            .unwrap_or_default();
+        let mut targets: Vec<String> = record.as_ref().map(|r| r.files.clone()).unwrap_or_default();
         if targets.is_empty() {
             if let Some(candidates) = package_payload_candidates(name) {
                 targets = candidates.iter().map(|s| s.to_string()).collect();

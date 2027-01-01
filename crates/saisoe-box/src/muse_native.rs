@@ -177,8 +177,9 @@ fn write_exec_file(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         crate::prefix::ensure_dir(parent)?;
     }
-    crate::prefix::remove_path_any(path)?;
-    std::fs::write(path, content)?;
+    crate::prefix::remove_path_any(path)
+        .with_context(|| format!("clear leftover wrapper {}", path.display()))?;
+    std::fs::write(path, content).with_context(|| format!("write wrapper {}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -212,7 +213,9 @@ fn valid_build_version(v: &str) -> bool {
 pub fn parse_muse_manifest(manifest: &Value, version: &str) -> Result<MuseArtifact> {
     if let Some(algo) = manifest.get("checksum_algorithm").and_then(Value::as_str) {
         if !algo.eq_ignore_ascii_case("sha256") {
-            return Err(anyhow!("unsupported Muse manifest checksum algorithm: {algo}"));
+            return Err(anyhow!(
+                "unsupported Muse manifest checksum algorithm: {algo}"
+            ));
         }
     }
     let artifact = manifest
@@ -288,7 +291,9 @@ fn set_exec(path: &Path) -> Result<()> {
 }
 
 fn cached_artifact_valid(path: &Path, artifact: &MuseArtifact) -> bool {
-    let Ok(md) = std::fs::metadata(path) else { return false };
+    let Ok(md) = std::fs::metadata(path) else {
+        return false;
+    };
     if !md.is_file() || md.len() == 0 {
         return false;
     }
@@ -433,7 +438,11 @@ where
         };
         let mut total: u64 = if resume { existing } else { 0 };
         let mut last_logged_mb: u64 = total / 50_000_000;
-        while let Some(chunk) = resp.chunk().await.context("Muse Code download interrupted")? {
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .context("Muse Code download interrupted")?
+        {
             file.write_all(&chunk).await?;
             total += chunk.len() as u64;
             let mb = total / 50_000_000;
@@ -469,14 +478,15 @@ where
         set_exec(&tmp_bin)?;
         crate::prefix::replace_path(&tmp_bin, &final_bin)?;
     }
-    update_current_symlink(&versions_dir, &version)?;
+    update_current_symlink(&versions_dir, &version).context("link Muse current version")?;
     let meta = MuseMeta {
         version: version.clone(),
         sha256: Some(artifact.sha256.clone()),
     };
     crate::prefix::remove_path_any(&meta_path(prefix))?;
-    std::fs::write(meta_path(prefix), serde_json::to_string_pretty(&meta)?)?;
-    let wrapper = write_muse_native_wrapper(prefix, target_pkg)?;
+    std::fs::write(meta_path(prefix), serde_json::to_string_pretty(&meta)?)
+        .context("write Muse install metadata")?;
+    let wrapper = write_muse_native_wrapper(prefix, target_pkg).context("write Muse wrapper")?;
     on_log(format!("Muse Code {version} installed and verified."));
     Ok(NativeMuseInstallResult {
         version,
@@ -543,10 +553,10 @@ mod tests {
 
         let run = |args: &[&str], base: Option<&str>| {
             let mut cmd = std::process::Command::new("sh");
-            cmd.arg(&wrapper).args(args).env("PREFIX", prefix).env(
-                "HOME",
-                prefix.join("home"),
-            );
+            cmd.arg(&wrapper)
+                .args(args)
+                .env("PREFIX", prefix)
+                .env("HOME", prefix.join("home"));
             match base {
                 Some(b) => {
                     cmd.env("SAISOE_MUSE_BASE_URL", b);
@@ -565,10 +575,7 @@ mod tests {
             "ARGS:exec --disable-sandbox --provider meta --base-url http://127.0.0.1:45207/proxy/v1 --json hi"
         );
         assert_eq!(run(&["--version"], Some("http://x/v1")), "ARGS:--version");
-        assert_eq!(
-            run(&["exec", "--yolo", "hi"], None),
-            "ARGS:exec --yolo hi"
-        );
+        assert_eq!(run(&["exec", "--yolo", "hi"], None), "ARGS:exec --yolo hi");
         assert_eq!(run(&[], None), "ARGS:--disable-sandbox");
     }
     #[test]

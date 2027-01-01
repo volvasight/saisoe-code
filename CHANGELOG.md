@@ -4,6 +4,25 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.19] - 2027-01-01
+
+### Fixed
+- **Muse Code install, again**: on a real phone `bin/saisoe` is the
+  multicall symlink to `libsaisoe_box.so`, so writing the shell
+  launcher under `bin/saisoe/` died with "File exists (os error 17)"
+  after the cached ~500 MB artifact was reused. The launcher now
+  skips that path when the symlink occupies it (engines fall back to
+  the `bin/bash` shim) and never removes the symlink.
+- **Codex CLI update**: a leftover tmp binary from a previous attempt
+  made tar extraction fail with the same EEXIST after the 122 MB
+  download. Extraction destinations, tmp archives, `current` links,
+  wrappers and metadata in every engine installer (Muse, Codex,
+  Claude, AGY) are now cleared/replaced safely, and errors name the
+  step that failed instead of a raw OS error.
+- **OpenCode install 404**: a stale Termux package index pointed at a
+  rotated-away `.deb`. A 404 download now refreshes the index once,
+  re-resolves, and retries automatically.
+
 ## [1.4.18] - 2027-01-01
 
 ### Fixed

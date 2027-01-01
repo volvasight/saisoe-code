@@ -76,14 +76,11 @@ pub fn inspect_native_claude_status(prefix: &Path) -> NativeClaudeStatus {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
 
-    let claude_version = meta
-        .as_ref()
-        .map(|m| m.version.clone())
-        .or_else(|| {
-            std::fs::read_link(&current_link)
-                .ok()
-                .and_then(|t| t.file_name().map(|n| n.to_string_lossy().to_string()))
-        });
+    let claude_version = meta.as_ref().map(|m| m.version.clone()).or_else(|| {
+        std::fs::read_link(&current_link)
+            .ok()
+            .and_then(|t| t.file_name().map(|n| n.to_string_lossy().to_string()))
+    });
     let claude_sha256 = meta.map(|m| m.sha256);
 
     NativeClaudeStatus {
@@ -190,20 +187,21 @@ pub fn write_claude_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<Pa
 
     let env_script = prefix.join("etc/claude-env.sh");
     if let Some(parent) = env_script.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::prefix::ensure_dir(parent)?;
     }
-    std::fs::write(&env_script, CLAUDE_ENV_SCRIPT)?;
+    crate::prefix::remove_path_any(&env_script)?;
+    std::fs::write(&env_script, CLAUDE_ENV_SCRIPT).context("write etc/claude-env.sh")?;
     crate::prefix::write_shell_env_script(prefix)?;
 
     let bin_wrapper = prefix.join("bin/claude");
     if let Some(parent) = bin_wrapper.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::prefix::ensure_dir(parent)?;
     }
     write_exec_file(&bin_wrapper, &script)?;
 
     let local_wrapper = prefix.join("home/.local/bin/claude");
     if let Some(parent) = local_wrapper.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::prefix::ensure_dir(parent)?;
     }
     let prefix_snippet = crate::prefix::prefix_dir_snippet("../../..");
     let local_script = format!(
@@ -221,10 +219,13 @@ pub fn write_claude_native_wrapper(prefix: &Path, target_pkg: &str) -> Result<Pa
 }
 
 fn write_exec_file(path: &Path, content: &str) -> Result<()> {
-    if path.exists() || path.symlink_metadata().is_ok() {
-        let _ = crate::prefix::remove_path_any(path);
+    if let Some(parent) = path.parent() {
+        crate::prefix::ensure_dir(parent)
+            .with_context(|| format!("create wrapper directory {}", parent.display()))?;
     }
-    std::fs::write(path, content)?;
+    crate::prefix::remove_path_any(path)
+        .with_context(|| format!("clear leftover wrapper {}", path.display()))?;
+    std::fs::write(path, content).with_context(|| format!("write wrapper {}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -288,6 +289,8 @@ where
         return Err(anyhow!("HTTP {} downloading {url}", resp.status()));
     }
     let total = resp.content_length().unwrap_or(0);
+    crate::prefix::remove_path_any(dest)
+        .with_context(|| format!("clear leftover {}", dest.display()))?;
     let mut file = tokio::fs::File::create(dest)
         .await
         .with_context(|| format!("create {}", dest.display()))?;
@@ -325,14 +328,18 @@ fn update_current_symlink(versions_dir: &Path, version: &str) -> Result<()> {
         .parent()
         .ok_or_else(|| anyhow!("missing parent directory for versions"))?
         .join("current");
-    if current.exists() || current.symlink_metadata().is_ok() {
-        let _ = crate::prefix::remove_path_any(&current);
-    }
     let rel = format!("versions/{version}");
+    let tmp_link = current.with_file_name(".current.tmp");
+    crate::prefix::remove_path_any(&tmp_link)
+        .with_context(|| format!("clear leftover {}", tmp_link.display()))?;
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&rel, &current)?;
+    std::os::unix::fs::symlink(&rel, &tmp_link)
+        .with_context(|| format!("link current -> {rel}"))?;
     #[cfg(not(unix))]
-    std::fs::copy(versions_dir.join(version), &current)?;
+    std::fs::copy(versions_dir.join(version), &tmp_link)
+        .with_context(|| format!("copy current binary {rel}"))?;
+    crate::prefix::replace_path(&tmp_link, &current)
+        .with_context(|| format!("install current link {}", current.display()))?;
     Ok(())
 }
 
@@ -359,7 +366,9 @@ where
         .build()
         .unwrap_or_default();
 
-    on_log(format!("Checking official Anthropic releases ({platform})..."));
+    on_log(format!(
+        "Checking official Anthropic releases ({platform})..."
+    ));
     let version = http
         .get(format!("{base}/latest"))
         .send()
@@ -407,7 +416,7 @@ where
 
     let claude_root = claude_home_root(prefix);
     let versions_dir = claude_root.join("versions");
-    std::fs::create_dir_all(&versions_dir)?;
+    crate::prefix::ensure_dir(&versions_dir)?;
     let final_bin = versions_dir.join(&version);
 
     if final_bin.is_file() {
@@ -426,7 +435,12 @@ where
                 sha256: expected_sha.clone(),
                 size: expected_size,
             };
-            std::fs::write(claude_meta_path(prefix), serde_json::to_string_pretty(&meta)?)?;
+            crate::prefix::remove_path_any(&claude_meta_path(prefix))?;
+            std::fs::write(
+                claude_meta_path(prefix),
+                serde_json::to_string_pretty(&meta)?,
+            )
+            .context("write Claude install metadata")?;
             let wrapper_path = write_claude_native_wrapper(prefix, target_pkg)?;
             return Ok(NativeClaudeInstallResult {
                 version,
@@ -445,7 +459,11 @@ where
     let mut final_size = expected_size;
 
     // Try compressed claude.zst first (~130 MB vs ~350 MB).
-    if let Ok(resp) = http.get(format!("{base}/{version}/manifest.zst.json")).send().await {
+    if let Ok(resp) = http
+        .get(format!("{base}/{version}/manifest.zst.json"))
+        .send()
+        .await
+    {
         if resp.status().is_success() {
             if let Ok(zst_manifest) = resp.json::<Value>().await {
                 let zst_sha = zst_manifest
@@ -456,9 +474,7 @@ where
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 if is_hex_sha256(&zst_sha) {
-                    on_log(format!(
-                        "Downloading compressed {platform}/claude.zst..."
-                    ));
+                    on_log(format!("Downloading compressed {platform}/claude.zst..."));
                     match stream_download_with_sha256(
                         &http,
                         &format!("{base}/{version}/{platform}/claude.zst"),
@@ -473,41 +489,46 @@ where
                             on_log("Verified claude.zst SHA-256. Decompressing...".to_string());
                             let src = tmp_zst.clone();
                             let dst = tmp_bin.clone();
-                            let decomp_res = tokio::task::spawn_blocking(move || -> Result<(String, u64)> {
-                                let in_file = std::fs::File::open(&src)?;
-                                let mut dec = ruzstd::StreamingDecoder::new(BufReader::with_capacity(64 * 1024, in_file))
+                            let decomp_res =
+                                tokio::task::spawn_blocking(move || -> Result<(String, u64)> {
+                                    let in_file = std::fs::File::open(&src)?;
+                                    let mut dec = ruzstd::StreamingDecoder::new(
+                                        BufReader::with_capacity(64 * 1024, in_file),
+                                    )
                                     .map_err(|e| anyhow!("init zstd decoder: {e}"))?;
-                                let mut out_file = std::fs::File::create(&dst)?;
-                                let mut hasher = Sha256::new();
-                                let mut buf = vec![0u8; 64 * 1024];
-                                let mut written: u64 = 0;
-                                if expected_size > 0 {
-                                    let mut limited = (&mut dec).take(expected_size);
-                                    loop {
-                                        let n = limited.read(&mut buf)?;
-                                        if n == 0 {
-                                            break;
+                                    crate::prefix::remove_path_any(&dst)?;
+                                    let mut out_file = std::fs::File::create(&dst)
+                                        .context("create decompressed Claude binary")?;
+                                    let mut hasher = Sha256::new();
+                                    let mut buf = vec![0u8; 64 * 1024];
+                                    let mut written: u64 = 0;
+                                    if expected_size > 0 {
+                                        let mut limited = (&mut dec).take(expected_size);
+                                        loop {
+                                            let n = limited.read(&mut buf)?;
+                                            if n == 0 {
+                                                break;
+                                            }
+                                            out_file.write_all(&buf[..n])?;
+                                            hasher.update(&buf[..n]);
+                                            written += n as u64;
                                         }
-                                        out_file.write_all(&buf[..n])?;
-                                        hasher.update(&buf[..n]);
-                                        written += n as u64;
-                                    }
-                                } else {
-                                    loop {
-                                        let n = dec.read(&mut buf)?;
-                                        if n == 0 {
-                                            break;
+                                    } else {
+                                        loop {
+                                            let n = dec.read(&mut buf)?;
+                                            if n == 0 {
+                                                break;
+                                            }
+                                            out_file.write_all(&buf[..n])?;
+                                            hasher.update(&buf[..n]);
+                                            written += n as u64;
                                         }
-                                        out_file.write_all(&buf[..n])?;
-                                        hasher.update(&buf[..n]);
-                                        written += n as u64;
                                     }
-                                }
-                                out_file.flush()?;
-                                Ok((hex::encode(hasher.finalize()), written))
-                            })
-                            .await
-                            .context("join zstd decompress task")?;
+                                    out_file.flush()?;
+                                    Ok((hex::encode(hasher.finalize()), written))
+                                })
+                                .await
+                                .context("join zstd decompress task")?;
                             let _ = std::fs::remove_file(&tmp_zst);
                             match decomp_res {
                                 Ok((got_sha, written)) if got_sha == expected_sha => {
@@ -587,7 +608,12 @@ where
         sha256: expected_sha.clone(),
         size: final_size,
     };
-    std::fs::write(claude_meta_path(prefix), serde_json::to_string_pretty(&meta)?)?;
+    crate::prefix::remove_path_any(&claude_meta_path(prefix))?;
+    std::fs::write(
+        claude_meta_path(prefix),
+        serde_json::to_string_pretty(&meta)?,
+    )
+    .context("write Claude install metadata")?;
 
     let wrapper_path = write_claude_native_wrapper(prefix, target_pkg)?;
     on_log(format!(
@@ -626,7 +652,8 @@ mod tests {
 
         let ver_bin = prefix.join("home/.local/share/claude/versions/2.1.358");
         std::fs::write(&ver_bin, "#!/bin/sh\necho ok\n").unwrap();
-        update_current_symlink(&prefix.join("home/.local/share/claude/versions"), "2.1.358").unwrap();
+        update_current_symlink(&prefix.join("home/.local/share/claude/versions"), "2.1.358")
+            .unwrap();
 
         let wrapper = write_claude_native_wrapper(prefix, "id.volvasight.saisoecode").unwrap();
         assert!(wrapper.exists());
@@ -639,7 +666,11 @@ mod tests {
                 .arg(&wrapper)
                 .output()
                 .unwrap();
-            assert!(out.status.success(), "wrapper syntax error: {:?}", out.stderr);
+            assert!(
+                out.status.success(),
+                "wrapper syntax error: {:?}",
+                out.stderr
+            );
         }
 
         let status = inspect_native_claude_status(prefix);
@@ -668,7 +699,9 @@ mod tests {
         let wrapper = prefix.join("bin/claude");
         write_exec_file(&wrapper, "#!/bin/sh\necho custom\n").unwrap();
         assert!(!refresh_claude_native_wrapper(prefix, "id.volvasight.saisoecode").unwrap());
-        assert!(std::fs::read_to_string(&wrapper).unwrap().contains("custom"));
+        assert!(std::fs::read_to_string(&wrapper)
+            .unwrap()
+            .contains("custom"));
 
         write_exec_file(&wrapper, "#!/bin/sh\necho '[SaIsoE Code] old'\n").unwrap();
         assert!(refresh_claude_native_wrapper(prefix, "id.volvasight.saisoecode").unwrap());
@@ -806,7 +839,13 @@ mod tests {
         )
         .await;
         assert!(err.is_err());
-        assert!(!tmp_bad.path().join("home/.local/share/claude/versions/2.1.999.tmp").exists());
-        assert!(!tmp_bad.path().join("home/.local/share/claude/versions/2.1.999").exists());
+        assert!(!tmp_bad
+            .path()
+            .join("home/.local/share/claude/versions/2.1.999.tmp")
+            .exists());
+        assert!(!tmp_bad
+            .path()
+            .join("home/.local/share/claude/versions/2.1.999")
+            .exists());
     }
 }
