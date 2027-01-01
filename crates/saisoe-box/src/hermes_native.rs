@@ -181,7 +181,7 @@ where
                 "PATH",
                 format!("{}:{}", prefix.join("bin").display(), std::env::var("PATH").unwrap_or_default()),
             )
-            .env("SSL_CERT_FILE", prefix.join("etc/tls/cert.pem"))
+            .envs(crate::prefix::openssl_env(prefix))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

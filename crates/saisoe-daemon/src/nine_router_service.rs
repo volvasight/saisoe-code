@@ -77,7 +77,13 @@ pub fn is_installed(prefix: &Path) -> bool {
 
 fn service_env(prefix: &Path) -> Vec<(String, String)> {
     let home = prefix.join("home");
-    vec![
+    // OPENSSL_CONF must be set explicitly: prefix node/npm have the
+    // Termux openssl.cnf path compiled in, unreachable from this app,
+    // so npm dies at startup with "OpenSSL configuration error ...
+    // Permission denied" (v1.4.22 phone report, 9router install).
+    // openssl_env creates the minimal prefix config (fallback
+    // /dev/null) and adds SSL_CERT_FILE when the CA bundle exists.
+    let mut env = vec![
         ("HOME".into(), home.to_string_lossy().to_string()),
         ("PREFIX".into(), prefix.to_string_lossy().to_string()),
         (
@@ -92,12 +98,10 @@ fn service_env(prefix: &Path) -> Vec<(String, String)> {
                 std::env::var("PATH").unwrap_or_default()
             ),
         ),
-        (
-            "SSL_CERT_FILE".into(),
-            prefix.join("etc/tls/cert.pem").to_string_lossy().to_string(),
-        ),
         ("TMPDIR".into(), prefix.join("tmp").to_string_lossy().to_string()),
-    ]
+    ];
+    env.extend(saisoe_box::openssl_env(prefix));
+    env
 }
 
 /// Installs the pinned 9router into the prefix with npm.
@@ -534,6 +538,19 @@ mod tests {
             std::fs::read(home.join(".9router/db/data.sqlite")).unwrap(),
             b"new-combos"
         );
+    }
+
+    #[test]
+    fn service_env_sets_openssl_conf_explicitly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = service_env(tmp.path());
+        let conf = env
+            .iter()
+            .find(|(k, _)| k == "OPENSSL_CONF")
+            .map(|(_, v)| v.clone())
+            .expect("OPENSSL_CONF must be set, not inherited");
+        assert!(conf.ends_with("etc/tls/openssl.cnf"), "{conf}");
+        assert!(Path::new(&conf).is_file(), "config created on demand");
     }
 
     #[test]

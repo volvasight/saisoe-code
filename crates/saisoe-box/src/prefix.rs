@@ -117,10 +117,16 @@ pub fn ensure_openssl_config(prefix: &Path) -> PathBuf {
 /// prefix node/npm/OpenSSL binaries directly (daemon env, MCP stdio,
 /// wrangler install). Creates the minimal config when absent.
 pub fn openssl_env(prefix: &Path) -> Vec<(String, String)> {
-    let mut env = vec![(
-        "OPENSSL_CONF".to_string(),
-        ensure_openssl_config(prefix).to_string_lossy().to_string(),
-    )];
+    let conf = ensure_openssl_config(prefix);
+    // If the prefix config could not be created/read, /dev/null is a
+    // valid empty config; pointing at a missing file would reproduce
+    // the very startup failure this exists to prevent.
+    let conf = if conf.is_file() {
+        conf.to_string_lossy().to_string()
+    } else {
+        "/dev/null".to_string()
+    };
+    let mut env = vec![("OPENSSL_CONF".to_string(), conf)];
     let cert = prefix.join("etc/tls/cert.pem");
     if cert.is_file() {
         env.push((

@@ -330,10 +330,17 @@ pub fn write_mcp_preset_wrappers(prefix: &Path) -> Result<(), String> {
     std::fs::write(lib_dir.join("mcp-presets.js"), MCP_PRESETS_JS)
         .map_err(|e| e.to_string())?;
     let sh = "#!/system/bin/sh\n# [SaIsoE Code] MCP preset wrapper\n";
+    // Prefix node/npm have the Termux openssl.cnf path compiled in
+    // (unreachable here); set OPENSSL_CONF explicitly instead of
+    // relying on whatever env the spawning engine happened to pass.
+    saisoe_box::ensure_openssl_config(prefix);
+    let ssl = "if [ -r \"$PREFIX_DIR/etc/tls/openssl.cnf\" ]; then export OPENSSL_CONF=\"$PREFIX_DIR/etc/tls/openssl.cnf\"; elif [ -z \"${OPENSSL_CONF:-}\" ] || [ ! -r \"${OPENSSL_CONF:-}\" ]; then export OPENSSL_CONF=/dev/null; fi\n\
+             if [ -r \"$PREFIX_DIR/etc/tls/cert.pem\" ]; then export SSL_CERT_FILE=\"$PREFIX_DIR/etc/tls/cert.pem\"; fi\n";
     for mode in ["fetch", "sqlite"] {
         let script = format!(
             "{sh}PREFIX_DIR=\"${{PREFIX:-$(cd \"$(dirname \"$0\")/..\" 2>/dev/null && pwd)}}\"\n\
              export LD_LIBRARY_PATH=\"$PREFIX_DIR/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\"\n\
+             {ssl}\
              exec \"$PREFIX_DIR/bin/node\" \"$PREFIX_DIR/lib/saisoe/mcp-presets.js\" {mode} \"$@\"\n"
         );
         write_exec(&prefix.join(format!("bin/saisoe-mcp-{mode}")), &script)?;
@@ -348,6 +355,7 @@ pub fn write_mcp_preset_wrappers(prefix: &Path) -> Result<(), String> {
         let script = format!(
             "{sh}PREFIX_DIR=\"${{PREFIX:-$(cd \"$(dirname \"$0\")/..\" 2>/dev/null && pwd)}}\"\n\
              export LD_LIBRARY_PATH=\"$PREFIX_DIR/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\"\n\
+             {ssl}\
              ENTRY=\"$PREFIX_DIR/lib/node_modules/{pkg}/dist/index.js\"\n\
              if [ ! -f \"$ENTRY\" ]; then\n\
              \x20 \"$PREFIX_DIR/bin/npm\" install -g --ignore-scripts --no-audit --no-fund {pkg} >&2 || exit 1\n\
@@ -837,7 +845,7 @@ async fn test_stdio(
             ),
         )
         .env("LD_LIBRARY_PATH", prefix.join("lib"))
-        .env("OPENSSL_CONF", saisoe_box::ensure_openssl_config(prefix))
+        .envs(saisoe_box::openssl_env(prefix))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -1937,6 +1945,12 @@ mod tests {
                 assert_ne!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o111, 0);
             }
         }
+        for (_, wrapper) in PRESET_WRAPPERS {
+            let body = read(&tmp.path().join("bin").join(wrapper));
+            assert!(body.contains("OPENSSL_CONF"), "{wrapper}: {body}");
+            assert!(body.contains("SSL_CERT_FILE"), "{wrapper}: {body}");
+        }
+        assert!(tmp.path().join("etc/tls/openssl.cnf").is_file());
         let memory = read(&tmp.path().join("bin/saisoe-mcp-memory"));
         assert!(memory.contains("install -g"), "{memory}");
         assert!(memory.contains("dist/index.js"), "{memory}");

@@ -4,6 +4,20 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.23] - 2027-01-01
+
+### Fixed
+- **Built-in 9router install died with an OpenSSL configuration
+  error** (`fopen(/data/data/com.termux/files/usr/etc/tls/openssl.cnf)
+  Permission denied`): the 9router service environment set
+  `SSL_CERT_FILE` but not `OPENSSL_CONF`, so prefix node/npm fell
+  back to the Termux path compiled into the binary. The service env
+  (install and start) now sets both explicitly via the shared
+  `openssl_env` helper, which creates the minimal prefix config on
+  demand and falls back to `/dev/null`. The same audit hardened the
+  MCP preset wrappers, the MCP stdio test spawn, and the Hermes uv
+  install spawn — no node/npm spawn relies on inherited env anymore.
+
 ## [1.4.22] - 2027-01-01
 
 ### Added
