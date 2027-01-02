@@ -33,7 +33,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 use walkdir::WalkDir;
@@ -295,7 +295,7 @@ pub async fn start_turn(
                 role: "user".into(),
                 text,
             }),
-            CanonicalEventKind::AssistantMessage { text } => history.push(HistoryTurn {
+            CanonicalEventKind::AssistantMessage { text, .. } => history.push(HistoryTurn {
                 role: "assistant".into(),
                 text,
             }),
@@ -327,6 +327,7 @@ pub async fn start_turn(
         state: state.clone(),
     });
     let state_for_stream = state.clone();
+    let turn_start = Instant::now();
     let sid_for_stream = session_id.clone();
     let session_kind_for_stream = session.agent_kind.clone();
 
@@ -355,7 +356,17 @@ pub async fn start_turn(
                             let _ = state_for_stream.db.set_setting(key, ext_id).await;
                         }
                     }
-                    if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+                    // In offline mode the reported model is the forced
+                    // GGUF route; persisting it would lose the model
+                    // the session had before offline was switched on.
+                    // Built-in AGY is the exception: it wins over
+                    // offline routing for AGY, so its reported model
+                    // is its real built-in label and may persist.
+                    let secrets_now = state_for_stream.secrets_snapshot().await;
+                    let offline_mode = crate::offline::routing_mode(&secrets_now) == "offline"
+                        && !(session_kind_for_stream == AgentKind::AgyCli
+                            && crate::nine_router::agy_builtin_from_secrets(&secrets_now));
+                    if let Some(m) = model.filter(|s| !s.trim().is_empty() && !offline_mode) {
                         if let Ok(Some(cur)) =
                             state_for_stream.db.get_session(sid_for_stream.clone()).await
                         {
@@ -399,7 +410,10 @@ pub async fn start_turn(
                         let _ = append_and_emit(
                             &state_for_stream,
                             &sid_for_stream,
-                            CanonicalEventKind::AssistantMessage { text: out },
+                            CanonicalEventKind::AssistantMessage {
+                                text: out,
+                                route: assistant_route(&state_for_stream, turn_start),
+                            },
                         )
                         .await;
                     }
@@ -426,7 +440,7 @@ pub async fn start_turn(
                     tool_name,
                     args,
                 } => {
-                    flush_buffers(&state_for_stream, &sid_for_stream, &mut think_buf, &mut text_buf)
+                    flush_buffers(&state_for_stream, &sid_for_stream, &mut think_buf, &mut text_buf, turn_start)
                         .await;
                     if let Some(event) = open_calls.get_mut(&call_id) {
                         if merge_tool_call(event, tool_name, args)
@@ -476,13 +490,14 @@ pub async fn start_turn(
                             &sid_for_stream,
                             &mut think_buf,
                             &mut text_buf,
+                            turn_start,
                         )
                         .await;
                     }
                     let _ = set_session_status(&state_for_stream, &sid_for_stream, st, None).await;
                 }
                 AgentStreamEvent::Notice { level, text } => {
-                    flush_buffers(&state_for_stream, &sid_for_stream, &mut think_buf, &mut text_buf)
+                    flush_buffers(&state_for_stream, &sid_for_stream, &mut think_buf, &mut text_buf, turn_start)
                         .await;
                     let _ = append_and_emit(
                         &state_for_stream,
@@ -492,7 +507,7 @@ pub async fn start_turn(
                     .await;
                 }
                 AgentStreamEvent::Error(err) => {
-                    flush_buffers(&state_for_stream, &sid_for_stream, &mut think_buf, &mut text_buf)
+                    flush_buffers(&state_for_stream, &sid_for_stream, &mut think_buf, &mut text_buf, turn_start)
                         .await;
                     final_status = SessionStatus::Error;
                     let _ = append_and_emit(
@@ -506,12 +521,12 @@ pub async fn start_turn(
                     .await;
                 }
                 AgentStreamEvent::Finished => {
-                    flush_buffers(&state_for_stream, &sid_for_stream, &mut think_buf, &mut text_buf)
+                    flush_buffers(&state_for_stream, &sid_for_stream, &mut think_buf, &mut text_buf, turn_start)
                         .await;
                 }
             }
         }
-        flush_buffers(&state_for_stream, &sid_for_stream, &mut think_buf, &mut text_buf).await;
+        flush_buffers(&state_for_stream, &sid_for_stream, &mut think_buf, &mut text_buf, turn_start).await;
         final_status
     });
 
@@ -731,11 +746,21 @@ pub async fn start_turn(
     Ok(())
 }
 
+/// `"offline"` when the daemon proxy was answered only by the local
+/// GGUF model during this turn, else `None` (no badge). Route name
+/// only; see AppState::offline_route_since.
+fn assistant_route(state: &AppState, turn_start: Instant) -> Option<String> {
+    state
+        .offline_route_since(turn_start)
+        .then(|| "offline".to_string())
+}
+
 async fn flush_buffers(
     state: &AppState,
     session_id: &str,
     think_buf: &mut String,
     text_buf: &mut String,
+    turn_start: Instant,
 ) {
     if !think_buf.trim().is_empty() {
         let t = std::mem::take(think_buf);
@@ -748,7 +773,10 @@ async fn flush_buffers(
         let _ = append_and_emit(
             state,
             session_id,
-            CanonicalEventKind::AssistantMessage { text: t },
+            CanonicalEventKind::AssistantMessage {
+                text: t,
+                route: assistant_route(state, turn_start),
+            },
         )
         .await;
     } else {
@@ -1083,6 +1111,18 @@ pub async fn build_agent_request(
             }),
         None => None,
     };
+    // Offline-only: a model the session picked earlier (cloud combo,
+    // another OpenCode provider, ...) must not bypass the local GGUF
+    // route. The persisted session model is left untouched so it
+    // comes back when offline mode is switched off.
+    let secrets_snapshot = state.secrets_snapshot().await;
+    let mode = crate::offline::routing_mode(&secrets_snapshot);
+    let offline_model = secrets_snapshot
+        .get(crate::offline::KEY_OFFLINE_MODEL)
+        .cloned()
+        .unwrap_or_default();
+    let model = crate::state::offline_turn_model(&session.agent_kind, &mode, &offline_model)
+        .unwrap_or_else(|| session.model.clone());
     AgentTurnRequest {
         session_id: session.id.clone(),
         project_id: session.project_id.clone(),
@@ -1090,7 +1130,7 @@ pub async fn build_agent_request(
         project_root: PathBuf::from(&project.root_path),
         prompt,
         provider: session.provider.clone(),
-        model: session.model.clone(),
+        model,
         command: session.command.clone(),
         system_preamble: board_preamble,
         secrets,
@@ -1107,9 +1147,13 @@ pub async fn build_agent_request(
 }
 
 /// AGY's ACP server only advertises its built-in Gemini labels; with the
-/// 9router preset on, every label is rewritten to the combo by the daemon
-/// proxy, so the picker shows the combo as the selected model instead of
-/// a Gemini label that will never actually run.
+/// 9router preset driving AGY, every label is rewritten to the
+/// AGY-effective model by the daemon proxy, so the picker shows that
+/// model instead of a Gemini label that will never actually run.
+/// Built-in source: leave AGY's own advertised model list untouched,
+/// so the picker shows the real AGY models. The relabel is cosmetic
+/// either way — routing is decided by env/settings/proxy rewrite,
+/// never by what the picker displays (see nine_router::agy_picker_label).
 async fn relabel_agy_model_option(state: &AppState, session: &Session, info: &mut AcpSessionInfo) {
     if session.agent_kind != AgentKind::AgyCli {
         return;
@@ -1117,16 +1161,17 @@ async fn relabel_agy_model_option(state: &AppState, session: &Session, info: &mu
     let Ok(Some(preset)) = state.effective_nine_router_preset().await else {
         return;
     };
-    if !preset.is_active() || preset.model.trim().is_empty() {
+    let offline_mode = crate::offline::routing_mode(&state.secrets_snapshot().await) == "offline";
+    let Some(label) = crate::nine_router::agy_picker_label(&preset, offline_mode) else {
         return;
-    }
+    };
     for opt in info.config_options.iter_mut() {
         if opt.id == "model" || opt.category == "model" {
             let current = opt.current_value.clone();
             opt.options = vec![saisoe_agents::acp::AcpOptionChoice {
                 value: current,
-                name: format!("9router ({})", preset.model.trim()),
-                description: "Preset combo via daemon proxy; AGY label rewritten".into(),
+                name: label.clone(),
+                description: "Preset model via daemon proxy; AGY label rewritten".into(),
                 group: String::new(),
             }];
         }
@@ -1179,7 +1224,13 @@ pub async fn probe_acp_options(state: &AppState, session_id: &str) -> Result<Acp
         .find(|o| o.id == "model" || o.category == "model")
     {
         let current = model_opt.current_value.trim();
-        if !current.is_empty() && session.model != current {
+        // Built-in AGY wins over offline routing, so its reported
+        // built-in label is real and may persist as session model.
+        let secrets_now = state.secrets_snapshot().await;
+        let offline_mode = crate::offline::routing_mode(&secrets_now) == "offline"
+            && !(session.agent_kind == AgentKind::AgyCli
+                && crate::nine_router::agy_builtin_from_secrets(&secrets_now));
+        if !offline_mode && !current.is_empty() && session.model != current {
             let _ = state
                 .db
                 .update_session_model(session.id.clone(), None, current.to_string())
@@ -1199,6 +1250,30 @@ pub async fn set_acp_option(
     config_id: &str,
     value: &str,
 ) -> Result<AcpSessionInfo> {
+    // Offline-only: OpenCode's provider/model prefix chooses the
+    // endpoint, so picking another provider would bypass the local
+    // GGUF route. AGY labels are rewritten by the proxy and stay
+    // allowed. Turn-time override (build_agent_request) is the second
+    // line of defence.
+    if config_id == "model" {
+        let secrets = state.secrets_snapshot().await;
+        if crate::offline::routing_mode(&secrets) == "offline" {
+            if let Ok(Some(session)) = state.db.get_session(session_id.to_string()).await {
+                if session.agent_kind == AgentKind::OpenCodeAcp {
+                    let offline_model = secrets
+                        .get(crate::offline::KEY_OFFLINE_MODEL)
+                        .cloned()
+                        .unwrap_or_default();
+                    let expected = format!("nine-router/{offline_model}");
+                    if value.trim() != expected {
+                        return Err(anyhow!(
+                            "Offline mode is on: OpenCode is locked to the local model ({expected}). Switch routing mode in Settings -> Models to pick another model."
+                        ));
+                    }
+                }
+            }
+        }
+    }
     let mut info = match state.acp.set_option(session_id, config_id, value).await {
         Ok(i) => i,
         Err(_) => {

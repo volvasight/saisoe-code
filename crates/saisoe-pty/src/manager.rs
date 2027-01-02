@@ -191,7 +191,14 @@ impl PtyManager {
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
         for (k, v) in env {
-            command.env(k, v);
+            // Empty value = explicitly remove from the child env
+            // (e.g. built-in AGY clearing the preset Gemini
+            // endpoint/key so its own login wins).
+            if v.is_empty() {
+                command.env_remove(k);
+            } else {
+                command.env(k, v);
+            }
         }
 
         command.stdin(Stdio::null());

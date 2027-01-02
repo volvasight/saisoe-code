@@ -3,11 +3,11 @@ use saisoe_core::{AgentKind, ApprovalItem, CanonicalEvent, DbHandle, HandoffPack
 use saisoe_pty::PtyManager;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot, watch, OwnedMutexGuard, RwLock};
 
 /// Every saved provider setting the daemon accepts from Settings / the vault.
@@ -26,6 +26,10 @@ pub const KNOWN_SECRET_KEYS: &[&str] = &[
     crate::nine_router::KEY_BASE_URL,
     crate::nine_router::KEY_API_KEY,
     crate::nine_router::KEY_MODEL,
+    // AGY model source + AGY-specific 9router model (non-secret,
+    // daemon-only: in no engine/terminal key list below).
+    crate::nine_router::KEY_AGY_SOURCE,
+    crate::nine_router::KEY_AGY_MODEL,
     // NVIDIA NIM backup keys/model. Daemon-only: never handed to an engine
     // or terminal environment (see TERMINAL_SECRET_KEYS).
     crate::nvidia_proxy::KEY_NVIDIA_API_KEYS,
@@ -47,6 +51,7 @@ pub const KNOWN_SECRET_KEYS: &[&str] = &[
     crate::offline::KEY_OFFLINE_ACTIVE,
     crate::offline::KEY_OFFLINE_MODEL,
     crate::offline::KEY_OFFLINE_MODE,
+    crate::offline::KEY_OFFLINE_CTX,
 ];
 
 /// Saved settings the user's own terminal may see: everything except the
@@ -178,6 +183,87 @@ pub enum WsBroadcast {
     },
 }
 
+/// True only when the window holds at least one answer and every
+/// answer came from the offline GGUF model. Pure for tests.
+pub fn route_window_is_offline<'a>(routes: impl Iterator<Item = &'a str>) -> bool {
+    let mut saw_offline = false;
+    for route in routes {
+        if route != "offline" {
+            return false;
+        }
+        saw_offline = true;
+    }
+    saw_offline
+}
+
+/// Model a turn must request in offline-only mode, whatever model the
+/// session picked earlier (a persisted cloud/other-provider model must
+/// not bypass the local GGUF route — OpenCode especially, where the
+/// `provider/model` prefix chooses the endpoint). `None` = keep the
+/// session model (not offline mode, or AGY whose Gemini label the
+/// proxy rewrites to the offline model anyway).
+pub fn offline_turn_model(kind: &AgentKind, mode: &str, offline_model: &str) -> Option<String> {
+    if mode != "offline" {
+        return None;
+    }
+    match kind {
+        AgentKind::OpenCodeAcp => Some(format!("nine-router/{offline_model}")),
+        AgentKind::ClaudeBridge | AgentKind::CodexCli => Some(offline_model.to_string()),
+        _ => None,
+    }
+}
+
+/// The preset engines should use, from saved settings. Offline-only
+/// always yields the offline preset — even with no model picked yet —
+/// so engines fail closed at the daemon proxy instead of silently
+/// pointing back at the saved 9router/cloud preset. Pure for tests;
+/// `offline_key` is the per-install key (never logged).
+pub fn effective_preset_from_secrets(
+    secrets: &HashMap<String, String>,
+    daemon_url: &str,
+    offline_key: &str,
+) -> Result<Option<crate::nine_router::NineRouterPreset>, String> {
+    let mode = crate::offline::routing_mode(secrets);
+    let offline_model = secrets
+        .get(crate::offline::KEY_OFFLINE_MODEL)
+        .cloned()
+        .unwrap_or_default();
+    if mode == "offline" {
+        let proxy = format!("{}/proxy", daemon_url.trim_end_matches('/'));
+        return Ok(Some(crate::nine_router::NineRouterPreset {
+            root: format!("http://127.0.0.1:{}", crate::offline::OFFLINE_PORT),
+            api_key: offline_key.to_string(),
+            model: offline_model.clone(),
+            proxy_root: Some(proxy.clone()),
+            agy_proxy_root: Some(proxy),
+            // AGY in offline routing uses the GGUF model — unless
+            // its source is built-in, which wins for AGY only (the
+            // other engines stay offline; see nine_router::agy_builtin).
+            agy_model: offline_model,
+            agy_builtin: crate::nine_router::agy_builtin_from_secrets(secrets),
+        }));
+    }
+    let mut preset = crate::nine_router::preset_from_secrets(secrets)?;
+    if let Some(p) = preset.as_mut() {
+        if p.is_active() {
+            let proxy = format!("{}/proxy", daemon_url.trim_end_matches('/'));
+            // AGY always uses the proxy too: its ACP server only knows
+            // built-in Gemini labels, the proxy rewrites them to the
+            // preset combo (see nine_router::agy_proxy_root).
+            p.agy_proxy_root = Some(proxy.clone());
+            if crate::nvidia_proxy::nvidia_from_secrets(secrets).is_some_and(|n| n.is_active())
+                || mode.starts_with("combo")
+            {
+                // Combo routing lives in the daemon proxy: engines
+                // always talk to the proxy, which tries 9router and
+                // the offline GGUF server in the chosen order.
+                p.proxy_root = Some(proxy);
+            }
+        }
+    }
+    Ok(preset)
+}
+
 struct ActiveTurn {
     id: u64,
     cancel: watch::Sender<bool>,
@@ -303,6 +389,15 @@ pub struct AppState {
     pub browser: Arc<crate::browser::BrowserHub>,
     pub nine_router_service: Arc<crate::nine_router_service::NineRouterService>,
     pub offline_service: Arc<crate::offline::OfflineService>,
+    /// Which upstream answered recent proxy requests (`"offline"` |
+    /// `"nine"` | `"nvidia"`), newest last. Route names only — never
+    /// keys, bodies, or chat content. Lets a chat turn badge answers
+    /// that really came from the local GGUF model.
+    pub proxy_routes: Arc<Mutex<VecDeque<(Instant, &'static str)>>>,
+    /// Bounded rotating AGY browser diagnostics (declared tool
+    /// names, functionCall presence, saisoe-ctl token presence —
+    /// never chat content or secret values). See `agy_diag`.
+    pub agy_diag: Arc<crate::agy_diag::AgyDiagLog>,
 }
 
 impl AppState {
@@ -348,7 +443,7 @@ impl AppState {
             db,
             pty,
             auth,
-            data_dir,
+            data_dir: data_dir.clone(),
             prefix_dir,
             web_dir,
             target_pkg,
@@ -367,11 +462,35 @@ impl AppState {
             browser: Arc::new(crate::browser::BrowserHub::default()),
             nine_router_service: Arc::new(crate::nine_router_service::NineRouterService::new()),
             offline_service: Arc::new(crate::offline::OfflineService::new()),
+            proxy_routes: Arc::new(Mutex::new(VecDeque::new())),
+            agy_diag: Arc::new(crate::agy_diag::AgyDiagLog::new(Some(
+                data_dir.join("agy-diagnostics.jsonl"),
+            ))),
         }
     }
 
     pub fn emit(&self, msg: WsBroadcast) {
         let _ = self.event_tx.send(msg);
+    }
+
+    /// Records that the daemon proxy was answered by `route`
+    /// (`"offline"` | `"nine"` | `"nvidia"`). Route name only.
+    pub fn record_proxy_route(&self, route: &'static str) {
+        let mut log = self.proxy_routes.lock().unwrap();
+        log.push_back((Instant::now(), route));
+        while log.len() > 256 {
+            log.pop_front();
+        }
+    }
+
+    /// True when every proxy answer since `since` came from the offline
+    /// GGUF model (and at least one did). Mixed or unattributed windows
+    /// return false so the UI never badges a cloud answer as offline;
+    /// concurrent sessions sharing the proxy can therefore lose the
+    /// badge, never gain a false one.
+    pub fn offline_route_since(&self, since: Instant) -> bool {
+        let log = self.proxy_routes.lock().unwrap();
+        route_window_is_offline(log.iter().filter(|(t, _)| *t >= since).map(|(_, r)| *r))
     }
 
     pub async fn secrets_snapshot(&self) -> HashMap<String, String> {
@@ -403,45 +522,15 @@ impl AppState {
     pub async fn effective_nine_router_preset(
         &self,
     ) -> Result<Option<crate::nine_router::NineRouterPreset>, String> {
-        let secrets = self.secrets_snapshot().await;
         // Offline GGUF preset wins while active: engines point at the
         // local llama-server through the daemon proxy (Anthropic/Gemini
         // translation included); the saved 9router preset is untouched
-        // and comes back when offline is switched off.
-        let mode = crate::offline::routing_mode(&secrets);
-        let offline_model = secrets
-            .get(crate::offline::KEY_OFFLINE_MODEL)
-            .cloned()
-            .unwrap_or_default();
-        if mode == "offline" && !offline_model.is_empty() {
-            let proxy = format!("{}/proxy", self.daemon_url.trim_end_matches('/'));
-            return Ok(Some(crate::nine_router::NineRouterPreset {
-                root: format!("http://127.0.0.1:{}", crate::offline::OFFLINE_PORT),
-                api_key: "offline".into(),
-                model: offline_model,
-                proxy_root: Some(proxy.clone()),
-                agy_proxy_root: Some(proxy),
-            }));
-        }
-        let mut preset = crate::nine_router::preset_from_secrets(&secrets)?;
-        if let Some(p) = preset.as_mut() {
-            if p.is_active() {
-                let proxy = format!("{}/proxy", self.daemon_url.trim_end_matches('/'));
-                // AGY always uses the proxy too: its ACP server only knows
-                // built-in Gemini labels, the proxy rewrites them to the
-                // preset combo (see nine_router::agy_proxy_root).
-                p.agy_proxy_root = Some(proxy.clone());
-                if crate::nvidia_proxy::nvidia_from_secrets(&secrets).is_some_and(|n| n.is_active())
-                    || mode.starts_with("combo")
-                {
-                    // Combo routing lives in the daemon proxy: engines
-                    // always talk to the proxy, which tries 9router and
-                    // the offline GGUF server in the chosen order.
-                    p.proxy_root = Some(proxy);
-                }
-            }
-        }
-        Ok(preset)
+        // and comes back when offline is switched off. Offline-only
+        // fails closed even without a model (see
+        // effective_preset_from_secrets).
+        let secrets = self.secrets_snapshot().await;
+        let offline_key = crate::offline::api_key(&self.prefix_dir).unwrap_or_default();
+        effective_preset_from_secrets(&secrets, &self.daemon_url, &offline_key)
     }
 
     /// Saved settings for a turn: all of them when the daemon calls the provider itself,
@@ -449,12 +538,31 @@ impl AppState {
     pub async fn secrets_for_turn(&self, kind: &AgentKind) -> HashMap<String, String> {
         let mut secrets = self.secrets_snapshot().await;
         if *kind != AgentKind::DirectLlm {
+            let agy_builtin = *kind == AgentKind::AgyCli
+                && crate::nine_router::agy_builtin_from_secrets(&secrets);
             let keys = engine_secret_keys(kind);
             secrets.retain(|k, _| keys.contains(&k.as_str()));
+            // Built-in AGY runs on its own login: do not hand it the
+            // saved Gemini key either (the saved value stays for
+            // Direct LLM; it is only withheld from this process).
+            if agy_builtin {
+                secrets.remove("GEMINI_API_KEY");
+            }
         } else {
+            // AGY source/model are daemon routing settings, not
+            // provider credentials for Direct API.
+            secrets.remove(crate::nine_router::KEY_AGY_SOURCE);
+            secrets.remove(crate::nine_router::KEY_AGY_MODEL);
             // Connector tokens belong in session env, not provider calls.
             secrets.remove(crate::connectors::KEY_GITHUB_TOKEN);
             secrets.remove(crate::connectors::KEY_CLOUDFLARE_TOKEN);
+            // Direct API follows the routing mode through the daemon
+            // proxy; it needs the per-install offline key to authorize
+            // there when no 9router preset exists. Daemon-only: this
+            // branch is DirectLlm, never an engine/terminal env.
+            if let Ok(key) = crate::offline::api_key(&self.prefix_dir) {
+                secrets.insert(crate::offline::KEY_OFFLINE_API_KEY.into(), key);
+            }
             if let Some(keys) = secrets.get_mut(crate::nvidia_proxy::KEY_NVIDIA_API_KEYS) {
                 // Direct API only needs to know the NVIDIA backup is configured
                 // so it can route through the daemon proxy; the keys themselves
@@ -475,6 +583,8 @@ impl AppState {
             let configured = !val.is_empty();
             let hint = if !configured
                 || *key == crate::nvidia_proxy::KEY_NVIDIA_API_KEYS
+                || *key == crate::nine_router::KEY_AGY_SOURCE
+                || *key == crate::nine_router::KEY_AGY_MODEL
                 || key.starts_with("CONNECTOR_")
             {
                 // Never hint any part of the NVIDIA key list.
@@ -662,6 +772,21 @@ impl AppState {
                     }
                 }
             }
+            // Built-in AGY must not inherit the preset endpoint/key
+            // even when no preset exists at all (derived_env above
+            // only runs with one). Empty value = remove from the
+            // child environment (ACP/PTY spawns honour it). Applies
+            // at process spawn, so a running AGY session keeps its
+            // old source until a new session starts.
+            if *kind == AgentKind::AgyCli && crate::nine_router::agy_builtin_from_secrets(&secrets)
+            {
+                for k in ["GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY"] {
+                    match env.iter_mut().find(|(ek, _)| ek == k) {
+                        Some(slot) => slot.1 = String::new(),
+                        None => env.push((k.to_string(), String::new())),
+                    }
+                }
+            }
         }
         env
     }
@@ -720,5 +845,166 @@ pub fn default_codex_sandbox_for_profile(
         "ask" => "read-only",
         "full_auto" => "danger-full-access",
         _ => "workspace-write",
+    }
+}
+
+#[cfg(test)]
+mod offline_routing_tests {
+    use super::*;
+
+    fn secrets(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn offline_preset_wins_over_saved_nine_router_for_every_engine() {
+        let s = secrets(&[
+            (crate::offline::KEY_OFFLINE_MODE, "offline"),
+            (crate::offline::KEY_OFFLINE_MODEL, "qwen.gguf"),
+            (crate::nine_router::KEY_BASE_URL, "http://127.0.0.1:20128"),
+            (crate::nine_router::KEY_API_KEY, "nine-key"),
+            (crate::nine_router::KEY_MODEL, "Buddy"),
+        ]);
+        let p = effective_preset_from_secrets(&s, "http://127.0.0.1:45207", "random-key")
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.root, "http://127.0.0.1:18080");
+        assert_eq!(p.effective_root(), "http://127.0.0.1:45207/proxy");
+        assert_eq!(p.openai_base_url(), "http://127.0.0.1:45207/proxy/v1");
+        assert_eq!(
+            p.agy_proxy_root.as_deref(),
+            Some("http://127.0.0.1:45207/proxy")
+        );
+        assert_eq!(p.model, "qwen.gguf");
+        assert_eq!(p.api_key, "random-key");
+        assert!(p.is_active());
+    }
+
+    #[test]
+    fn offline_without_model_fails_closed_not_back_to_cloud() {
+        // Mode offline but no model picked (e.g. settings edited
+        // directly): engines must still not point at 9router/cloud.
+        let s = secrets(&[
+            (crate::offline::KEY_OFFLINE_MODE, "offline"),
+            (crate::nine_router::KEY_BASE_URL, "http://127.0.0.1:20128"),
+            (crate::nine_router::KEY_API_KEY, "nine-key"),
+            (crate::nine_router::KEY_MODEL, "Buddy"),
+        ]);
+        let p = effective_preset_from_secrets(&s, "http://127.0.0.1:45207", "random-key")
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.effective_root(), "http://127.0.0.1:45207/proxy");
+        assert_eq!(p.model, "");
+        assert_ne!(p.root, "http://127.0.0.1:20128");
+    }
+
+    #[test]
+    fn nine_and_combo_presets_unchanged() {
+        let base = [
+            (crate::nine_router::KEY_BASE_URL, "http://127.0.0.1:20128"),
+            (crate::nine_router::KEY_API_KEY, "nine-key"),
+            (crate::nine_router::KEY_MODEL, "Buddy"),
+            (crate::offline::KEY_OFFLINE_MODEL, "qwen.gguf"),
+        ];
+        let p = effective_preset_from_secrets(&secrets(&base), "http://127.0.0.1:45207", "k")
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.effective_root(), "http://127.0.0.1:20128");
+        assert_eq!(p.model, "Buddy");
+
+        let mut combo = secrets(&base);
+        combo.insert(crate::offline::KEY_OFFLINE_MODE.into(), "combo".into());
+        let p = effective_preset_from_secrets(&combo, "http://127.0.0.1:45207", "k")
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.effective_root(), "http://127.0.0.1:45207/proxy");
+        assert_eq!(p.model, "Buddy");
+    }
+
+    #[test]
+    fn offline_turn_model_overrides_persisted_cloud_models() {
+        assert_eq!(
+            offline_turn_model(&AgentKind::OpenCodeAcp, "offline", "qwen.gguf").as_deref(),
+            Some("nine-router/qwen.gguf")
+        );
+        assert_eq!(
+            offline_turn_model(&AgentKind::ClaudeBridge, "offline", "qwen.gguf").as_deref(),
+            Some("qwen.gguf")
+        );
+        assert_eq!(
+            offline_turn_model(&AgentKind::CodexCli, "offline", "qwen.gguf").as_deref(),
+            Some("qwen.gguf")
+        );
+        // AGY label is rewritten by the proxy; other modes keep session model.
+        assert!(offline_turn_model(&AgentKind::AgyCli, "offline", "qwen.gguf").is_none());
+        assert!(offline_turn_model(&AgentKind::OpenCodeAcp, "nine", "qwen.gguf").is_none());
+        assert!(offline_turn_model(&AgentKind::OpenCodeAcp, "combo", "qwen.gguf").is_none());
+    }
+
+    #[test]
+    fn route_window_badges_only_pure_offline() {
+        assert!(!route_window_is_offline([].into_iter()));
+        assert!(route_window_is_offline(["offline"].into_iter()));
+        assert!(route_window_is_offline(["offline", "offline"].into_iter()));
+        assert!(!route_window_is_offline(["nine"].into_iter()));
+        assert!(!route_window_is_offline(["offline", "nine"].into_iter()));
+        assert!(!route_window_is_offline(["nvidia", "offline"].into_iter()));
+    }
+    #[test]
+    fn builtin_agy_wins_over_offline_routing_for_agy_only() {
+        // Routing offline + AGY source built-in: AGY uses its own
+        // login (env cleared, no proxy), every other engine stays
+        // pinned to the local GGUF model.
+        let s = secrets(&[
+            (crate::offline::KEY_OFFLINE_MODE, "offline"),
+            (crate::offline::KEY_OFFLINE_MODEL, "qwen.gguf"),
+            (crate::nine_router::KEY_BASE_URL, "http://127.0.0.1:20128"),
+            (crate::nine_router::KEY_API_KEY, "nine-key"),
+            (crate::nine_router::KEY_MODEL, "Buddy"),
+            (crate::nine_router::KEY_AGY_SOURCE, "builtin"),
+        ]);
+        let p = effective_preset_from_secrets(&s, "http://127.0.0.1:45207", "random-key")
+            .unwrap()
+            .unwrap();
+        assert!(p.agy_builtin);
+        assert_eq!(p.model, "qwen.gguf");
+        let agy = crate::nine_router::derived_env(&AgentKind::AgyCli, &p);
+        assert!(agy.contains(&("GOOGLE_GEMINI_BASE_URL".into(), String::new())));
+        assert!(agy.contains(&("GEMINI_API_KEY".into(), String::new())));
+        assert!(!agy
+            .iter()
+            .any(|(_, v)| v.contains("45207") || v == "random-key"));
+        let claude = crate::nine_router::derived_env(&AgentKind::ClaudeBridge, &p);
+        assert!(claude.contains(&("ANTHROPIC_MODEL".into(), "qwen.gguf".into())));
+        assert!(claude.contains(&(
+            "ANTHROPIC_BASE_URL".into(),
+            "http://127.0.0.1:45207/proxy".into()
+        )));
+    }
+
+    #[test]
+    fn combo_routing_keeps_agy_specific_model_separate() {
+        let s = secrets(&[
+            (crate::offline::KEY_OFFLINE_MODE, "combo"),
+            (crate::offline::KEY_OFFLINE_MODEL, "qwen.gguf"),
+            (crate::nine_router::KEY_BASE_URL, "http://127.0.0.1:20128"),
+            (crate::nine_router::KEY_API_KEY, "nine-key"),
+            (crate::nine_router::KEY_MODEL, "Buddy"),
+            (crate::nine_router::KEY_AGY_MODEL, "AgyCombo"),
+        ]);
+        let p = effective_preset_from_secrets(&s, "http://127.0.0.1:45207", "k")
+            .unwrap()
+            .unwrap();
+        assert!(!p.agy_builtin);
+        assert_eq!(p.model, "Buddy");
+        assert_eq!(p.agy_effective_model(), "AgyCombo");
+        assert_eq!(p.effective_root(), "http://127.0.0.1:45207/proxy");
+        assert_eq!(
+            p.agy_proxy_root.as_deref(),
+            Some("http://127.0.0.1:45207/proxy")
+        );
     }
 }

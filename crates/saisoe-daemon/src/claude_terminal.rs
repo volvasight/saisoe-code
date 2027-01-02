@@ -279,6 +279,8 @@ fn events_from_line(
             .filter_map(|block| match block["type"].as_str()? {
                 "text" => Some(CanonicalEventKind::AssistantMessage {
                     text: text_of(block, "text"),
+                    // Terminal transcript: no proxy attribution for this line.
+                    route: None,
                 }),
                 "thinking" => Some(CanonicalEventKind::Thinking {
                     text: text_of(block, "thinking"),
@@ -295,7 +297,7 @@ fn events_from_line(
                 _ => None,
             })
             .filter(|event| {
-                !matches!(event, CanonicalEventKind::AssistantMessage { text }
+                !matches!(event, CanonicalEventKind::AssistantMessage { text, .. }
                     | CanonicalEventKind::Thinking { text } if text.trim().is_empty())
             })
             .collect(),

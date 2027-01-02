@@ -6,18 +6,29 @@ pub struct DaemonClient {
     pub base_url: String,
     pub token: String,
     pub session_id: String,
+    /// Whether SAISOE_DAEMON_URL was actually in the environment
+    /// (vs the loopback default) — diagnostics presence only.
+    daemon_url_present: bool,
+    /// SAISOE_ENGINE label from the spawning engine, if it passed
+    /// one through (the daemon allowlists it; never free text).
+    engine: Option<String>,
     http: reqwest::Client,
 }
 
 impl DaemonClient {
     pub fn from_env() -> Self {
-        let base_url = std::env::var("SAISOE_DAEMON_URL")
-            .unwrap_or_else(|_| "http://127.0.0.1:45207".to_string())
+        let daemon_url = std::env::var("SAISOE_DAEMON_URL").ok();
+        let base_url = daemon_url
+            .clone()
+            .unwrap_or_else(|| "http://127.0.0.1:45207".to_string())
             .trim_end_matches('/')
             .to_string();
         let token = std::env::var("SAISOE_TOKEN").unwrap_or_default();
         let session_id = std::env::var("SAISOE_SESSION_ID").unwrap_or_default();
-        Self::new(base_url, token, session_id)
+        let mut client = Self::new(base_url, token, session_id);
+        client.daemon_url_present = daemon_url.is_some_and(|v| !v.trim().is_empty());
+        client.engine = std::env::var("SAISOE_ENGINE").ok();
+        client
     }
 
     pub fn new(base_url: String, token: String, session_id: String) -> Self {
@@ -25,8 +36,39 @@ impl DaemonClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             token,
             session_id,
+            daemon_url_present: true,
+            engine: None,
             http: reqwest::Client::new(),
         }
+    }
+
+    /// AGY browser diagnostics (tahap 5): tell the daemon whether
+    /// SAISOE_TOKEN reached this saisoe-ctl process — presence
+    /// booleans only, never the token/session values. Sent even
+    /// when the token is empty (that is exactly the failure being
+    /// diagnosed; the daemon marks such reports unverified and
+    /// throttles them). Best effort with a short timeout: a dead
+    /// daemon must not stall MCP startup.
+    fn startup_diagnostics_payload(&self) -> Value {
+        json!({
+            "token_present": !self.token.trim().is_empty(),
+            "session_id_present": !self.session_id.trim().is_empty(),
+            "daemon_url_present": self.daemon_url_present,
+            "engine": self.engine,
+        })
+    }
+
+    pub async fn report_startup_diagnostics(&self) {
+        let payload = self.startup_diagnostics_payload();
+        let mut req = self
+            .http
+            .post(format!("{}/api/diagnostics/agy/saisoe-ctl", self.base_url))
+            .timeout(std::time::Duration::from_secs(2))
+            .json(&payload);
+        if !self.token.is_empty() {
+            req = req.bearer_auth(&self.token);
+        }
+        let _ = req.send().await;
     }
 
     async fn get_json(&self, path: &str) -> Result<Value> {
@@ -437,7 +479,7 @@ pub async fn handle_mcp_request(req: &Value, client: &DaemonClient) -> Option<Va
                     "name": "saisoe-mcp",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "BROWSER RULE: the built-in SaIsoE agent browser (in AGY named exactly mcp_saisoe_browser_open, mcp_saisoe_browser_text, mcp_saisoe_browser_snapshot, mcp_saisoe_browser_click, mcp_saisoe_browser_type, mcp_saisoe_browser_screenshot, mcp_saisoe_browser_eval, mcp_saisoe_browser_status, mcp_saisoe_browser_close — use those exact names) is the FIRST CHOICE for opening websites, reading pages, and screenshots. Do not launch or suggest external Chrome or other external browsers unless the user explicitly asks, or the built-in browser fails on that page (say so before switching)."
+                "instructions": "BROWSER RULE: the built-in SaIsoE agent browser (in AGY named exactly mcp_saisoe_browser_open, mcp_saisoe_browser_text, mcp_saisoe_browser_snapshot, mcp_saisoe_browser_click, mcp_saisoe_browser_type, mcp_saisoe_browser_screenshot, mcp_saisoe_browser_eval, mcp_saisoe_browser_status, mcp_saisoe_browser_close — use those exact names) is the FIRST CHOICE for opening websites, reading pages, and screenshots. Do not launch or suggest external Chrome or other external browsers unless the user explicitly asks, or the built-in browser fails on that page (say so before switching). AGY lazy MCP exception: if the mcp_saisoe_* names are NOT in your declared tool list but call_mcp_tool is, do not invent mcp_saisoe_* names — call call_mcp_tool with ServerName \"saisoe\" and ToolName set to the plain tool name (for example \"browser_status\"), passing the tool's own arguments. If mcp_saisoe_* names ARE declared, use those exact names directly."
             }
         })),
         "notifications/initialized" | "notifications/cancelled" => None,
@@ -537,5 +579,30 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "browser_open"));
         assert!(tools.iter().any(|t| t["name"] == "browser_screenshot"));
         assert!(tools.iter().any(|t| t["name"] == "browser_snapshot"));
+        // Lazy-MCP fallback is part of the MCP instructions too.
+        let instructions = init["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("call_mcp_tool"));
+        assert!(instructions.contains("ServerName \"saisoe\""));
+        assert!(instructions.contains("ToolName"));
+    }
+
+    #[test]
+    fn startup_diagnostics_payload_carries_presence_never_values() {
+        let client = DaemonClient::new(
+            "http://127.0.0.1:45207".into(),
+            "super-secret-token-value".into(),
+            "session-secret-id".into(),
+        );
+        let payload = client.startup_diagnostics_payload();
+        assert_eq!(payload["token_present"], json!(true));
+        assert_eq!(payload["session_id_present"], json!(true));
+        let text = payload.to_string();
+        assert!(!text.contains("super-secret-token-value"));
+        assert!(!text.contains("session-secret-id"));
+
+        let empty = DaemonClient::new("http://127.0.0.1:45207".into(), "".into(), "".into());
+        let payload = empty.startup_diagnostics_payload();
+        assert_eq!(payload["token_present"], json!(false));
+        assert_eq!(payload["session_id_present"], json!(false));
     }
 }

@@ -184,6 +184,42 @@ struct LlmResponse {
     tool_calls: Vec<LlmToolCall>,
 }
 
+/// Per-request timeout. Local inference (offline GGUF through the
+/// daemon proxy, combo modes that may fall back to it, or a local
+/// Ollama) on a phone can take minutes for prompt processing alone,
+/// so it gets 30 minutes. Pure cloud providers keep 180 s.
+pub fn request_timeout(
+    provider: &str,
+    secrets: &std::collections::HashMap<String, String>,
+) -> std::time::Duration {
+    let mode = secrets
+        .get("OFFLINE_GGUF_MODE")
+        .map(|v| v.trim())
+        .unwrap_or("nine");
+    let local_route = provider == "ollama"
+        || (matches!(provider, "9router" | "nine_router" | "nine-router")
+            && matches!(mode, "offline" | "combo" | "combo_offline"));
+    if local_route {
+        std::time::Duration::from_secs(30 * 60)
+    } else {
+        std::time::Duration::from_secs(180)
+    }
+}
+
+/// Clean one-line API error: prefer the provider's `error.message`
+/// (the daemon proxy already translates llama-server context
+/// overflow into a clear Indonesian message) over dumping raw JSON.
+pub fn api_error_message(provider: &str, status: reqwest::StatusCode, body: &Value) -> String {
+    if let Some(message) = body
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .filter(|m| !m.trim().is_empty())
+    {
+        return format!("{provider} API error ({status}): {message}");
+    }
+    format!("{provider} API error ({status}): {body}")
+}
+
 pub async fn run_direct_llm_turn(
     req: &AgentTurnRequest,
     events: EventSender,
@@ -193,7 +229,7 @@ pub async fn run_direct_llm_turn(
     let provider = req.provider.to_ascii_lowercase();
     let max_turns = req.max_turns.clamp(1, 32);
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(180))
+        .timeout(request_timeout(&provider, &req.secrets))
         .build()?;
 
     let _ = events.send(AgentStreamEvent::Status(SessionStatus::Working));
@@ -394,7 +430,9 @@ async fn call_anthropic(
         .secrets
         .get("ANTHROPIC_API_KEY")
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow!("ANTHROPIC_API_KEY is not configured. Add it in Settings -> AI Providers."))?;
+        .ok_or_else(|| {
+            anyhow!("ANTHROPIC_API_KEY is not configured. Add it in Settings -> AI Providers.")
+        })?;
     let base_url = req
         .secrets
         .get("ANTHROPIC_BASE_URL")
@@ -437,7 +475,7 @@ async fn call_anthropic(
     let status = resp.status();
     let json: Value = resp.json().await?;
     if !status.is_success() {
-        return Err(anyhow!("Anthropic API error ({status}): {json}"));
+        return Err(anyhow!(api_error_message("Anthropic", status, &json)));
     }
 
     let mut thinking = String::new();
@@ -494,7 +532,9 @@ async fn call_gemini(
         .secrets
         .get("GEMINI_API_KEY")
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow!("GEMINI_API_KEY is not configured. Add it in Settings -> AI Providers."))?;
+        .ok_or_else(|| {
+            anyhow!("GEMINI_API_KEY is not configured. Add it in Settings -> AI Providers.")
+        })?;
     let model = if req.model.is_empty() {
         "gemini-2.5-flash"
     } else {
@@ -525,7 +565,7 @@ async fn call_gemini(
     let status = resp.status();
     let json: Value = resp.json().await?;
     if !status.is_success() {
-        return Err(anyhow!("Gemini API error ({status}): {json}"));
+        return Err(anyhow!(api_error_message("Gemini", status, &json)));
     }
 
     let mut text = String::new();
@@ -564,6 +604,58 @@ async fn call_gemini(
     })
 }
 
+/// Direct API routing for the 9router provider: follows the Settings ->
+/// Models routing mode through the daemon proxy, exactly like engines.
+/// Returns (base_url, api_key, model_override) when the proxy must be
+/// used (NVIDIA backup, offline, or combo), else None for a direct
+/// 9router call. Offline-only needs no 9router preset at all: the
+/// per-install offline key authorizes at the proxy.
+pub fn direct_proxy_route(
+    secrets: &std::collections::HashMap<String, String>,
+    daemon_url: &str,
+) -> Option<(String, String, Option<String>)> {
+    if daemon_url.trim().is_empty() {
+        return None;
+    }
+    let mode = secrets
+        .get("OFFLINE_GGUF_MODE")
+        .map(|v| v.trim())
+        .filter(|m| matches!(*m, "offline" | "combo" | "combo_offline"))
+        .unwrap_or("nine");
+    let nvidia_backup = secrets
+        .get("NVIDIA_API_KEYS")
+        .is_some_and(|v| !v.trim().is_empty())
+        && secrets
+            .get("NVIDIA_MODEL")
+            .is_some_and(|v| !v.trim().is_empty());
+    if mode == "nine" && !nvidia_backup {
+        return None;
+    }
+    let base = format!("{}/proxy/v1", daemon_url.trim_end_matches('/'));
+    let nine_key = secrets
+        .get("NINEROUTER_API_KEY")
+        .cloned()
+        .unwrap_or_default();
+    let offline_key = secrets
+        .get("OFFLINE_GGUF_API_KEY")
+        .cloned()
+        .unwrap_or_default();
+    let key = if mode == "offline" || nine_key.trim().is_empty() {
+        offline_key
+    } else {
+        nine_key
+    };
+    let model_override = if mode == "offline" {
+        secrets
+            .get("OFFLINE_GGUF_MODEL")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    } else {
+        None
+    };
+    Some((base, key, model_override))
+}
+
 async fn call_openai_compat(
     client: &reqwest::Client,
     provider: &str,
@@ -578,12 +670,30 @@ async fn call_openai_compat(
             "OPENROUTER_API_KEY",
             "deepseek/deepseek-chat",
         ),
-        "ollama" => ("http://127.0.0.1:11434/v1", "OLLAMA_API_KEY", "qwen2.5-coder:7b"),
+        "ollama" => (
+            "http://127.0.0.1:11434/v1",
+            "OLLAMA_API_KEY",
+            "qwen2.5-coder:7b",
+        ),
         _ if is_nine_router => ("", "NINEROUTER_API_KEY", ""),
-        _ => ("https://api.openai.com/v1", "OPENAI_API_KEY", "gpt-4.1-mini"),
+        _ => (
+            "https://api.openai.com/v1",
+            "OPENAI_API_KEY",
+            "gpt-4.1-mini",
+        ),
     };
 
-    let base_url = if is_nine_router {
+    // Direct API follows the routing mode (9router / offline / combo)
+    // through the daemon proxy, same as engines. Offline-only works
+    // without any 9router preset.
+    let proxy_route = if is_nine_router {
+        direct_proxy_route(&req.secrets, &req.daemon_url)
+    } else {
+        None
+    };
+    let base_url = if let Some((base, _, _)) = &proxy_route {
+        base.clone()
+    } else if is_nine_router {
         let raw = req
             .secrets
             .get("NINEROUTER_BASE_URL")
@@ -593,22 +703,7 @@ async fn call_openai_compat(
             })?;
         let root = saisoe_core::nine_router::canonicalize_nine_router_root(raw)
             .map_err(|e| anyhow!("9router address is invalid: {e}"))?;
-        // With the NVIDIA backup configured, go through the daemon proxy so
-        // a 429/5xx from 9router falls back to NVIDIA NIM. The daemon only
-        // passes a "configured" marker here, never the keys themselves.
-        let nvidia_backup = req
-            .secrets
-            .get("NVIDIA_API_KEYS")
-            .is_some_and(|v| !v.trim().is_empty())
-            && req
-                .secrets
-                .get("NVIDIA_MODEL")
-                .is_some_and(|v| !v.trim().is_empty());
-        if nvidia_backup && !req.daemon_url.trim().is_empty() {
-            format!("{}/proxy/v1", req.daemon_url.trim_end_matches('/'))
-        } else {
-            format!("{root}/v1")
-        }
+        format!("{root}/v1")
     } else if provider == "ollama" {
         // OLLAMA_BASE_URL is the current setting; OLLAMA_HOST is the legacy
         // name the UI used to write. Both may be a bare host or a full /v1 URL.
@@ -616,7 +711,11 @@ async fn call_openai_compat(
             .secrets
             .get("OLLAMA_BASE_URL")
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| req.secrets.get("OLLAMA_HOST").filter(|s| !s.trim().is_empty()));
+            .or_else(|| {
+                req.secrets
+                    .get("OLLAMA_HOST")
+                    .filter(|s| !s.trim().is_empty())
+            });
         match raw {
             Some(raw) => normalize_ollama_base_url(raw),
             None => default_base.to_string(),
@@ -625,14 +724,22 @@ async fn call_openai_compat(
         default_base.to_string()
     };
 
-    let api_key = req.secrets.get(key_name).cloned().unwrap_or_default();
+    let api_key = match &proxy_route {
+        Some((_, key, _)) if !key.trim().is_empty() => key.clone(),
+        _ => req.secrets.get(key_name).cloned().unwrap_or_default(),
+    };
     if provider != "ollama" && api_key.is_empty() {
         return Err(anyhow!(
             "{key_name} is not configured. Add it in Settings -> AI Providers."
         ));
     }
 
-    let preset_model = if is_nine_router {
+    let offline_model_override = proxy_route
+        .as_ref()
+        .and_then(|(_, _, m)| m.as_deref());
+    let preset_model = if let Some(model) = offline_model_override {
+        Some(model)
+    } else if is_nine_router {
         req.secrets
             .get("NINEROUTER_MODEL")
             .map(|s| s.trim())
@@ -683,7 +790,7 @@ async fn call_openai_compat(
     let status = resp.status();
     let json: Value = resp.json().await?;
     if !status.is_success() {
-        return Err(anyhow!("{provider} API error ({status}): {json}"));
+        return Err(anyhow!(api_error_message(provider, status, &json)));
     }
 
     let msg = json
@@ -755,6 +862,39 @@ mod tests {
     use std::path::PathBuf;
     use tokio::sync::mpsc;
 
+    #[test]
+    fn direct_api_follows_routing_mode() {
+        let daemon = "http://127.0.0.1:45207";
+        let mut secrets = HashMap::new();
+        // nine + no NVIDIA: direct 9router call, no proxy.
+        assert!(direct_proxy_route(&secrets, daemon).is_none());
+        // nine + NVIDIA backup: proxy (existing behaviour).
+        secrets.insert("NVIDIA_API_KEYS".into(), "configured".into());
+        secrets.insert("NVIDIA_MODEL".into(), "meta/llama".into());
+        secrets.insert("NINEROUTER_API_KEY".into(), "nine-key".into());
+        let (base, key, model) = direct_proxy_route(&secrets, daemon).unwrap();
+        assert_eq!(base, "http://127.0.0.1:45207/proxy/v1");
+        assert_eq!(key, "nine-key");
+        assert!(model.is_none());
+        // offline: proxy with offline key + offline model, no 9router preset needed.
+        secrets.clear();
+        secrets.insert("OFFLINE_GGUF_MODE".into(), "offline".into());
+        secrets.insert("OFFLINE_GGUF_MODEL".into(), "qwen.gguf".into());
+        secrets.insert("OFFLINE_GGUF_API_KEY".into(), "random-per-install".into());
+        let (base, key, model) = direct_proxy_route(&secrets, daemon).unwrap();
+        assert_eq!(base, "http://127.0.0.1:45207/proxy/v1");
+        assert_eq!(key, "random-per-install");
+        assert_eq!(model.as_deref(), Some("qwen.gguf"));
+        // combo: proxy, 9router key, combo model (proxy falls back offline).
+        secrets.insert("OFFLINE_GGUF_MODE".into(), "combo".into());
+        secrets.insert("NINEROUTER_API_KEY".into(), "nine-key".into());
+        let (_, key, model) = direct_proxy_route(&secrets, daemon).unwrap();
+        assert_eq!(key, "nine-key");
+        assert!(model.is_none());
+        // No daemon URL: never proxy.
+        assert!(direct_proxy_route(&secrets, "").is_none());
+    }
+
     struct MockExec;
     #[async_trait]
     impl ToolExecutor for MockExec {
@@ -784,8 +924,48 @@ mod tests {
     }
 
     #[test]
+    fn timeout_long_only_for_local_routes() {
+        let mut secrets = HashMap::new();
+        // Cloud providers keep 180 s.
+        assert_eq!(request_timeout("anthropic", &secrets).as_secs(), 180);
+        assert_eq!(request_timeout("9router", &secrets).as_secs(), 180);
+        // Offline/combo through the proxy may wait on phone inference.
+        for mode in ["offline", "combo", "combo_offline"] {
+            secrets.insert("OFFLINE_GGUF_MODE".into(), mode.into());
+            assert_eq!(
+                request_timeout("9router", &secrets).as_secs(),
+                30 * 60,
+                "{mode}"
+            );
+            // ...but a pure cloud provider is not loosened by the mode.
+            assert_eq!(request_timeout("openai", &secrets).as_secs(), 180, "{mode}");
+        }
+        assert_eq!(
+            request_timeout("ollama", &HashMap::new()).as_secs(),
+            30 * 60
+        );
+    }
+
+    #[test]
+    fn api_error_prefers_clean_message() {
+        let body = json!({"error": {"message": "Konteks model lokal kepanjangan: request butuh 8507 token", "type": "api_error"}});
+        let msg = api_error_message("9router", reqwest::StatusCode::BAD_REQUEST, &body);
+        assert!(msg.contains("8507 token"));
+        assert!(!msg.contains("api_error"));
+        let raw = api_error_message(
+            "9router",
+            reqwest::StatusCode::BAD_GATEWAY,
+            &json!({"x": 1}),
+        );
+        assert!(raw.contains("\"x\""));
+    }
+
+    #[test]
     fn ollama_base_url_normalisation() {
-        assert_eq!(normalize_ollama_base_url("127.0.0.1:11434"), "http://127.0.0.1:11434/v1");
+        assert_eq!(
+            normalize_ollama_base_url("127.0.0.1:11434"),
+            "http://127.0.0.1:11434/v1"
+        );
         assert_eq!(
             normalize_ollama_base_url("http://127.0.0.1:11434/"),
             "http://127.0.0.1:11434/v1"

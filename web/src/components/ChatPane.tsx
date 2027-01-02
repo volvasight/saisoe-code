@@ -37,6 +37,7 @@ import {
   CanonicalEvent,
   FileEntry,
   NativeEngineStatus,
+  OfflineStatus,
   Project,
   Session,
 } from "../api/client";
@@ -365,13 +366,13 @@ interface ToolTimelineItem {
 
 type RenderEntry =
   | { kind: "event"; event: CanonicalEvent }
-  | { kind: "assistant_group"; id: string; text: string }
+  | { kind: "assistant_group"; id: string; text: string; route?: string }
   | { kind: "thinking_group"; id: string; text: string }
   | ToolTimelineItem;
 
 type GroupedRenderEntry =
   | { kind: "event"; event: CanonicalEvent }
-  | { kind: "assistant_group"; id: string; text: string }
+  | { kind: "assistant_group"; id: string; text: string; route?: string }
   | { kind: "thinking_group"; id: string; text: string }
   | { kind: "tool_group"; id: string; steps: ToolTimelineItem[] };
 
@@ -384,8 +385,14 @@ function coalesceEvents(events: CanonicalEvent[]): RenderEntry[] {
       const prev = out[out.length - 1];
       if (prev && prev.kind === "assistant_group") {
         prev.text += ev.payload.text;
+        if (ev.payload.route !== "offline") prev.route = undefined;
       } else {
-        out.push({ kind: "assistant_group", id: ev.id, text: ev.payload.text });
+        out.push({
+          kind: "assistant_group",
+          id: ev.id,
+          text: ev.payload.text,
+          route: ev.payload.route,
+        });
       }
       continue;
     }
@@ -571,15 +578,21 @@ function needsCodexLoginHint(text: string): boolean {
 interface AssistantMessageBubbleProps {
   id: string;
   text: string;
+  route?: string;
   copied: boolean;
   onCopy: (id: string, text: string) => void;
 }
 
 const AssistantMessageBubble = React.memo<AssistantMessageBubbleProps>(
-  ({ id, text, copied, onCopy }) => (
+  ({ id, text, route, copied, onCopy }) => (
     <div className="msg msg-assistant">
       <MarkdownBody text={text} />
       <div className="msg-footer-actions">
+        {route === "offline" && (
+          <span className="msg-route-badge" title="Dijawab model GGUF lokal di HP ini">
+            Offline
+          </span>
+        )}
         <button
           type="button"
           className="msg-copy-btn"
@@ -656,6 +669,22 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [sheet, setSheet] = useState<ComposerSheet>(null);
+  // Offline routing: model pickers list the downloaded GGUF models
+  // instead of cloud/9router presets. Loaded when a picker opens.
+  const [offlineStatus, setOfflineStatus] = useState<OfflineStatus | null>(null);
+  useEffect(() => {
+    if (sheet?.kind === "claude_model" || sheet?.kind === "codex_model" || sheet?.kind === "direct_model") {
+      api.getOffline().then(setOfflineStatus).catch(() => setOfflineStatus(null));
+    }
+  }, [sheet?.kind]);
+  const offlinePickerModels =
+    offlineStatus?.mode === "offline"
+      ? (offlineStatus.models || [])
+          .filter((m) => m.size > 0)
+          .sort((a, b) =>
+            a.name === offlineStatus.preset_model ? -1 : b.name === offlineStatus.preset_model ? 1 : a.name.localeCompare(b.name)
+          )
+      : null;
   const [isNearBottom, setIsNearBottom] = useState(true);
   const [customModelDraft, setCustomModelDraft] = useState("");
   const [directProviderDraft, setDirectProviderDraft] = useState(session?.provider || "anthropic");
@@ -1229,6 +1258,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                     key={entry.id}
                     id={entry.id}
                     text={entry.text}
+                    route={entry.route}
                     copied={copiedId === entry.id}
                     onCopy={copyMessage}
                   />
@@ -2086,18 +2116,39 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         title="Claude Model"
         onClose={() => setSheet(null)}
       >
-        {CLAUDE_MODELS.map((m) => (
-          <SheetOptionRow
-            key={m.id || "__default__"}
-            label={m.label}
-            description={m.desc}
-            selected={(session?.model || "") === m.id}
-            onClick={() => {
-              onUpdateClaudeConfig({ model: m.id });
-              setSheet(null);
-            }}
-          />
-        ))}
+        {offlinePickerModels ? (
+          <>
+            <SheetSectionLabel>Offline (GGUF lokal)</SheetSectionLabel>
+            {offlinePickerModels.length === 0 && (
+              <SheetOptionRow label="Belum ada model GGUF terdownload" description="Download di Settings -> Models -> Offline (GGUF)" onClick={() => setSheet(null)} />
+            )}
+            {offlinePickerModels.map((m) => (
+              <SheetOptionRow
+                key={m.name}
+                label={m.name}
+                description={`${(m.size / 1073741824).toFixed(2)} GB · konteks ${offlineStatus?.context_running ?? offlineStatus?.context_size ?? "-"}${m.name === offlineStatus?.preset_model ? " · terpilih" : ""}`}
+                selected={m.name === offlineStatus?.preset_model}
+                onClick={() => {
+                  onUpdateClaudeConfig({ model: m.name });
+                  setSheet(null);
+                }}
+              />
+            ))}
+          </>
+        ) : (
+          CLAUDE_MODELS.map((m) => (
+            <SheetOptionRow
+              key={m.id || "__default__"}
+              label={m.label}
+              description={m.desc}
+              selected={(session?.model || "") === m.id}
+              onClick={() => {
+                onUpdateClaudeConfig({ model: m.id });
+                setSheet(null);
+              }}
+            />
+          ))
+        )}
       </BottomSheet>
 
       <BottomSheet
@@ -2124,6 +2175,27 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         title="Codex Model"
         onClose={() => setSheet(null)}
       >
+        {offlinePickerModels ? (
+          <>
+            <SheetSectionLabel>Offline (GGUF lokal)</SheetSectionLabel>
+            {offlinePickerModels.length === 0 && (
+              <SheetOptionRow label="Belum ada model GGUF terdownload" description="Download di Settings -> Models -> Offline (GGUF)" onClick={() => setSheet(null)} />
+            )}
+            {offlinePickerModels.map((m) => (
+              <SheetOptionRow
+                key={m.name}
+                label={m.name}
+                description={`${(m.size / 1073741824).toFixed(2)} GB · konteks ${offlineStatus?.context_running ?? offlineStatus?.context_size ?? "-"}${m.name === offlineStatus?.preset_model ? " · terpilih" : ""}`}
+                selected={m.name === offlineStatus?.preset_model}
+                onClick={() => {
+                  onUpdateCodexConfig({ model: m.name });
+                  setSheet(null);
+                }}
+              />
+            ))}
+          </>
+        ) : (
+          <>
         <div className="sheet-input-row">
           <input
             className="sheet-input mono"
@@ -2168,6 +2240,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             }}
           />
         ))}
+          </>
+        )}
       </BottomSheet>
 
       <BottomSheet
@@ -2243,6 +2317,28 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         title="Provider & Model"
         onClose={() => setSheet(null)}
       >
+        {offlinePickerModels ? (
+          <>
+            <SheetSectionLabel>Offline (GGUF lokal)</SheetSectionLabel>
+            {offlinePickerModels.length === 0 && (
+              <SheetOptionRow label="Belum ada model GGUF terdownload" description="Download di Settings -> Models -> Offline (GGUF)" onClick={() => setSheet(null)} />
+            )}
+            {offlinePickerModels.map((m) => (
+              <SheetOptionRow
+                key={m.name}
+                label={m.name}
+                description={`${(m.size / 1073741824).toFixed(2)} GB · konteks ${offlineStatus?.context_running ?? offlineStatus?.context_size ?? "-"}${m.name === offlineStatus?.preset_model ? " · terpilih" : ""}`}
+                selected={m.name === offlineStatus?.preset_model}
+                onClick={() => {
+                  setCustomModelDraft(m.name);
+                  onUpdateDirectModel("9router", m.name);
+                  setSheet(null);
+                }}
+              />
+            ))}
+          </>
+        ) : (
+          <>
         <SheetSectionLabel>Provider</SheetSectionLabel>
         <div className="sheet-chip-row">
           {DIRECT_PROVIDERS.map((p) => (
@@ -2296,6 +2392,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             }}
           />
         ))}
+          </>
+        )}
       </BottomSheet>
     </div>
   );

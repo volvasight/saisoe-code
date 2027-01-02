@@ -118,7 +118,7 @@ pub fn digest_session(
     }
 
     let last_reply = recent.iter().rev().find_map(|ev| match &ev.payload {
-        CanonicalEventKind::AssistantMessage { text } if !text.trim().is_empty() => {
+        CanonicalEventKind::AssistantMessage { text, .. } if !text.trim().is_empty() => {
             Some(text.trim().to_string())
         }
         _ => None,
@@ -253,7 +253,7 @@ mod tests {
         CanonicalEventKind::UserMessage { text: text.into() }
     }
     fn agent(text: &str) -> CanonicalEventKind {
-        CanonicalEventKind::AssistantMessage { text: text.into() }
+        CanonicalEventKind::AssistantMessage { text: text.into(), route: None }
     }
     fn tool(name: &str, args: Value) -> CanonicalEventKind {
         CanonicalEventKind::ToolCall {

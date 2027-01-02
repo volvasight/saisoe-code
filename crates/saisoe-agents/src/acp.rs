@@ -556,13 +556,31 @@ impl AcpManager {
             }
         }
         for (k, v) in &req.extra_env {
-            if !v.is_empty() {
+            // Empty value = explicitly remove (e.g. built-in AGY
+            // clearing GOOGLE_GEMINI_BASE_URL/GEMINI_API_KEY so its
+            // own login wins over preset/saved/inherited values).
+            if v.is_empty() {
+                cmd.env_remove(k);
+            } else {
                 cmd.env(k, v);
             }
         }
         cmd.env("SAISOE_DAEMON_URL", &req.daemon_url)
             .env("SAISOE_SESSION_ID", &req.session_id)
             .env("SAISOE_TOKEN", &req.daemon_token);
+        // Diagnostics label only (tahap 5): if the engine passes its
+        // environment to saisoe-ctl, the startup report can name the
+        // engine; if it strips the environment, both this label and
+        // SAISOE_TOKEN go missing together, which is itself the
+        // signal. The daemon allowlists the value.
+        cmd.env(
+            "SAISOE_ENGINE",
+            if is_known_auth_hint_provider(&req.provider) {
+                "agy"
+            } else {
+                "opencode"
+            },
+        );
         // OpenCode 2.x takes its directory from PWD when set and its
         // standalone server writes state/db/logs under XDG dirs; a stale
         // inherited PWD or missing dirs make that server exit before

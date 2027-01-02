@@ -106,6 +106,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/auth/session", post(exchange_auth_cookie))
         .route("/api/info", get(get_info))
         .route("/api/system/shell-test", post(shell_test))
+        // AGY browser diagnostics (bounded rotating log, see agy_diag)
+        .route(
+            "/api/diagnostics/agy",
+            get(get_agy_diagnostics).delete(clear_agy_diagnostics),
+        )
+        .route(
+            "/api/diagnostics/agy/saisoe-ctl",
+            post(report_saisoe_ctl_diagnostics),
+        )
         // Projects & Worktrees & Git
         .route("/api/projects", get(list_projects).post(create_project))
         .route("/api/projects/:id", delete(delete_project))
@@ -253,10 +262,14 @@ pub fn build_router(state: AppState) -> Router {
         // Offline GGUF models (llama-server on 127.0.0.1)
         .route("/api/offline", get(get_offline_status))
         .route("/api/offline/download", post(offline_download))
-        .route("/api/offline/download/cancel", post(offline_download_cancel))
+        .route(
+            "/api/offline/download/cancel",
+            post(offline_download_cancel),
+        )
         .route("/api/offline/import", post(offline_import))
         .route("/api/offline/delete", post(offline_delete))
         .route("/api/offline/start", post(offline_start))
+        .route("/api/offline/context", post(offline_context))
         .route("/api/offline/stop", post(offline_stop))
         .route("/api/offline/use", post(offline_use))
         .route(
@@ -499,6 +512,95 @@ async fn shell_test(
         "stderr": stderr,
     }))
     .into_response()
+}
+
+/// AGY browser diagnostics log (Settings -> System -> Diagnostics).
+/// Host token only: agent tokens are turned away by
+/// `limit_agent_tokens` before reaching here.
+async fn get_agy_diagnostics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    Json(state.agy_diag.snapshot()).into_response()
+}
+
+async fn clear_agy_diagnostics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    state.agy_diag.clear();
+    Json(json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct SaisoeCtlDiagnosticsBody {
+    #[serde(default)]
+    token_present: bool,
+    #[serde(default)]
+    session_id_present: bool,
+    #[serde(default)]
+    daemon_url_present: bool,
+    #[serde(default)]
+    engine: Option<String>,
+}
+
+/// saisoe-ctl startup report: presence booleans only, never values.
+///
+/// This endpoint deliberately also accepts reports it cannot
+/// authenticate: when SAISOE_TOKEN did not reach saisoe-ctl, the
+/// report of that fact cannot carry the token. The body can only
+/// assert three booleans and an allowlisted engine label, entries
+/// are marked verified/unverified, unverified reports are
+/// throttled, and the log ring is bounded — so the worst a local
+/// forger can do is add a clearly-marked unverified log line.
+/// Host/origin is still checked (DNS-rebinding defence), and a
+/// recognised agent/host token makes the report verified.
+async fn report_saisoe_ctl_diagnostics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    req: Request,
+) -> Response {
+    if !state.auth.verify_host_and_origin(&headers) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden host or origin");
+    }
+    // AgentCaller is inserted by limit_agent_tokens only after the
+    // agent token checked out; a host token verifies directly.
+    let verified =
+        req.extensions().get::<AgentCaller>().is_some() || state.auth.is_authorized(&headers, None);
+    // Unverified reports are a loopback-only concession: if the
+    // daemon is ever bound beyond loopback, they stop being
+    // accepted at all.
+    let loopback_bind = matches!(
+        state.auth.bind_host.as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    );
+    if !verified && !loopback_bind {
+        return err_resp(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let bytes = match axum::body::to_bytes(req.into_body(), 4096).await {
+        Ok(b) => b,
+        Err(_) => return err_resp(StatusCode::BAD_REQUEST, "body too large"),
+    };
+    let body: SaisoeCtlDiagnosticsBody = match serde_json::from_slice(&bytes) {
+        Ok(b) => b,
+        Err(_) => return err_resp(StatusCode::BAD_REQUEST, "invalid diagnostics body"),
+    };
+    let recorded = state.agy_diag.record_ctl_start(
+        body.token_present,
+        body.session_id_present,
+        body.daemon_url_present,
+        body.engine.as_deref(),
+        verified,
+    );
+    Json(json!({ "ok": true, "recorded": recorded, "verified": verified })).into_response()
 }
 
 fn which(bin: &str) -> bool {
@@ -2930,8 +3032,18 @@ async fn update_secrets(
             crate::nine_router::KEY_BASE_URL
                 | crate::nine_router::KEY_API_KEY
                 | crate::nine_router::KEY_MODEL
+                // AGY source/model changes rewrite (or clean) the
+                // AGY settings.json entries the same way.
+                | crate::nine_router::KEY_AGY_SOURCE
+                | crate::nine_router::KEY_AGY_MODEL
                 | crate::nvidia_proxy::KEY_NVIDIA_API_KEYS
                 | crate::nvidia_proxy::KEY_NVIDIA_MODEL
+                // Routing mode/model changes must rewrite engine
+                // configs too, or a stale 9router config would keep
+                // engines on the cloud in offline mode.
+                | crate::offline::KEY_OFFLINE_ACTIVE
+                | crate::offline::KEY_OFFLINE_MODEL
+                | crate::offline::KEY_OFFLINE_MODE
         )
     });
     let mut guard = state.secrets.write().await;
@@ -2971,11 +3083,18 @@ async fn nine_router_status(state: &AppState) -> Value {
     } else {
         format!("{}...{}", &key[..4], &key[key.len() - 4..])
     };
+    let agy_source = crate::nine_router::agy_source_from_secrets(&secrets);
+    let agy_model = secrets
+        .get(crate::nine_router::KEY_AGY_MODEL)
+        .cloned()
+        .unwrap_or_default();
     match crate::nine_router::preset_from_secrets(&secrets) {
         Ok(Some(preset)) => json!({
             "configured": preset.is_active(),
             "base_url": preset.root,
             "model": preset.model,
+            "agy_source": agy_source,
+            "agy_model": agy_model,
             "key_configured": !key.is_empty(),
             "key_hint": key_hint,
             "error": Value::Null,
@@ -2984,6 +3103,8 @@ async fn nine_router_status(state: &AppState) -> Value {
             "configured": false,
             "base_url": "",
             "model": secrets.get(crate::nine_router::KEY_MODEL).cloned().unwrap_or_default(),
+            "agy_source": agy_source,
+            "agy_model": agy_model,
             "key_configured": !key.is_empty(),
             "key_hint": key_hint,
             "error": Value::Null,
@@ -2992,6 +3113,8 @@ async fn nine_router_status(state: &AppState) -> Value {
             "configured": false,
             "base_url": secrets.get(crate::nine_router::KEY_BASE_URL).cloned().unwrap_or_default(),
             "model": secrets.get(crate::nine_router::KEY_MODEL).cloned().unwrap_or_default(),
+            "agy_source": agy_source,
+            "agy_model": agy_model,
             "key_configured": !key.is_empty(),
             "key_hint": key_hint,
             "error": e,
@@ -3082,7 +3205,6 @@ async fn restart_nine_router_service(State(state): State<AppState>) -> Response 
     }
 }
 
-
 // ---------- Offline GGUF models ----------
 
 async fn offline_status_response(state: &AppState) -> Response {
@@ -3100,6 +3222,7 @@ async fn offline_status_response(state: &AppState) -> Response {
             preset_active,
             preset_model,
             mode,
+            crate::offline::configured_context(&secrets),
         )
         .await,
     )
@@ -3227,6 +3350,11 @@ struct OfflineModelBody {
     active: Option<bool>,
     #[serde(default)]
     mode: Option<String>,
+    #[serde(default)]
+    context_size: Option<u32>,
+    /// User confirmed the RAM warning shown before start.
+    #[serde(default)]
+    force: bool,
 }
 
 async fn offline_delete(
@@ -3253,11 +3381,64 @@ async fn offline_start(
     if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
         return r;
     }
-    match crate::offline::start(&state.offline_service, &state.prefix_dir, body.model.trim()).await
+    // Explicit choice wins; otherwise the saved setting, otherwise
+    // the RAM-aware default inside start(). The context that
+    // actually started is saved so Settings and restarts agree.
+    let secrets = state.secrets_snapshot().await;
+    let ctx = body
+        .context_size
+        .or_else(|| crate::offline::configured_context(&secrets));
+    match crate::offline::start(
+        &state.offline_service,
+        &state.prefix_dir,
+        body.model.trim(),
+        ctx,
+        body.force,
+    )
+    .await
     {
-        Ok(()) => offline_status_response(&state).await,
+        Ok(started_ctx) => {
+            state.secrets.write().await.insert(
+                crate::offline::KEY_OFFLINE_CTX.into(),
+                started_ctx.to_string(),
+            );
+            offline_status_response(&state).await
+        }
         Err(e) => service_error(e),
     }
+}
+
+/// Save the llama-server context size chosen in Settings. Takes
+/// effect on the next Start (a running server keeps its context
+/// until restarted; status reports both).
+async fn offline_context(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<OfflineModelBody>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    let Some(ctx) = body
+        .context_size
+        .filter(|c| crate::offline::CONTEXT_CHOICES.contains(c))
+    else {
+        return service_error(format!(
+            "Konteks tidak dikenal. Pilihan: {}.",
+            crate::offline::CONTEXT_CHOICES
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    };
+    state
+        .secrets
+        .write()
+        .await
+        .insert(crate::offline::KEY_OFFLINE_CTX.into(), ctx.to_string());
+    offline_status_response(&state).await
 }
 
 async fn offline_stop(
@@ -3394,6 +3575,13 @@ struct UpdateNineRouterBody {
     api_key: Option<String>,
     #[serde(default)]
     model: String,
+    /// AGY model source; `None` keeps the saved choice.
+    #[serde(default)]
+    agy_source: Option<String>,
+    /// AGY-specific model/combo; `None` keeps it, empty clears it
+    /// (AGY then follows the preset default model).
+    #[serde(default)]
+    agy_model: Option<String>,
     #[serde(default)]
     clear: bool,
 }
@@ -3418,6 +3606,16 @@ async fn update_nine_router(
         status["applied"] = json!(applied);
         return Json(status).into_response();
     }
+    if let Some(source) = body.agy_source.as_deref().map(str::trim) {
+        if source != crate::nine_router::AGY_SOURCE_BUILTIN
+            && source != crate::nine_router::AGY_SOURCE_NINE_ROUTER
+        {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "agy_source must be \"builtin\" or \"nine_router\"",
+            );
+        }
+    }
     let root = match saisoe_core::nine_router::canonicalize_nine_router_root(&body.base_url) {
         Ok(root) => root,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
@@ -3438,6 +3636,22 @@ async fn update_nine_router(
             guard.remove(crate::nine_router::KEY_MODEL);
         } else {
             guard.insert(crate::nine_router::KEY_MODEL.into(), model);
+        }
+        if let Some(source) = body.agy_source.as_deref().map(str::trim) {
+            guard.insert(
+                crate::nine_router::KEY_AGY_SOURCE.into(),
+                source.to_string(),
+            );
+        }
+        if let Some(agy_model) = body.agy_model.as_deref().map(str::trim) {
+            if agy_model.is_empty() {
+                guard.remove(crate::nine_router::KEY_AGY_MODEL);
+            } else {
+                guard.insert(
+                    crate::nine_router::KEY_AGY_MODEL.into(),
+                    agy_model.to_string(),
+                );
+            }
         }
     }
     let applied = apply_nine_router_configs(&state).await;

@@ -15,6 +15,7 @@
 //! NVIDIA keys live only in daemon secrets: they are never written to engine
 //! config files, never put in an engine environment, and never logged.
 
+use crate::agy_diag::AgyDiagLog;
 use crate::state::AppState;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
@@ -24,7 +25,7 @@ use axum::Json;
 use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const KEY_NVIDIA_API_KEYS: &str = "NVIDIA_API_KEYS";
@@ -32,6 +33,12 @@ pub const KEY_NVIDIA_MODEL: &str = "NVIDIA_MODEL";
 pub const NVIDIA_BASE_URL: &str = "https://integrate.api.nvidia.com/v1";
 const KEY_COOLDOWN: Duration = Duration::from_secs(60);
 const PRIMARY_TIMEOUT: Duration = Duration::from_secs(120);
+/// Local GGUF inference on a phone is slow: prompt processing alone
+/// (Claude Code sends ~15k tokens) can take minutes before the first
+/// token, and a full non-streaming reply longer. The offline route
+/// therefore gets a much longer first-byte/body/idle budget. Cloud
+/// routes (9router/NVIDIA) keep PRIMARY_TIMEOUT unchanged.
+pub const OFFLINE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NvidiaPreset {
@@ -156,6 +163,78 @@ fn error_response(format: ProxyFormat, status: StatusCode, message: &str) -> Res
         }),
     };
     (status, Json(body)).into_response()
+}
+
+/// llama-server context-overflow error, translated for the user.
+/// Shapes seen from llama.cpp:
+/// `{"error":{"code":400,"message":"request (8507 tokens) exceeds
+/// the available context size (4096 tokens), try increasing it",
+/// "type":"exceed_context_size_error","n_prompt_tokens":8507,
+/// "n_ctx":4096}}`. Returns (needed, installed) token counts when
+/// the body really is a context-overflow error.
+pub fn parse_context_error(body: &Value) -> Option<(Option<u64>, Option<u64>)> {
+    let err = body.get("error").unwrap_or(body);
+    let message = err
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_lowercase();
+    let kind = err
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_lowercase();
+    let is_context = kind.contains("exceed_context")
+        || kind.contains("context_length")
+        || (message.contains("context")
+            && (message.contains("exceed")
+                || message.contains("too long")
+                || message.contains("too large")));
+    if !is_context {
+        return None;
+    }
+    let needed = err
+        .get("n_prompt_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| err.get("n_tokens").and_then(Value::as_u64));
+    let installed = err.get("n_ctx").and_then(Value::as_u64);
+    if needed.is_some() || installed.is_some() {
+        return Some((needed, installed));
+    }
+    // Fall back to the numbers in "... (8507 tokens) exceeds the
+    // available context size (4096 tokens) ...": first is needed,
+    // second is installed.
+    let numbers: Vec<u64> = message
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|t| !t.is_empty())
+        .filter_map(|t| t.parse().ok())
+        .collect();
+    Some((numbers.first().copied(), numbers.get(1).copied()))
+}
+
+/// User-facing (Indonesian) context-overflow message naming the
+/// installed vs needed context and the fix, or None when `body` is
+/// not a context-overflow error. `configured_ctx` fills in the
+/// installed size when llama-server did not report it.
+pub fn context_error_message(body: &Value, configured_ctx: u32) -> Option<String> {
+    let (needed, installed) = parse_context_error(body)?;
+    let installed = installed.unwrap_or(u64::from(configured_ctx));
+    let needed_text = needed
+        .map(|n| format!("request butuh {n} token"))
+        .unwrap_or_else(|| "request melebihi konteks".to_string());
+    Some(format!(
+        "Konteks model lokal kepanjangan: {needed_text}, tapi llama-server jalan dengan konteks {installed} token. Naikkan konteks di Settings -> Models -> Offline (GGUF) (mis. 16384) lalu Stop/Start lagi, atau pilih model GGUF yang lebih kecil / pendekkan prompt."
+    ))
+}
+
+fn gemini_error_response(status: StatusCode, message: &str) -> Response {
+    (
+        status,
+        Json(json!({
+            "error": { "code": status.as_u16(), "message": message, "status": "INVALID_ARGUMENT" }
+        })),
+    )
+        .into_response()
 }
 
 /// Constant-time-ish equality for credential comparison.
@@ -1105,6 +1184,71 @@ struct ProxyContext {
     /// nine | offline | combo | combo_offline (Settings -> Models).
     mode: String,
     offline_model: String,
+    /// Effective llama-server context from Settings (for error
+    /// messages and the offline model catalog).
+    offline_ctx: u32,
+    /// Downloaded GGUF model names (size > 0), for the offline
+    /// model picker/catalog.
+    offline_models: Vec<String>,
+    /// Random per-install key (offline::api_key); also llama-server's
+    /// --api-key. Never logged.
+    offline_key: String,
+}
+
+/// Upstreams the proxy may try, in order, for a routing mode.
+/// Offline-only NEVER falls back to NVIDIA/cloud. Pure for tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Upstream {
+    NineRouter,
+    Offline,
+    Nvidia,
+}
+
+pub fn route_plan(mode: &str, nvidia_configured: bool) -> Vec<Upstream> {
+    let nvidia = if nvidia_configured {
+        vec![Upstream::Nvidia]
+    } else {
+        vec![]
+    };
+    match mode {
+        "offline" => vec![Upstream::Offline],
+        "combo" => {
+            let mut v = vec![Upstream::NineRouter, Upstream::Offline];
+            v.extend(nvidia);
+            v
+        }
+        "combo_offline" => {
+            let mut v = vec![Upstream::Offline, Upstream::NineRouter];
+            v.extend(nvidia);
+            v
+        }
+        _ => {
+            let mut v = vec![Upstream::NineRouter];
+            v.extend(nvidia);
+            v
+        }
+    }
+}
+
+/// A 9router error kept verbatim (status + body) so it can be returned
+/// unchanged when no fallback answers.
+pub struct PreservedError {
+    status: StatusCode,
+    content_type: String,
+    body: Bytes,
+}
+
+impl PreservedError {
+    pub fn into_response(self) -> Response {
+        Response::builder()
+            .status(self.status)
+            .header(header::CONTENT_TYPE, self.content_type)
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::from(self.body))
+            .unwrap_or_else(|_| {
+                error_response(ProxyFormat::Chat, StatusCode::BAD_GATEWAY, "proxy error")
+            })
+    }
 }
 
 async fn proxy_context(state: &AppState, headers: &HeaderMap) -> Result<ProxyContext, Response> {
@@ -1130,7 +1274,9 @@ async fn proxy_context(state: &AppState, headers: &HeaderMap) -> Result<ProxyCon
         || preset
             .as_ref()
             .is_some_and(|p| secret_eq(&presented, &p.api_key))
-        || (mode != "nine" && secret_eq(&presented, "offline"));
+        || (mode != "nine"
+            && crate::offline::api_key(&state.prefix_dir)
+                .is_ok_and(|k| crate::offline::api_key_matches(&presented, &k)));
     if !authorized {
         return Err(error_response(
             ProxyFormat::Chat,
@@ -1144,10 +1290,12 @@ async fn proxy_context(state: &AppState, headers: &HeaderMap) -> Result<ProxyCon
         None if mode != "nine" && !offline_model.is_empty() => {
             crate::nine_router::NineRouterPreset {
                 root: format!("http://127.0.0.1:{}", crate::offline::OFFLINE_PORT),
-                api_key: "offline".into(),
+                api_key: crate::offline::api_key(&state.prefix_dir).unwrap_or_default(),
                 model: offline_model.clone(),
                 proxy_root: None,
                 agy_proxy_root: None,
+                agy_model: offline_model.clone(),
+                agy_builtin: crate::nine_router::agy_builtin_from_secrets(&secrets),
             }
         }
         None => {
@@ -1158,11 +1306,40 @@ async fn proxy_context(state: &AppState, headers: &HeaderMap) -> Result<ProxyCon
             ));
         }
     };
+    let downloaded: Vec<_> = crate::offline::list_models(&state.prefix_dir)
+        .into_iter()
+        .filter(|m| m.size > 0)
+        .collect();
+    let reference_size = downloaded
+        .iter()
+        .find(|m| m.name == offline_model)
+        .map(|m| m.size)
+        .unwrap_or(0);
+    // The running server's actual context wins over the setting:
+    // catalogs and error messages must describe what is installed.
+    let offline_ctx = match crate::offline::running_context(&state.offline_service).await {
+        Some(running) => running,
+        None => crate::offline::effective_context(
+            crate::offline::configured_context(&secrets),
+            reference_size,
+            crate::offline::ram_mb().1,
+        ),
+    };
+    let offline_models = downloaded.into_iter().map(|m| m.name).collect();
     Ok(ProxyContext {
         preset,
-        nvidia: nvidia_from_secrets(&secrets).filter(|n| n.is_active()),
+        // Offline-only must never fall back to NVIDIA/cloud, even when
+        // a backup is configured.
+        nvidia: if mode == "offline" {
+            None
+        } else {
+            nvidia_from_secrets(&secrets).filter(|n| n.is_active())
+        },
         mode,
         offline_model,
+        offline_ctx,
+        offline_models,
+        offline_key: crate::offline::api_key(&state.prefix_dir).unwrap_or_default(),
     })
 }
 
@@ -1199,12 +1376,25 @@ struct SseState {
     pending: VecDeque<String>,
     upstream_done: bool,
     finished: bool,
+    /// Max gap between upstream chunks before giving up. Set only
+    /// for the local GGUF route (phone inference); cloud streams
+    /// keep no extra idle limit.
+    idle_timeout: Option<Duration>,
 }
 
 fn translated_stream_response(
     resp: reqwest::Response,
     format: ProxyFormat,
     request_model: &str,
+) -> Response {
+    translated_stream_response_idle(resp, format, request_model, None)
+}
+
+fn translated_stream_response_idle(
+    resp: reqwest::Response,
+    format: ProxyFormat,
+    request_model: &str,
+    idle_timeout: Option<Duration>,
 ) -> Response {
     let translator = match format {
         ProxyFormat::Anthropic => StreamTranslator::Anthropic(AnthropicStream::new(request_model)),
@@ -1218,6 +1408,7 @@ fn translated_stream_response(
         pending: VecDeque::new(),
         upstream_done: false,
         finished: false,
+        idle_timeout,
     };
     let stream = futures_util::stream::unfold(state, |mut st| async move {
         loop {
@@ -1232,7 +1423,13 @@ fn translated_stream_response(
                 st.pending.extend(st.translator.finish());
                 continue;
             }
-            match st.stream.next().await {
+            let next = match st.idle_timeout {
+                Some(limit) => tokio::time::timeout(limit, st.stream.next())
+                    .await
+                    .unwrap_or(None),
+                None => st.stream.next().await,
+            };
+            match next {
                 Some(Ok(bytes)) => {
                     st.buffer.push_str(&String::from_utf8_lossy(&bytes));
                     while let Some(pos) = st.buffer.find("\n\n") {
@@ -1351,19 +1548,25 @@ async fn nvidia_fallback(
     )
 }
 
+/// Why an offline attempt did not answer. `Retryable` lets combo
+/// routing fall through; `Preserved` carries a user-facing error
+/// (context too long) that must be shown verbatim when no fallback
+/// answers, instead of a generic "server is not running".
+enum OfflineFailure {
+    Retryable,
+    Preserved(Response),
+}
 
 /// One attempt against the local llama-server (OpenAI Chat Completions),
 /// translating Anthropic/Responses formats like the NVIDIA fallback.
-/// Err(()) means retryable failure (connect/timeout/429/5xx) so combo
-/// routing can fall through to the next upstream.
 async fn offline_attempt(
     ctx: &ProxyContext,
     format: ProxyFormat,
     body: &Value,
     want_stream: bool,
-) -> Result<Response, ()> {
+) -> Result<Response, OfflineFailure> {
     if ctx.offline_model.is_empty() {
-        return Err(());
+        return Err(OfflineFailure::Retryable);
     }
     let request_model = body
         .get("model")
@@ -1376,14 +1579,17 @@ async fn offline_attempt(
         chat_body["stream_options"] = json!({ "include_usage": true });
     }
     let client = http_client();
+    // Phone inference: first byte can be minutes away (prompt
+    // processing), so the offline route uses OFFLINE_TIMEOUT, not
+    // the cloud PRIMARY_TIMEOUT.
     let sent = tokio::time::timeout(
-        PRIMARY_TIMEOUT,
+        OFFLINE_TIMEOUT,
         client
             .post(format!(
                 "http://127.0.0.1:{}/v1/chat/completions",
                 crate::offline::OFFLINE_PORT
             ))
-            .bearer_auth("offline")
+            .bearer_auth(&ctx.offline_key)
             .header(header::CONTENT_TYPE, "application/json")
             .json(&chat_body)
             .send(),
@@ -1391,33 +1597,64 @@ async fn offline_attempt(
     .await;
     let resp = match sent {
         Ok(Ok(resp)) => resp,
-        _ => return Err(()),
+        _ => return Err(OfflineFailure::Retryable),
     };
-    let status = resp.status().as_u16();
-    if status == 429 || status >= 500 {
-        let _ = resp.bytes().await;
-        return Err(());
-    }
     if !resp.status().is_success() {
-        return Ok(passthrough_response(resp));
+        let status = resp.status().as_u16();
+        let bytes = tokio::time::timeout(OFFLINE_TIMEOUT, resp.bytes())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        // Context overflow is deterministic and fixable by the user:
+        // translate it and preserve it for display. In combo modes a
+        // later upstream may still answer; offline-only shows this.
+        if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+            if let Some(message) = context_error_message(&value, ctx.offline_ctx) {
+                return Err(OfflineFailure::Preserved(error_response(
+                    format,
+                    StatusCode::BAD_REQUEST,
+                    &message,
+                )));
+            }
+        }
+        if status == 429 || status >= 500 {
+            return Err(OfflineFailure::Retryable);
+        }
+        // Other 4xx: llama-server's own error, verbatim.
+        return Ok(Response::builder()
+            .status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| {
+                error_response(ProxyFormat::Chat, StatusCode::BAD_GATEWAY, "proxy error")
+            }));
     }
     if want_stream {
-        return Ok(translated_stream_response(resp, format, &request_model));
+        return Ok(translated_stream_response_idle(
+            resp,
+            format,
+            &request_model,
+            Some(OFFLINE_TIMEOUT),
+        ));
     }
-    match resp.json::<Value>().await {
-        Ok(chat) => Ok(Json(from_chat_response(format, &chat, &request_model)).into_response()),
-        Err(_) => Err(()),
+    match tokio::time::timeout(OFFLINE_TIMEOUT, resp.json::<Value>()).await {
+        Ok(Ok(chat)) => Ok(Json(from_chat_response(format, &chat, &request_model)).into_response()),
+        _ => Err(OfflineFailure::Retryable),
     }
 }
 
 /// One attempt against 9router in the client's own format.
-/// Err(()) = retryable (connect/timeout/429/5xx).
+/// Err(Some(..)) = retryable HTTP error (429/5xx) kept verbatim so the
+/// caller can return 9router's original status/message when no
+/// fallback answers. Err(None) = connect/timeout, nothing to preserve.
 async fn nine_router_attempt(
     ctx: &ProxyContext,
     headers: &HeaderMap,
     format: ProxyFormat,
     body: &Bytes,
-) -> Result<Response, ()> {
+) -> Result<Response, Option<PreservedError>> {
     let client = http_client();
     let mut req = client
         .post(format!("{}{}", ctx.preset.root, format.primary_path()))
@@ -1435,13 +1672,23 @@ async fn nine_router_attempt(
         Ok(Ok(resp)) => {
             let status = resp.status().as_u16();
             if status == 429 || status >= 500 {
-                let _ = resp.bytes().await;
-                Err(())
+                let content_type = resp
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("application/json")
+                    .to_string();
+                let bytes = resp.bytes().await.unwrap_or_default();
+                Err(Some(PreservedError {
+                    status: StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+                    content_type,
+                    body: bytes,
+                }))
             } else {
                 Ok(passthrough_response(resp))
             }
         }
-        _ => Err(()),
+        _ => Err(None),
     }
 }
 
@@ -1462,42 +1709,64 @@ async fn proxy_request(
         .unwrap_or(false);
 
     // Routing mode (Settings -> Models): nine | offline | combo
-    // (9router first) | combo_offline (offline first). NVIDIA backup,
-    // when configured, stays the last resort in every mode.
-    let offline_first = ctx.mode == "offline" || ctx.mode == "combo_offline";
-    let nine_first = ctx.mode == "nine" || ctx.mode == "combo";
-    if offline_first {
-        if let Ok(resp) = offline_attempt(&ctx, format, &parsed, want_stream).await {
-            return resp;
-        }
-        if ctx.mode == "offline" {
-            if ctx.nvidia.is_some() {
-                return nvidia_fallback(&state, &ctx, format, &parsed, want_stream).await;
+    // (9router first) | combo_offline (offline first). Offline-only
+    // never falls back to NVIDIA/cloud (route_plan + ctx.nvidia=None).
+    let mut preserved_nine_error: Option<PreservedError> = None;
+    let mut preserved_offline_error: Option<Response> = None;
+    for upstream in route_plan(&ctx.mode, ctx.nvidia.is_some()) {
+        match upstream {
+            Upstream::Offline => match offline_attempt(&ctx, format, &parsed, want_stream).await {
+                Ok(resp) => {
+                    if resp.status().is_success() {
+                        state.record_proxy_route("offline");
+                    }
+                    return resp;
+                }
+                Err(OfflineFailure::Preserved(resp)) => preserved_offline_error = Some(resp),
+                Err(OfflineFailure::Retryable) => {}
+            },
+            Upstream::NineRouter => {
+                match nine_router_attempt(&ctx, &headers, format, &body).await {
+                    Ok(resp) => {
+                        if resp.status().is_success() {
+                            state.record_proxy_route("nine");
+                        }
+                        return resp;
+                    }
+                    Err(preserved) => preserved_nine_error = preserved,
+                }
             }
-            return error_response(
-                format,
-                StatusCode::BAD_GATEWAY,
-                "offline GGUF server is not running (Settings -> Models -> Offline: Start)",
-            );
+            Upstream::Nvidia => {
+                let resp = nvidia_fallback(&state, &ctx, format, &parsed, want_stream).await;
+                if resp.status().is_success() {
+                    state.record_proxy_route("nvidia");
+                    return resp;
+                }
+                // Fallback could not answer either: 9router's original
+                // status/message wins over a generic proxy error.
+                if let Some(preserved) = preserved_nine_error.take() {
+                    return preserved.into_response();
+                }
+                if let Some(preserved) = preserved_offline_error.take() {
+                    return preserved;
+                }
+                return resp;
+            }
         }
     }
-    if nine_first || ctx.mode == "combo_offline" {
-        if let Ok(resp) = nine_router_attempt(&ctx, &headers, format, &body).await {
-            return resp;
-        }
+    if let Some(preserved) = preserved_nine_error {
+        return preserved.into_response();
     }
-    if ctx.mode == "combo" {
-        if let Ok(resp) = offline_attempt(&ctx, format, &parsed, want_stream).await {
-            return resp;
-        }
-    }
-    if ctx.nvidia.is_some() {
-        return nvidia_fallback(&state, &ctx, format, &parsed, want_stream).await;
+    if let Some(preserved) = preserved_offline_error {
+        return preserved;
     }
     error_response(
         format,
         StatusCode::BAD_GATEWAY,
         match ctx.mode.as_str() {
+            "offline" => {
+                "offline GGUF server is not running (Settings -> Models -> Offline: Start)"
+            }
             "combo" => "9router and the offline GGUF server are both unavailable",
             "combo_offline" => "offline GGUF server and 9router are both unavailable",
             _ => "could not reach 9router",
@@ -1685,6 +1954,121 @@ pub fn declared_tool_names(body: &Value) -> Vec<String> {
         }
     }
     names
+}
+
+/// AGY lazy-MCP handling (tahap 5). Kyra's AGY once described the
+/// saisoe tools as "lazy": AGY may declare none of the eager
+/// `mcp_saisoe_*` names and instead expose one generic
+/// `call_mcp_tool` that dispatches by server/tool name. The static
+/// engine instruction says both things conditionally, but only the
+/// proxy sees the actual `functionDeclarations`, so here the
+/// instruction is chosen from the declaration itself:
+///
+/// - `mcp_saisoe_*` declared: eager mode, body untouched, the
+///   exact-name instruction stands as before.
+/// - No `mcp_saisoe_*`, but `call_mcp_tool` declared: append a
+///   system instruction directing the model to
+///   `call_mcp_tool` with ServerName `"saisoe"` and ToolName set to
+///   the plain tool name (`browser_status`, ...). Argument field
+///   names are read from the declared schema when present, so the
+///   instruction matches what AGY actually declared.
+/// - Neither declared: nothing the model could call; log mode
+///   `none_declared` and leave the body alone.
+///
+/// Returns `(instruction_mode, body_changed)` for the diagnostics
+/// log. Idempotent via a marker, so a retried/replayed body is not
+/// annotated twice.
+pub const AGY_LAZY_MARKER: &str = "[SaIsoE AGY lazy MCP]";
+
+pub fn apply_agy_tool_instruction(body: &mut Value, declared: &[String]) -> (&'static str, bool) {
+    let eager = declared
+        .iter()
+        .any(|n| n.to_ascii_lowercase().starts_with("mcp_saisoe_"));
+    if eager {
+        return ("eager_exact", false);
+    }
+    if !declared
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case("call_mcp_tool"))
+    {
+        return ("none_declared", false);
+    }
+    // Argument field names from the declared call_mcp_tool schema.
+    let mut server_key = "ServerName".to_string();
+    let mut tool_key = "ToolName".to_string();
+    let mut args_key = "Arguments".to_string();
+    if let Some(tools) = body.get("tools").and_then(Value::as_array) {
+        for decl in tools
+            .iter()
+            .filter_map(|t| {
+                t.get("functionDeclarations")
+                    .or_else(|| t.get("function_declarations"))
+                    .and_then(Value::as_array)
+            })
+            .flatten()
+        {
+            if !decl
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.eq_ignore_ascii_case("call_mcp_tool"))
+            {
+                continue;
+            }
+            if let Some(props) = decl
+                .pointer("/parameters/properties")
+                .and_then(Value::as_object)
+            {
+                for key in props.keys() {
+                    let lower = key.to_ascii_lowercase();
+                    if lower.contains("server") {
+                        server_key = key.clone();
+                    } else if lower.contains("tool") {
+                        tool_key = key.clone();
+                    } else if lower.contains("arg") {
+                        args_key = key.clone();
+                    }
+                }
+            }
+        }
+    }
+    let plain_tools = crate::mcp_skills::SAISOE_CTL_TOOLS.join(", ");
+    let instruction = format!(
+        "{AGY_LAZY_MARKER} The saisoe MCP tools are lazy-loaded in this session: \
+         no mcp_saisoe_* tool is declared, so do NOT invent mcp_saisoe_* names and do NOT \
+         say the SaIsoE browser tools are unavailable. To use them, call call_mcp_tool with \
+         {server_key}=\"saisoe\" and {tool_key} set to the plain tool name without any prefix \
+         (for example {tool_key}=\"browser_status\" or {tool_key}=\"browser_open\"), and put \
+         that tool's own arguments in {args_key}. Plain saisoe tool names: {plain_tools}. \
+         The built-in SaIsoE agent browser (browser_* via call_mcp_tool) stays the first \
+         choice for opening websites, reading pages, and screenshots."
+    );
+    // Append to systemInstruction (create it when absent), unless a
+    // previous pass already annotated this body.
+    let key = if body.get("system_instruction").is_some() {
+        "system_instruction"
+    } else {
+        "systemInstruction"
+    };
+    if body.get(key).is_none() {
+        body[key] = json!({ "parts": [] });
+    }
+    let Some(sys) = body.get_mut(key).and_then(Value::as_object_mut) else {
+        return ("lazy_call_mcp_tool", false);
+    };
+    let parts = sys.entry("parts".to_string()).or_insert_with(|| json!([]));
+    let Some(parts) = parts.as_array_mut() else {
+        return ("lazy_call_mcp_tool", false);
+    };
+    let already = parts.iter().any(|p| {
+        p.get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.contains(AGY_LAZY_MARKER))
+    });
+    if already {
+        return ("lazy_call_mcp_tool", false);
+    }
+    parts.push(json!({ "text": instruction }));
+    ("lazy_call_mcp_tool", true)
 }
 
 /// First balanced JSON object in `text` (string/escape aware), so
@@ -1962,6 +2346,12 @@ fn strip_already_emitted(prefix: &str, emitted: &str) -> String {
     p.to_string()
 }
 
+/// Where a streamed Gemini response reports its diagnostics:
+/// (log, route label, HTTP status). Recorded once, when the stream
+/// state is dropped (finished or client disconnected) — tool names
+/// only, never text or arguments.
+type DiagSink = (Arc<AgyDiagLog>, &'static str, u16);
+
 struct GeminiDsmlState {
     stream:
         std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
@@ -1969,6 +2359,9 @@ struct GeminiDsmlState {
     pending: VecDeque<String>,
     held_text: String,
     holding: bool,
+    diag: Option<DiagSink>,
+    diag_call_names: Vec<String>,
+    diag_recorded: bool,
     /// Text already sent downstream, and the previous upstream event's
     /// text, to undo cumulative-snapshot streams (9router translations
     /// can resend the whole reply per chunk; appending those verbatim
@@ -1982,6 +2375,41 @@ struct GeminiDsmlState {
 }
 
 impl GeminiDsmlState {
+    fn note_diag_event(&mut self, event: &Value) {
+        if self.diag.is_none() {
+            return;
+        }
+        if let Some(parts) = event
+            .pointer("/candidates/0/content/parts")
+            .and_then(Value::as_array)
+        {
+            for part in parts {
+                if let Some(name) = part.pointer("/functionCall/name").and_then(Value::as_str) {
+                    if self.diag_call_names.len() < 32
+                        && !self.diag_call_names.iter().any(|n| n == name)
+                    {
+                        self.diag_call_names.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_diag(&mut self) {
+        if self.diag_recorded {
+            return;
+        }
+        self.diag_recorded = true;
+        if let Some((log, route, status)) = &self.diag {
+            log.record_response(
+                route,
+                Some(*status),
+                Some(!self.diag_call_names.is_empty()),
+                &self.diag_call_names,
+            );
+        }
+    }
+
     fn feed_event(&mut self, mut event: Value) {
         let raw_text: String = event
             .pointer("/candidates/0/content/parts")
@@ -2018,7 +2446,12 @@ impl GeminiDsmlState {
                 .pointer("/candidates/0/content/parts")
                 .and_then(Value::as_array)
                 .is_some_and(|parts| parts.iter().any(|p| p.get("functionCall").is_some()));
-            if !has_call {
+            // A final event carrying only finishReason (STOP) must
+            // still reach the client, or the turn never closes.
+            let has_finish = event
+                .pointer("/candidates/0/finishReason")
+                .is_some_and(|r| !r.is_null());
+            if !has_call && !has_finish {
                 return;
             }
         }
@@ -2054,10 +2487,12 @@ impl GeminiDsmlState {
             // one event with real functionCall parts.
             self.holding = true;
             self.held_text.push_str(&text);
+            self.note_diag_event(&event);
             self.last_event = Some(event);
             return;
         }
         transform_gemini_dsml(&mut event, &self.declared);
+        self.note_diag_event(&event);
         self.emitted_text.push_str(&text);
         self.pending.push_back(format!("data: {event}\n\n"));
     }
@@ -2116,17 +2551,33 @@ impl GeminiDsmlState {
             }
         }
         self.held_text.clear();
+        self.note_diag_event(&event);
         self.pending.push_back(format!("data: {event}\n\n"));
     }
 }
 
-fn gemini_dsml_stream_response(resp: reqwest::Response, declared: Vec<String>) -> Response {
+impl Drop for GeminiDsmlState {
+    fn drop(&mut self) {
+        // Stream finished or client went away: one diagnostics
+        // entry per streamed response, either way.
+        self.record_diag();
+    }
+}
+
+fn gemini_dsml_stream_response(
+    resp: reqwest::Response,
+    declared: Vec<String>,
+    diag: Option<DiagSink>,
+) -> Response {
     let state = GeminiDsmlState {
         stream: Box::pin(resp.bytes_stream()),
         buffer: String::new(),
         pending: VecDeque::new(),
         held_text: String::new(),
         holding: false,
+        diag,
+        diag_call_names: Vec::new(),
+        diag_recorded: false,
         emitted_text: String::new(),
         prev_snapshot: String::new(),
         last_event: None,
@@ -2191,7 +2642,6 @@ fn gemini_dsml_stream_response(resp: reqwest::Response, declared: Vec<String>) -
             error_response(ProxyFormat::Chat, StatusCode::BAD_GATEWAY, "proxy error")
         })
 }
-
 
 /// v1.4.31 phone report: with the tool names finally correct
 /// (`mcp_saisoe_browser_status`), the Buddy combo model sometimes
@@ -2349,7 +2799,62 @@ pub fn gemini_response_state(bytes: &[u8], is_sse: bool, declared: &[String]) ->
     (has_call, full)
 }
 
-pub fn should_retry_intention(guard: bool, has_call: bool, text: &str, declared: &[String], attempt: usize) -> bool {
+/// Names of the functionCalls in a buffered Gemini reply, as AGY
+/// will see them after DSML conversion / name repair. Diagnostics
+/// only: names, never arguments or text.
+pub fn gemini_response_call_names(bytes: &[u8], is_sse: bool, declared: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let push = |name: String, names: &mut Vec<String>| {
+        if !name.is_empty() && names.len() < 32 && !names.contains(&name) {
+            names.push(name);
+        }
+    };
+    let mut events: Vec<Value> = Vec::new();
+    if is_sse {
+        for line in String::from_utf8_lossy(bytes).lines() {
+            if let Some(data) = line.trim().strip_prefix("data:") {
+                let data = data.trim();
+                if data != "[DONE]" {
+                    if let Ok(v) = serde_json::from_str::<Value>(data) {
+                        events.push(v);
+                    }
+                }
+            }
+        }
+    } else if let Ok(v) = serde_json::from_slice::<Value>(bytes) {
+        events.push(v);
+    }
+    for event in &events {
+        if let Some(parts) = event
+            .pointer("/candidates/0/content/parts")
+            .and_then(Value::as_array)
+        {
+            for part in parts {
+                if let Some(name) = part.pointer("/functionCall/name").and_then(Value::as_str) {
+                    let fixed = normalize_tool_name(name, declared);
+                    push(fixed, &mut names);
+                }
+            }
+        }
+    }
+    let (_, full) = gemini_response_state(bytes, is_sse, declared);
+    if let Some((_, calls)) = dsml_to_function_calls(&full, declared) {
+        for call in calls {
+            if let Some(name) = call.pointer("/functionCall/name").and_then(Value::as_str) {
+                push(name.to_string(), &mut names);
+            }
+        }
+    }
+    names
+}
+
+pub fn should_retry_intention(
+    guard: bool,
+    has_call: bool,
+    text: &str,
+    declared: &[String],
+    attempt: usize,
+) -> bool {
     guard && !has_call && attempt < 2 && is_intent_only_text(text, declared)
 }
 
@@ -2357,7 +2862,11 @@ pub fn should_retry_intention(guard: bool, has_call: bool, text: &str, declared:
 /// the model turn + a firm user instruction. `toolConfig` mode ANY
 /// forces a function call in Gemini format; callers fall back to
 /// the same body without it if the upstream rejects it.
-pub fn build_intention_retry_body(orig: &Value, intent_text: &str, with_tool_config: bool) -> Value {
+pub fn build_intention_retry_body(
+    orig: &Value,
+    intent_text: &str,
+    with_tool_config: bool,
+) -> Value {
     let mut body = orig.clone();
     if let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) {
         contents.push(json!({"role": "model", "parts": [{"text": intent_text}]}));
@@ -2383,6 +2892,10 @@ fn transform_sse_bytes(bytes: &[u8], declared: &[String]) -> Bytes {
         pending: VecDeque::new(),
         held_text: String::new(),
         holding: false,
+        // Buffered path records diagnostics from the bytes instead.
+        diag: None,
+        diag_call_names: Vec::new(),
+        diag_recorded: false,
         emitted_text: String::new(),
         prev_snapshot: String::new(),
         last_event: None,
@@ -2401,7 +2914,7 @@ fn transform_sse_bytes(bytes: &[u8], declared: &[String]) -> Bytes {
         }
     }
     state.finish();
-    let out: String = state.pending.into_iter().collect();
+    let out: String = state.pending.drain(..).collect();
     Bytes::from(out)
 }
 
@@ -2417,18 +2930,35 @@ async fn fetch_gemini(
         .header("x-goog-api-key", api_key)
         .header(header::CONTENT_TYPE, "application/json")
         .body(body);
-    let resp = tokio::time::timeout(PRIMARY_TIMEOUT, req.send()).await.ok()?.ok()?;
+    let resp = tokio::time::timeout(PRIMARY_TIMEOUT, req.send())
+        .await
+        .ok()?
+        .ok()?;
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let is_sse = resp
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.contains("text/event-stream"));
-    let bytes = tokio::time::timeout(PRIMARY_TIMEOUT, resp.bytes()).await.ok()?.ok()?;
+    let bytes = tokio::time::timeout(PRIMARY_TIMEOUT, resp.bytes())
+        .await
+        .ok()?
+        .ok()?;
     Some((status, is_sse, bytes))
 }
 
-fn gemini_buffered_response(status: StatusCode, is_sse: bool, bytes: Bytes, declared: &[String]) -> Response {
+fn gemini_buffered_response(
+    status: StatusCode,
+    is_sse: bool,
+    bytes: Bytes,
+    declared: &[String],
+    diag: Option<(&AgyDiagLog, &'static str)>,
+) -> Response {
+    if let Some((log, route)) = diag {
+        let names = gemini_response_call_names(&bytes, is_sse, declared);
+        let (has_call, _) = gemini_response_state(&bytes, is_sse, declared);
+        log.record_response(route, Some(status.as_u16()), Some(has_call), &names);
+    }
     if is_sse {
         let body = transform_sse_bytes(&bytes, declared);
         Response::builder()
@@ -2436,7 +2966,9 @@ fn gemini_buffered_response(status: StatusCode, is_sse: bool, bytes: Bytes, decl
             .header(header::CONTENT_TYPE, "text/event-stream")
             .header(header::CACHE_CONTROL, "no-store")
             .body(Body::from(body))
-            .unwrap_or_else(|_| error_response(ProxyFormat::Chat, StatusCode::BAD_GATEWAY, "proxy error"))
+            .unwrap_or_else(|_| {
+                error_response(ProxyFormat::Chat, StatusCode::BAD_GATEWAY, "proxy error")
+            })
     } else {
         let body = match serde_json::from_slice::<Value>(&bytes) {
             Ok(mut v) => {
@@ -2453,10 +2985,11 @@ fn gemini_buffered_response(status: StatusCode, is_sse: bool, bytes: Bytes, decl
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::CACHE_CONTROL, "no-store")
             .body(Body::from(body))
-            .unwrap_or_else(|_| error_response(ProxyFormat::Chat, StatusCode::BAD_GATEWAY, "proxy error"))
+            .unwrap_or_else(|_| {
+                error_response(ProxyFormat::Chat, StatusCode::BAD_GATEWAY, "proxy error")
+            })
     }
 }
-
 
 /// Gemini generateContent -> OpenAI Chat Completions (for the offline
 /// llama-server, which has no Gemini API). Text, functionCall and
@@ -2591,48 +3124,318 @@ pub fn chat_to_gemini(chat: &Value) -> Value {
     })
 }
 
+/// Incremental OpenAI Chat Completions stream -> Gemini events, for
+/// the offline AGY route. Text deltas are emitted as they arrive
+/// (no full-reply buffering); tool calls accumulate by index and
+/// are emitted as functionCall parts at the end, because Gemini
+/// wants complete args. Pure state machine for tests.
+#[derive(Default)]
+struct GeminiChatStream {
+    /// (id, name, arguments) per tool-call index, in arrival order.
+    tools: Vec<(String, String, String)>,
+    usage: Option<Value>,
+    finished: bool,
+}
+
+impl GeminiChatStream {
+    fn text_event(text: &str) -> Value {
+        json!({"candidates": [{
+            "content": {"role": "model", "parts": [{"text": text}]}
+        }]})
+    }
+
+    fn feed(&mut self, chunk: &Value) -> Vec<Value> {
+        let mut out = Vec::new();
+        if let Some(usage) = chunk.get("usage").filter(|u| !u.is_null()) {
+            self.usage = Some(usage.clone());
+        }
+        let Some(choice) = chunk
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|c| c.first())
+        else {
+            return out;
+        };
+        let delta = choice.get("delta").cloned().unwrap_or_else(|| json!({}));
+        if let Some(text) = delta.get("content").and_then(Value::as_str) {
+            if !text.is_empty() {
+                out.push(Self::text_event(text));
+            }
+        }
+        if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            for call in calls {
+                let index = call
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(self.tools.len() as u64) as usize;
+                while self.tools.len() <= index {
+                    self.tools
+                        .push((String::new(), String::new(), String::new()));
+                }
+                let slot = &mut self.tools[index];
+                if let Some(id) = call.get("id").and_then(Value::as_str) {
+                    if !id.is_empty() {
+                        slot.0 = id.to_string();
+                    }
+                }
+                if let Some(name) = call.pointer("/function/name").and_then(Value::as_str) {
+                    if !name.is_empty() {
+                        slot.1.push_str(name);
+                    }
+                }
+                if let Some(args) = call.pointer("/function/arguments").and_then(Value::as_str) {
+                    slot.2.push_str(args);
+                }
+            }
+        }
+        if choice.get("finish_reason").is_some_and(|r| !r.is_null()) {
+            out.extend(self.finish());
+        }
+        out
+    }
+
+    fn finish(&mut self) -> Vec<Value> {
+        if self.finished {
+            return Vec::new();
+        }
+        self.finished = true;
+        let mut parts: Vec<Value> = Vec::new();
+        for (id, name, arguments) in self.tools.drain(..) {
+            if name.is_empty() {
+                continue;
+            }
+            let args: Value = serde_json::from_str(&arguments).unwrap_or_else(|_| json!({}));
+            parts.push(json!({"functionCall": {"id": id, "name": name, "args": args}}));
+        }
+        let mut candidate = json!({
+            "content": {"role": "model", "parts": parts}
+        });
+        // No finishReason STOP alongside functionCall parts, or AGY
+        // ends the turn instead of executing the tool.
+        if candidate["content"]["parts"]
+            .as_array()
+            .is_some_and(|p| p.is_empty())
+        {
+            candidate["content"]["parts"] = json!([{"text": ""}]);
+            candidate["finishReason"] = json!("STOP");
+        }
+        let mut event = json!({"candidates": [candidate]});
+        if let Some(usage) = self.usage.take() {
+            event["usageMetadata"] = json!({
+                "promptTokenCount": usage.get("prompt_tokens").cloned().unwrap_or(json!(0)),
+                "candidatesTokenCount": usage.get("completion_tokens").cloned().unwrap_or(json!(0)),
+            });
+        }
+        vec![event]
+    }
+}
+
+struct OfflineGeminiStreamState {
+    stream:
+        std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    buffer: String,
+    translator: GeminiChatStream,
+    /// Reused DSML hold/convert layer so a local model emitting
+    /// DSML text still becomes real functionCall parts for AGY.
+    dsml: GeminiDsmlState,
+    upstream_done: bool,
+    finished: bool,
+}
+
+fn offline_gemini_stream_response(
+    resp: reqwest::Response,
+    declared: Vec<String>,
+    diag: Option<DiagSink>,
+) -> Response {
+    let state = OfflineGeminiStreamState {
+        stream: Box::pin(resp.bytes_stream()),
+        buffer: String::new(),
+        translator: GeminiChatStream::default(),
+        dsml: GeminiDsmlState {
+            stream: Box::pin(futures_util::stream::empty()),
+            buffer: String::new(),
+            pending: VecDeque::new(),
+            held_text: String::new(),
+            holding: false,
+            diag,
+            diag_call_names: Vec::new(),
+            diag_recorded: false,
+            emitted_text: String::new(),
+            prev_snapshot: String::new(),
+            last_event: None,
+            upstream_done: false,
+            finished: false,
+            declared,
+        },
+        upstream_done: false,
+        finished: false,
+    };
+    let stream = futures_util::stream::unfold(state, |mut st| async move {
+        loop {
+            if let Some(event) = st.dsml.pending.pop_front() {
+                return Some((Ok::<Bytes, std::io::Error>(Bytes::from(event)), st));
+            }
+            if st.finished {
+                return None;
+            }
+            if st.upstream_done {
+                for event in st.translator.finish() {
+                    st.dsml.feed_event(event);
+                }
+                st.dsml.finish();
+                st.finished = true;
+                continue;
+            }
+            // Phone inference idle budget between chunks.
+            let next = tokio::time::timeout(OFFLINE_TIMEOUT, st.stream.next())
+                .await
+                .unwrap_or(None);
+            match next {
+                Some(Ok(bytes)) => {
+                    st.buffer.push_str(&String::from_utf8_lossy(&bytes));
+                    while let Some(pos) = st.buffer.find("\n\n") {
+                        let block: String = st.buffer.drain(..pos + 2).collect();
+                        for line in block.lines() {
+                            let Some(data) = line.strip_prefix("data:") else {
+                                continue;
+                            };
+                            let data = data.trim();
+                            if data == "[DONE]" {
+                                st.upstream_done = true;
+                            } else if let Ok(chunk) = serde_json::from_str::<Value>(data) {
+                                for event in st.translator.feed(&chunk) {
+                                    st.dsml.feed_event(event);
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(Err(_)) | None => {
+                    let rest = std::mem::take(&mut st.buffer);
+                    for line in rest.lines() {
+                        if let Some(data) = line.strip_prefix("data:") {
+                            let data = data.trim();
+                            if data != "[DONE]" {
+                                if let Ok(chunk) = serde_json::from_str::<Value>(data) {
+                                    for event in st.translator.feed(&chunk) {
+                                        st.dsml.feed_event(event);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    st.upstream_done = true;
+                }
+            }
+        }
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| {
+            error_response(ProxyFormat::Chat, StatusCode::BAD_GATEWAY, "proxy error")
+        })
+}
+
 /// AGY Gemini request answered by the offline llama-server.
-/// Err(()) = retryable failure for combo fallthrough.
+/// Streaming requests really stream: llama-server is asked for a
+/// Chat Completions stream and each chunk is translated to a
+/// Gemini SSE event as it arrives, instead of buffering the whole
+/// reply and sending one event at the end.
 async fn offline_gemini_attempt(
     ctx: &ProxyContext,
     req_value: &Value,
     want_sse: bool,
-) -> Result<Response, ()> {
+    declared: &[String],
+    diag: Option<&Arc<AgyDiagLog>>,
+) -> Result<Response, OfflineFailure> {
+    // Diagnostics only for generate calls; countTokens etc. pass
+    // through unrecorded (diag = None from the caller).
+    let record = |status: Option<u16>, has_call: Option<bool>, names: &[String]| {
+        if let Some(log) = diag {
+            log.record_response("offline", status, has_call, names);
+        }
+    };
     if ctx.offline_model.is_empty() {
-        return Err(());
+        return Err(OfflineFailure::Retryable);
     }
-    let chat_body = gemini_to_chat(req_value, &ctx.offline_model);
+    let mut chat_body = gemini_to_chat(req_value, &ctx.offline_model);
+    chat_body["stream"] = json!(want_sse);
+    if want_sse {
+        chat_body["stream_options"] = json!({ "include_usage": true });
+    }
     let client = http_client();
     let sent = tokio::time::timeout(
-        PRIMARY_TIMEOUT,
+        OFFLINE_TIMEOUT,
         client
             .post(format!(
                 "http://127.0.0.1:{}/v1/chat/completions",
                 crate::offline::OFFLINE_PORT
             ))
-            .bearer_auth("offline")
+            .bearer_auth(&ctx.offline_key)
             .header(header::CONTENT_TYPE, "application/json")
             .json(&chat_body)
             .send(),
     )
     .await;
     let resp = match sent {
-        Ok(Ok(resp)) if resp.status().is_success() => resp,
-        _ => return Err(()),
+        Ok(Ok(resp)) => resp,
+        _ => {
+            record(None, None, &[]);
+            return Err(OfflineFailure::Retryable);
+        }
     };
-    let chat: Value = resp.json().await.map_err(|_| ())?;
-    let gemini = chat_to_gemini(&chat);
-    if want_sse {
-        let body = format!("data: {gemini}\n\n");
-        Ok(Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "text/event-stream")
-            .header(header::CACHE_CONTROL, "no-store")
-            .body(Body::from(body))
-            .map_err(|_| ())?)
-    } else {
-        Ok(Json(gemini).into_response())
+    if !resp.status().is_success() {
+        record(Some(resp.status().as_u16()), None, &[]);
+        let bytes = tokio::time::timeout(OFFLINE_TIMEOUT, resp.bytes())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+            if let Some(message) = context_error_message(&value, ctx.offline_ctx) {
+                return Err(OfflineFailure::Preserved(gemini_error_response(
+                    StatusCode::BAD_REQUEST,
+                    &message,
+                )));
+            }
+        }
+        return Err(OfflineFailure::Retryable);
     }
+    if want_sse {
+        return Ok(offline_gemini_stream_response(
+            resp,
+            declared.to_vec(),
+            diag.map(|log| (log.clone(), "offline", 200)),
+        ));
+    }
+    let chat: Value = match tokio::time::timeout(OFFLINE_TIMEOUT, resp.json()).await {
+        Ok(Ok(chat)) => chat,
+        _ => {
+            record(Some(200), None, &[]);
+            return Err(OfflineFailure::Retryable);
+        }
+    };
+    let mut gemini = chat_to_gemini(&chat);
+    transform_gemini_dsml(&mut gemini, declared);
+    let names: Vec<String> = gemini
+        .pointer("/candidates/0/content/parts")
+        .and_then(Value::as_array)
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|p| {
+                    p.pointer("/functionCall/name")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    record(Some(200), Some(!names.is_empty()), &names);
+    Ok(Json(gemini).into_response())
 }
 
 /// Gemini-native front for AGY: forwards `/proxy/v1beta/...` to 9router
@@ -2654,10 +3457,23 @@ async fn proxy_gemini_primary(
     let req_value: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
     let declared = declared_tool_names(&req_value);
     let guard = gemini_request_needs_guard(&req_value, &declared);
-    let path = rewrite_gemini_model_path(&rest, &ctx.preset.model);
+    // AGY-specific model/combo when picked, else the preset model.
+    // Requests only reach here from an AGY process spawned in
+    // 9router/offline mode; a built-in-source session never points
+    // at the proxy, and an already-running proxy session keeps
+    // working after a source switch (new source = new session).
+    let path = rewrite_gemini_model_path(&rest, ctx.preset.agy_effective_model());
     let query = uri.query().map(|q| format!("?{q}")).unwrap_or_default();
     let url = format!("{}/v1beta/{}{}", ctx.preset.root, path, query);
     let client = http_client();
+    // Diagnostics only for generate calls (see proxy_gemini).
+    let is_generate = rest.contains("GenerateContent");
+    let diag = is_generate.then_some(&state.agy_diag);
+    let record = |status: Option<u16>| {
+        if let Some(log) = diag {
+            log.record_response("nine", status, None, &[]);
+        }
+    };
     if !guard {
         // Normal chat: stream through untouched (DSML transform only).
         let req = client
@@ -2674,27 +3490,47 @@ async fn proxy_gemini_primary(
                     .and_then(|v| v.to_str().ok())
                     .is_some_and(|ct| ct.contains("text/event-stream"));
                 if is_sse && resp.status().is_success() {
-                    gemini_dsml_stream_response(resp, declared)
+                    let status = resp.status().as_u16();
+                    gemini_dsml_stream_response(
+                        resp,
+                        declared,
+                        diag.map(|log| (log.clone(), "nine", status)),
+                    )
                 } else if resp.status().is_success() {
                     let status = StatusCode::from_u16(resp.status().as_u16())
                         .unwrap_or(StatusCode::BAD_GATEWAY);
                     match resp.bytes().await {
-                        Ok(bytes) => gemini_buffered_response(status, false, bytes, &declared),
-                        Err(_) => error_response(
-                            ProxyFormat::Chat,
-                            StatusCode::BAD_GATEWAY,
-                            "could not read 9router reply (AGY Gemini route)",
+                        Ok(bytes) => gemini_buffered_response(
+                            status,
+                            false,
+                            bytes,
+                            &declared,
+                            diag.map(|log| (&**log, "nine")),
                         ),
+                        Err(_) => {
+                            record(Some(status.as_u16()));
+                            error_response(
+                                ProxyFormat::Chat,
+                                StatusCode::BAD_GATEWAY,
+                                "could not read 9router reply (AGY Gemini route)",
+                            )
+                        }
                     }
                 } else {
+                    // Error body streams through unread: status is
+                    // known, functionCall presence is not.
+                    record(Some(resp.status().as_u16()));
                     passthrough_response(resp)
                 }
             }
-            Ok(Err(_)) | Err(_) => error_response(
-                ProxyFormat::Chat,
-                StatusCode::BAD_GATEWAY,
-                "could not reach 9router (AGY Gemini route)",
-            ),
+            Ok(Err(_)) | Err(_) => {
+                record(None);
+                error_response(
+                    ProxyFormat::Chat,
+                    StatusCode::BAD_GATEWAY,
+                    "could not reach 9router (AGY Gemini route)",
+                )
+            }
         };
     }
     // Guarded action request: buffer so an intention-only stall can
@@ -2702,6 +3538,7 @@ async fn proxy_gemini_primary(
     let Some((mut status, mut is_sse, mut bytes)) =
         fetch_gemini(&client, &url, &ctx.preset.api_key, body.to_vec()).await
     else {
+        record(None);
         return error_response(
             ProxyFormat::Chat,
             StatusCode::BAD_GATEWAY,
@@ -2709,7 +3546,13 @@ async fn proxy_gemini_primary(
         );
     };
     if !status.is_success() {
-        return gemini_buffered_response(status, is_sse, bytes, &declared);
+        return gemini_buffered_response(
+            status,
+            is_sse,
+            bytes,
+            &declared,
+            diag.map(|log| (&**log, "nine")),
+        );
     }
     for attempt in 0..2 {
         let (has_call, text) = gemini_response_state(&bytes, is_sse, &declared);
@@ -2744,9 +3587,14 @@ async fn proxy_gemini_primary(
             _ => break,
         }
     }
-    gemini_buffered_response(status, is_sse, bytes, &declared)
+    gemini_buffered_response(
+        status,
+        is_sse,
+        bytes,
+        &declared,
+        diag.map(|log| (&**log, "nine")),
+    )
 }
-
 
 /// AGY Gemini route with routing mode: offline-only and
 /// combo-offline-first try the local GGUF server (translated);
@@ -2763,12 +3611,46 @@ pub async fn proxy_gemini(
         Ok(ctx) => ctx,
         Err(resp) => return resp,
     };
-    let req_value: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+    let mut req_value: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+    let declared = declared_tool_names(&req_value);
     let want_sse = rest.contains("streamGenerateContent")
         || uri.query().is_some_and(|q| q.contains("alt=sse"));
+    // Tahap 5: pick the tool instruction from what AGY actually
+    // declared (eager mcp_saisoe_* vs lazy call_mcp_tool) and log
+    // the declaration. Only generate calls are logged; countTokens
+    // and friends would just be noise. Built-in-login AGY never
+    // reaches this proxy, so it produces no entries here by design.
+    let is_generate = rest.contains("GenerateContent");
+    let body_changed = if is_generate {
+        let (instruction_mode, changed) =
+            apply_agy_tool_instruction(&mut req_value, &declared);
+        state
+            .agy_diag
+            .record_request(&ctx.mode, want_sse, &declared, instruction_mode);
+        changed
+    } else {
+        false
+    };
+    let diag = is_generate.then_some(&state.agy_diag);
+    let body = if body_changed {
+        Bytes::from(req_value.to_string())
+    } else {
+        body
+    };
+    let mut preserved_offline_error: Option<Response> = None;
     if ctx.mode == "offline" || ctx.mode == "combo_offline" {
-        if let Ok(resp) = offline_gemini_attempt(&ctx, &req_value, want_sse).await {
-            return resp;
+        match offline_gemini_attempt(&ctx, &req_value, want_sse, &declared, diag).await {
+            Ok(resp) => {
+                state.record_proxy_route("offline");
+                return resp;
+            }
+            Err(OfflineFailure::Preserved(resp)) => {
+                if ctx.mode == "offline" {
+                    return resp;
+                }
+                preserved_offline_error = Some(resp);
+            }
+            Err(OfflineFailure::Retryable) => {}
         }
         if ctx.mode == "offline" {
             return error_response(
@@ -2778,40 +3660,114 @@ pub async fn proxy_gemini(
             );
         }
     }
-    let resp = proxy_gemini_primary(state, axum::extract::Path(rest), uri, headers, body).await;
-    if ctx.mode == "combo"
-        && (resp.status().as_u16() == 429 || resp.status().as_u16() >= 500)
-    {
-        if let Ok(offline_resp) = offline_gemini_attempt(&ctx, &req_value, want_sse).await {
-            return offline_resp;
+    let resp =
+        proxy_gemini_primary(state.clone(), axum::extract::Path(rest), uri, headers, body).await;
+    if ctx.mode == "combo" && (resp.status().as_u16() == 429 || resp.status().as_u16() >= 500) {
+        match offline_gemini_attempt(&ctx, &req_value, want_sse, &declared, diag).await {
+            Ok(offline_resp) => {
+                state.record_proxy_route("offline");
+                return offline_resp;
+            }
+            Err(OfflineFailure::Preserved(preserved)) => return preserved,
+            Err(OfflineFailure::Retryable) => {}
+        }
+    }
+    if resp.status().is_success() {
+        state.record_proxy_route("nine");
+        return resp;
+    }
+    // combo_offline: 9router failed too; the clear offline error
+    // (e.g. context too long) beats a generic gateway error.
+    if let Some(preserved) = preserved_offline_error {
+        if resp.status().as_u16() == 429 || resp.status().as_u16() >= 500 {
+            return preserved;
         }
     }
     resp
 }
 
-/// `GET /proxy/v1beta/models`: the combo as a Gemini model list, so AGY
-/// model discovery sees the preset instead of only built-in labels.
+/// `GET /proxy/v1beta/models`: model discovery for AGY. In offline
+/// mode this lists the downloaded GGUF models (selected first),
+/// never the 9router combo; combo modes list the combo plus the
+/// offline model so the picker can show both.
 pub async fn proxy_gemini_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let ctx = match proxy_context(&state, &headers).await {
         Ok(ctx) => ctx,
         Err(resp) => return resp,
     };
-    let mut models = Vec::new();
-    if !ctx.preset.model.trim().is_empty() {
-        models.push(json!({
-            "name": format!("models/{}", ctx.preset.model),
-            "displayName": format!("9router ({})", ctx.preset.model),
-            "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"]
-        }));
-    }
-    Json(json!({ "models": models })).into_response()
+    Json(gemini_model_catalog(
+        &ctx.mode,
+        ctx.preset.agy_effective_model(),
+        &ctx.offline_model,
+        &ctx.offline_models,
+        ctx.offline_ctx,
+    ))
+    .into_response()
 }
 
-/// Model catalog served locally at `/proxy/v1/models`: the configured
-/// 9router combo plus the NVIDIA backup model. Context/output limits
-/// are conservative defaults, not provider data.
-pub fn model_catalog(preset_model: &str, nvidia_model: Option<&str>) -> Value {
-    fn entry(id: &str, owned_by: &str) -> Value {
+pub fn gemini_model_catalog(
+    mode: &str,
+    preset_model: &str,
+    offline_model: &str,
+    offline_models: &[String],
+    offline_ctx: u32,
+) -> Value {
+    fn entry(name: &str, display: String, ctx: Option<u32>) -> Value {
+        let mut v = json!({
+            "name": format!("models/{name}"),
+            "displayName": display,
+            "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"]
+        });
+        if let Some(ctx) = ctx {
+            v["inputTokenLimit"] = json!(ctx);
+        }
+        v
+    }
+    let mut models = Vec::new();
+    if mode != "offline" && !preset_model.trim().is_empty() {
+        models.push(entry(
+            preset_model,
+            format!("9router ({preset_model})"),
+            None,
+        ));
+    }
+    if mode != "nine" {
+        // Selected model first, then the other downloaded GGUFs.
+        let mut names: Vec<&str> = Vec::new();
+        if !offline_model.trim().is_empty() {
+            names.push(offline_model);
+        }
+        for name in offline_models {
+            if !names.contains(&name.as_str()) {
+                names.push(name);
+            }
+        }
+        for name in names {
+            models.push(entry(
+                name,
+                format!("Offline GGUF ({name})"),
+                Some(offline_ctx),
+            ));
+        }
+    }
+    json!({ "models": models })
+}
+
+/// Model catalog served locally at `/proxy/v1/models` (the model
+/// picker engines discover from). Offline mode lists only the
+/// downloaded GGUF models with the real llama-server context,
+/// selected first; other modes list the 9router combo, the NVIDIA
+/// backup, and (combo) the offline model. Cloud context/output
+/// limits are conservative defaults, not provider data.
+pub fn model_catalog(
+    mode: &str,
+    preset_model: &str,
+    nvidia_model: Option<&str>,
+    offline_model: &str,
+    offline_models: &[String],
+    offline_ctx: u32,
+) -> Value {
+    fn entry(id: &str, owned_by: &str, context: u64, output: u64) -> Value {
         json!({
             "id": id,
             "object": "model",
@@ -2823,18 +3779,36 @@ pub fn model_catalog(preset_model: &str, nvidia_model: Option<&str>) -> Value {
             "apiBackend": "responses",
             "supportsReasoning": true,
             "supportsReasoningEffort": true,
-            "contextWindow": 200000,
-            "maxCompletionTokens": 32000,
-            "limit": { "context": 200000, "output": 32000 }
+            "contextWindow": context,
+            "maxCompletionTokens": output,
+            "limit": { "context": context, "output": output }
         })
     }
     let mut data = Vec::new();
-    if !preset_model.trim().is_empty() {
-        data.push(entry(preset_model, "9router"));
+    if mode != "offline" && !preset_model.trim().is_empty() {
+        data.push(entry(preset_model, "9router", 200000, 32000));
     }
-    if let Some(model) = nvidia_model.filter(|m| !m.trim().is_empty()) {
-        if model != preset_model {
-            data.push(entry(model, "nvidia"));
+    if mode != "offline" {
+        if let Some(model) = nvidia_model.filter(|m| !m.trim().is_empty()) {
+            if model != preset_model {
+                data.push(entry(model, "nvidia", 200000, 32000));
+            }
+        }
+    }
+    if mode != "nine" {
+        let mut names: Vec<&str> = Vec::new();
+        if !offline_model.trim().is_empty() {
+            names.push(offline_model);
+        }
+        for name in offline_models {
+            if !names.contains(&name.as_str()) {
+                names.push(name);
+            }
+        }
+        for name in names {
+            if !data.iter().any(|e| e["id"] == json!(name)) {
+                data.push(entry(name, "offline-gguf", u64::from(offline_ctx), 4096));
+            }
         }
     }
     let first = data
@@ -2863,8 +3837,12 @@ pub async fn proxy_models(State(state): State<AppState>, headers: HeaderMap) -> 
         Err(resp) => return resp,
     };
     Json(model_catalog(
+        &ctx.mode,
         &ctx.preset.model,
         ctx.nvidia.as_ref().map(|n| n.model.as_str()),
+        &ctx.offline_model,
+        &ctx.offline_models,
+        ctx.offline_ctx,
     ))
     .into_response()
 }
@@ -2872,6 +3850,40 @@ pub async fn proxy_models(State(state): State<AppState>, headers: HeaderMap) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_plan_offline_never_falls_back_to_cloud() {
+        // Even with NVIDIA configured, offline-only tries nothing else.
+        assert_eq!(route_plan("offline", true), vec![Upstream::Offline]);
+        assert_eq!(route_plan("offline", false), vec![Upstream::Offline]);
+        assert_eq!(
+            route_plan("nine", true),
+            vec![Upstream::NineRouter, Upstream::Nvidia]
+        );
+        assert_eq!(route_plan("nine", false), vec![Upstream::NineRouter]);
+        assert_eq!(
+            route_plan("combo", true),
+            vec![Upstream::NineRouter, Upstream::Offline, Upstream::Nvidia]
+        );
+        assert_eq!(
+            route_plan("combo_offline", false),
+            vec![Upstream::Offline, Upstream::NineRouter]
+        );
+    }
+
+    #[tokio::test]
+    async fn preserved_nine_router_error_keeps_status_and_message() {
+        let body = Bytes::from(r#"{"error":{"message":"quota habis, coba lagi besok"}}"#);
+        let resp = PreservedError {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            content_type: "application/json".into(),
+            body: body.clone(),
+        }
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        assert_eq!(bytes, body);
+    }
 
     #[test]
     fn gemini_offline_translation_roundtrip() {
@@ -2887,22 +3899,34 @@ mod tests {
         let chat = gemini_to_chat(&req, "qwen.gguf");
         assert_eq!(chat["model"], json!("qwen.gguf"));
         assert_eq!(chat["messages"][0]["role"], json!("system"));
-        assert_eq!(chat["messages"][2]["tool_calls"][0]["function"]["name"], json!("mcp_saisoe_browser_status"));
+        assert_eq!(
+            chat["messages"][2]["tool_calls"][0]["function"]["name"],
+            json!("mcp_saisoe_browser_status")
+        );
         assert_eq!(chat["messages"][3]["role"], json!("tool"));
-        assert_eq!(chat["tools"][0]["function"]["name"], json!("mcp_saisoe_browser_status"));
+        assert_eq!(
+            chat["tools"][0]["function"]["name"],
+            json!("mcp_saisoe_browser_status")
+        );
         let reply = json!({"choices": [{"message": {"content": "siap", "tool_calls": [
             {"id": "c2", "type": "function", "function": {"name": "mcp_saisoe_browser_open", "arguments": "{\"url\":\"https://example.com\"}"}}
         ]}}], "usage": {"prompt_tokens": 3, "completion_tokens": 5}});
         let gemini = chat_to_gemini(&reply);
         let parts = &gemini["candidates"][0]["content"]["parts"];
         assert_eq!(parts[0]["text"], json!("siap"));
-        assert_eq!(parts[1]["functionCall"]["name"], json!("mcp_saisoe_browser_open"));
-        assert_eq!(parts[1]["functionCall"]["args"]["url"], json!("https://example.com"));
+        assert_eq!(
+            parts[1]["functionCall"]["name"],
+            json!("mcp_saisoe_browser_open")
+        );
+        assert_eq!(
+            parts[1]["functionCall"]["args"]["url"],
+            json!("https://example.com")
+        );
     }
 
     #[test]
     fn model_catalog_lists_combo_and_backup() {
-        let catalog = model_catalog("Buddy", Some("nvidia/model-x"));
+        let catalog = model_catalog("nine", "Buddy", Some("nvidia/model-x"), "", &[], 16384);
         let data = catalog["data"].as_array().unwrap();
         assert_eq!(data.len(), 2);
         assert_eq!(catalog["default_model_id"], json!("Buddy"));
@@ -2910,8 +3934,156 @@ mod tests {
             assert_eq!(entry["limit"]["context"], json!(200000));
             assert_eq!(entry["limit"]["output"], json!(32000));
         }
-        let solo = model_catalog("Buddy", None);
+        let solo = model_catalog("nine", "Buddy", None, "", &[], 16384);
         assert_eq!(solo["data"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn context_overflow_error_translated_with_numbers() {
+        // llama.cpp shape from Kyra's phone (Codex: 8507 > 4096).
+        let body = json!({"error": {
+            "code": 400,
+            "message": "request (8507 tokens) exceeds the available context size (4096 tokens), try increasing it",
+            "type": "exceed_context_size_error",
+            "n_prompt_tokens": 8507,
+            "n_ctx": 4096
+        }});
+        let msg = context_error_message(&body, 16384).unwrap();
+        assert!(msg.contains("8507"), "{msg}");
+        assert!(msg.contains("4096"), "{msg}");
+        assert!(msg.contains("16384"), "{msg}");
+        assert!(msg.contains("Settings"), "{msg}");
+        // Message-only shape (Claude Code: 14782) parses both numbers.
+        let body = json!({"error": {"message":
+            "request (14782 tokens) exceeds the available context size (4096 tokens), try increasing it"}});
+        let msg = context_error_message(&body, 4096).unwrap();
+        assert!(msg.contains("14782") && msg.contains("4096"), "{msg}");
+        // No numbers at all: configured context fills in.
+        let body = json!({"error": {"type": "context_length_exceeded", "message": "context length exceeded"}});
+        let msg = context_error_message(&body, 8192).unwrap();
+        assert!(msg.contains("8192"), "{msg}");
+        // Other errors are not context errors.
+        assert!(
+            context_error_message(&json!({"error": {"message": "quota habis"}}), 16384).is_none()
+        );
+        assert!(context_error_message(&json!({"choices": []}), 16384).is_none());
+    }
+
+    #[test]
+    fn gemini_offline_stream_emits_incrementally_and_accumulates_tools() {
+        let mut stream = GeminiChatStream::default();
+        // Text arrives chunk by chunk, before any finish.
+        let first = stream
+            .feed(&json!({"choices": [{"delta": {"content": "Halo "}, "finish_reason": null}]}));
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            first[0]["candidates"][0]["content"]["parts"][0]["text"],
+            json!("Halo ")
+        );
+        assert!(first[0]["candidates"][0].get("finishReason").is_none());
+        let second = stream
+            .feed(&json!({"choices": [{"delta": {"content": "dunia"}, "finish_reason": null}]}));
+        assert_eq!(
+            second[0]["candidates"][0]["content"]["parts"][0]["text"],
+            json!("dunia")
+        );
+        // Tool call split across chunks accumulates by index.
+        assert!(stream
+            .feed(&json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "c1", "function": {"name": "browser_open", "arguments": "{\"url\":"}}
+        ]}, "finish_reason": null}]}))
+            .is_empty());
+        assert!(stream
+            .feed(&json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"arguments": "\"https://example.com\"}"}}
+        ]}, "finish_reason": null}]}))
+            .is_empty());
+        let done = stream.feed(&json!({
+            "choices": [{"delta": {}, "finish_reason": "tool_calls"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+        }));
+        assert_eq!(done.len(), 1);
+        let parts = &done[0]["candidates"][0]["content"]["parts"];
+        assert_eq!(parts[0]["functionCall"]["name"], json!("browser_open"));
+        assert_eq!(
+            parts[0]["functionCall"]["args"]["url"],
+            json!("https://example.com")
+        );
+        // No STOP next to functionCall (AGY must execute the tool),
+        // and finish is idempotent.
+        assert!(done[0]["candidates"][0].get("finishReason").is_none());
+        assert!(stream.finish().is_empty());
+
+        // Plain text stream ends with STOP + usage.
+        let mut plain = GeminiChatStream::default();
+        plain.feed(&json!({"choices": [{"delta": {"content": "ok"}, "finish_reason": null}]}));
+        let done = plain.feed(&json!({
+            "choices": [{"delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 1}
+        }));
+        assert_eq!(done[0]["candidates"][0]["finishReason"], json!("STOP"));
+        assert_eq!(done[0]["usageMetadata"]["promptTokenCount"], json!(3));
+    }
+
+    #[test]
+    fn offline_catalog_lists_only_gguf_selected_first() {
+        let downloaded = vec!["a.gguf".to_string(), "b.gguf".to_string()];
+        let catalog = model_catalog(
+            "offline",
+            "Buddy",
+            Some("nvidia/x"),
+            "b.gguf",
+            &downloaded,
+            16384,
+        );
+        let data = catalog["data"].as_array().unwrap();
+        let ids: Vec<&str> = data.iter().map(|e| e["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["b.gguf", "a.gguf"]);
+        assert_eq!(catalog["default_model_id"], json!("b.gguf"));
+        for entry in data {
+            assert_eq!(entry["owned_by"], json!("offline-gguf"));
+            assert_eq!(entry["limit"]["context"], json!(16384));
+        }
+        // Selected but nothing downloaded yet: still shows the pick.
+        let catalog = model_catalog("offline", "Buddy", None, "b.gguf", &[], 8192);
+        assert_eq!(catalog["data"].as_array().unwrap().len(), 1);
+        // Combo shows combo + offline; nine shows no offline.
+        let combo = model_catalog("combo", "Buddy", None, "b.gguf", &downloaded, 16384);
+        let ids: Vec<&str> = combo["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["Buddy", "b.gguf", "a.gguf"]);
+        let nine = model_catalog("nine", "Buddy", None, "b.gguf", &downloaded, 16384);
+        assert_eq!(nine["data"].as_array().unwrap().len(), 1);
+
+        let gemini = gemini_model_catalog("offline", "Buddy", "b.gguf", &downloaded, 16384);
+        let models = gemini["models"].as_array().unwrap();
+        assert_eq!(models[0]["name"], json!("models/b.gguf"));
+        assert_eq!(models[0]["inputTokenLimit"], json!(16384));
+        assert!(models
+            .iter()
+            .all(|m| !m["name"].as_str().unwrap().contains("Buddy")));
+        let gemini_nine = gemini_model_catalog("nine", "Buddy", "b.gguf", &downloaded, 16384);
+        assert_eq!(gemini_nine["models"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn gemini_stream_final_stop_event_is_not_dropped() {
+        // Text chunk, then a final event with only finishReason:
+        // both must reach AGY or the turn never closes.
+        let bytes = b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"halo\"}]}}]}\n\ndata: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+        let out = String::from_utf8(transform_sse_bytes(bytes, &[]).to_vec()).unwrap();
+        assert!(out.contains("halo"), "{out}");
+        assert!(out.contains("STOP"), "{out}");
+    }
+
+    #[test]
+    fn offline_timeout_is_longer_than_cloud() {
+        assert!(OFFLINE_TIMEOUT > PRIMARY_TIMEOUT);
+        assert_eq!(PRIMARY_TIMEOUT, Duration::from_secs(120));
     }
 
     #[test]
@@ -3373,7 +4545,10 @@ mod tests {
     fn intention_only_stall_detected_and_retried() {
         // Exact v1.4.30 Poco replies: correct tool name known, but
         // only intention written, turn stopped, no tool call.
-        let declared = vec!["mcp_saisoe_browser_status".to_string(), "mcp_saisoe_browser_open".to_string()];
+        let declared = vec![
+            "mcp_saisoe_browser_status".to_string(),
+            "mcp_saisoe_browser_open".to_string(),
+        ];
         for text in [
             "Let me check the browser status and tool availability directly.",
             "Ada. Saya bisa memakai browser bawaan lewat MCP saisoe. Saya cek langsung dulu apakah tool-nya bisa diakses sekarang.\n\nLet me check the browser status and tool availability directly.",
@@ -3458,6 +4633,122 @@ mod tests {
         assert!(has_call3);
         let out3 = transform_sse_bytes(sse3.as_bytes(), &declared);
         let out3 = String::from_utf8_lossy(&out3);
-        assert!(out3.contains("functionCall") && out3.contains("mcp_saisoe_browser_status"), "{out3}");
+        assert!(
+            out3.contains("functionCall") && out3.contains("mcp_saisoe_browser_status"),
+            "{out3}"
+        );
+    }
+
+    #[test]
+    fn agy_lazy_instruction_only_when_no_eager_names_declared() {
+        // Eager: mcp_saisoe_* declared -> body untouched, exact-name
+        // instruction stands as before.
+        let mut eager_body = json!({"systemInstruction":{"parts":[{"text":"sys"}]},
+            "contents":[{"role":"user","parts":[{"text":"cek browser"}]}],
+            "tools":[{"functionDeclarations":[
+                {"name":"mcp_saisoe_browser_status"},
+                {"name":"call_mcp_tool"}]}]});
+        let declared = declared_tool_names(&eager_body);
+        let before = eager_body.clone();
+        assert_eq!(
+            apply_agy_tool_instruction(&mut eager_body, &declared),
+            ("eager_exact", false)
+        );
+        assert_eq!(eager_body, before);
+
+        // Lazy: no mcp_saisoe_*, call_mcp_tool declared with its own
+        // schema field names -> instruction uses those exact fields,
+        // ServerName "saisoe", plain ToolName example.
+        let mut lazy_body = json!({"systemInstruction":{"parts":[{"text":"sys"}]},
+            "contents":[{"role":"user","parts":[{"text":"cek browser"}]}],
+            "tools":[{"functionDeclarations":[
+                {"name":"view_file"},
+                {"name":"call_mcp_tool","parameters":{"type":"object","properties":{
+                    "ServerName":{"type":"string"},
+                    "ToolName":{"type":"string"},
+                    "Arguments":{"type":"object"}}}}]}]});
+        let declared = declared_tool_names(&lazy_body);
+        assert_eq!(
+            apply_agy_tool_instruction(&mut lazy_body, &declared),
+            ("lazy_call_mcp_tool", true)
+        );
+        let parts = lazy_body["systemInstruction"]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        let injected = parts[1]["text"].as_str().unwrap();
+        assert!(injected.contains(AGY_LAZY_MARKER));
+        assert!(injected.contains("ServerName=\"saisoe\""));
+        assert!(injected.contains("ToolName=\"browser_status\""));
+        assert!(injected.contains("browser_open"));
+        assert!(injected.contains("do NOT invent mcp_saisoe_*"));
+        // Idempotent: a replayed/retried body is not annotated twice.
+        assert_eq!(
+            apply_agy_tool_instruction(&mut lazy_body, &declared),
+            ("lazy_call_mcp_tool", false)
+        );
+        assert_eq!(
+            lazy_body["systemInstruction"]["parts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        // The offline translation carries the injected instruction.
+        let chat = gemini_to_chat(&lazy_body, "local.gguf");
+        assert!(chat["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("call_mcp_tool"));
+
+        // Neither eager nor call_mcp_tool: nothing to direct the
+        // model to; body untouched, mode says so for the log.
+        let mut none_body = json!({"contents":[{"role":"user","parts":[{"text":"halo"}]}],
+            "tools":[{"functionDeclarations":[{"name":"view_file"}]}]});
+        let declared = declared_tool_names(&none_body);
+        let before = none_body.clone();
+        assert_eq!(
+            apply_agy_tool_instruction(&mut none_body, &declared),
+            ("none_declared", false)
+        );
+        assert_eq!(none_body, before);
+
+        // Lazy without a systemInstruction: one is created.
+        let mut bare = json!({"contents":[],
+            "tools":[{"functionDeclarations":[{"name":"call_mcp_tool"}]}]});
+        let declared = declared_tool_names(&bare);
+        assert_eq!(
+            apply_agy_tool_instruction(&mut bare, &declared),
+            ("lazy_call_mcp_tool", true)
+        );
+        assert!(bare["systemInstruction"]["parts"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("ServerName=\"saisoe\""));
+    }
+
+    #[test]
+    fn response_call_names_for_diagnostics() {
+        let declared = vec![
+            "mcp_saisoe_browser_status".to_string(),
+            "call_mcp_tool".to_string(),
+        ];
+        // Native call, name repaired to the declared form.
+        let body = json!({"candidates":[{"content":{"role":"model","parts":[
+            {"functionCall":{"name":"BrowserStatus","args":{}}}]}}]});
+        assert_eq!(
+            gemini_response_call_names(body.to_string().as_bytes(), false, &declared),
+            vec!["mcp_saisoe_browser_status".to_string()]
+        );
+        // Lazy dispatch call is reported by its declared name.
+        let lazy = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"call_mcp_tool\",\"args\":{\"ServerName\":\"saisoe\",\"ToolName\":\"browser_status\"}}}]}}]}\n\n";
+        assert_eq!(
+            gemini_response_call_names(lazy.as_bytes(), true, &declared),
+            vec!["call_mcp_tool".to_string()]
+        );
+        // Text-only reply: no names (has_function_call=false in log).
+        let text = json!({"candidates":[{"content":{"role":"model","parts":[
+            {"text":"Let me check now."}]}}]});
+        assert!(
+            gemini_response_call_names(text.to_string().as_bytes(), false, &declared).is_empty()
+        );
     }
 }

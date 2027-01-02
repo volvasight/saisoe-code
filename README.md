@@ -115,10 +115,13 @@ Tab **Settings → Models** menampung pengaturan model:
   engine** mengarahkan semua engine ke model lokal lewat proxy daemon
   (preset 9router/Buddy tidak berubah, satu ketuk kembali). Jujur:
   model 1.5-3B di HP 6 GB lambat dan tool-calling-nya lemah — ini
-  cadangan saat offline, bukan pengganti Buddy. Catatan build tes
-  v1.4.32: paket `llama-cpp` terverifikasi bisa dipasang lewat jalur
-  aplikasi, tetapi eksekusi `llama-server` di HP ARM64 asli belum
-  terbukti saat build ini dibuat — itu yang dites dari tab Packages.
+  cadangan saat offline, bukan pengganti Buddy. Catatan jujur
+  v1.4.33: di HP Kyra paket `llama-cpp` sudah terpasang,
+  `llama-server` jalan, dan request sampai ke model lokal, tetapi
+  gagal di batas konteks 4096 (Codex butuh 8507 token, Claude Code
+  14782). Perilaku tahap 1-5 build ini (routing offline per engine,
+  konteks yang bisa diatur, sumber model AGY, diagnostik browser
+  AGY) belum terbukti di HP; browser AGY tidak diklaim beres.
 - **NVIDIA NIM (backup 9router)** — menerima banyak key `nvapi-` (satu per
   baris) dan satu model NIM hosted. Bila terisi, engine preset (Claude
   Code, Codex, OpenCode, Direct API) melewati proxy daemon

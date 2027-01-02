@@ -1277,6 +1277,19 @@ code {
   margin-top: 8px;
 }
 
+.msg-route-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-muted);
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.35));
+  border-radius: 999px;
+  padding: 2px 8px;
+  min-height: 22px;
+}
+
 .msg-copy-btn {
   display: inline-flex;
   align-items: center;
@@ -3116,6 +3129,11 @@ code {
   max-height: 180px;
   overflow-y: auto;
   white-space: pre-wrap;
+}
+
+.agy-diag-log {
+  max-height: 320px;
+  overflow-wrap: anywhere;
 }
 
 .bridge-form {

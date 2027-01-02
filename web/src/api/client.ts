@@ -53,7 +53,7 @@ export interface Session {
 
 export type CanonicalEventKind =
   | { type: "user_message"; text: string }
-  | { type: "assistant_message"; text: string }
+  | { type: "assistant_message"; text: string; route?: string }
   | { type: "thinking"; text: string }
   | { type: "tool_call"; call_id: string; tool_name: string; args: Record<string, unknown> }
   | { type: "tool_result"; call_id: string; tool_name: string; output: string; is_error: boolean }
@@ -501,6 +501,10 @@ export interface NineRouterStatus {
   configured: boolean;
   base_url: string;
   model: string;
+  /** AGY model source: "builtin" (agy login) | "nine_router". */
+  agy_source: string;
+  /** AGY-specific 9router model/combo; "" follows the preset model. */
+  agy_model: string;
   key_configured: boolean;
   key_hint: string;
   error: string | null;
@@ -520,6 +524,9 @@ export interface OfflineStatus {
   pid: number | null;
   port: number;
   base_url: string;
+  openai_base_url: string;
+  api_key: string;
+  mode: string;
   active_model: string | null;
   preset_active: boolean;
   preset_model: string;
@@ -531,6 +538,15 @@ export interface OfflineStatus {
   } | null;
   ram_total_mb: number;
   ram_available_mb: number;
+  /** Effective llama-server context for the next start. */
+  context_size: number;
+  /** Context the running server was started with, if running. */
+  context_running: number | null;
+  context_options: { size: number; est_ram_mb: number; fits_available: boolean }[];
+  /** Model the RAM estimates were computed for. */
+  context_model: string;
+  /** Pre-start RAM warning for the effective context, if any. */
+  context_warning: string | null;
   log_tail: string[];
 }
 
@@ -596,6 +612,33 @@ export interface ShellTestResult {
   exit_code: number | null;
   stdout: string;
   stderr: string;
+}
+
+export interface AgyDiagEntry {
+  seq: number;
+  ts: string;
+  kind: string;
+  route?: string;
+  stream?: boolean;
+  instruction_mode?: string;
+  declared_tools?: string[];
+  saisoe_eager_declared?: boolean;
+  call_mcp_tool_declared?: boolean;
+  status?: number;
+  has_function_call?: boolean;
+  function_call_names?: string[];
+  token_present?: boolean;
+  session_id_present?: boolean;
+  daemon_url_present?: boolean;
+  engine?: string;
+  verified?: boolean;
+  line: string;
+}
+
+export interface AgyDiagnostics {
+  capacity: number;
+  max_file_bytes: number;
+  entries: AgyDiagEntry[];
 }
 
 export interface EngineSupport {
@@ -701,6 +744,9 @@ export const api = {
   getInfo: () => req<DaemonInfo>("/api/info"),
   shellTest: () =>
     req<ShellTestResult>("/api/system/shell-test", { method: "POST" }),
+  agyDiagnostics: () => req<AgyDiagnostics>("/api/diagnostics/agy"),
+  clearAgyDiagnostics: () =>
+    req<{ ok: boolean }>("/api/diagnostics/agy", { method: "DELETE" }),
   listProjects: () => req<Project[]>("/api/projects"),
   createProject: (name: string, root_path: string, init_git: boolean) =>
     req<{ project: Project; worktree: Worktree }>("/api/projects", {
@@ -964,6 +1010,8 @@ export const api = {
     base_url?: string;
     api_key?: string;
     model?: string;
+    agy_source?: string;
+    agy_model?: string;
     clear?: boolean;
   }) =>
     req<NineRouterStatus>("/api/nine-router", {
@@ -1007,8 +1055,16 @@ export const api = {
     req<OfflineStatus>("/api/offline/import", { method: "POST", body: JSON.stringify({ path }) }),
   offlineDelete: (model: string) =>
     req<OfflineStatus>("/api/offline/delete", { method: "POST", body: JSON.stringify({ model }) }),
-  offlineStart: (model: string) =>
-    req<OfflineStatus>("/api/offline/start", { method: "POST", body: JSON.stringify({ model }) }),
+  offlineStart: (model: string, contextSize?: number, force?: boolean) =>
+    req<OfflineStatus>("/api/offline/start", {
+      method: "POST",
+      body: JSON.stringify({ model, context_size: contextSize, force: !!force }),
+    }),
+  offlineContext: (contextSize: number) =>
+    req<OfflineStatus>("/api/offline/context", {
+      method: "POST",
+      body: JSON.stringify({ context_size: contextSize }),
+    }),
   offlineStop: () => req<OfflineStatus>("/api/offline/stop", { method: "POST" }),
   offlineUse: (model: string, active: boolean) =>
     req<OfflineStatus>("/api/offline/use", { method: "POST", body: JSON.stringify({ model, active }) }),

@@ -204,6 +204,13 @@ pub enum CanonicalEventKind {
     },
     AssistantMessage {
         text: String,
+        /// Which upstream actually answered, when the daemon proxy knows:
+        /// `"offline"` for the local GGUF model. `None` for older events
+        /// and for routes that cannot be attributed honestly (the web UI
+        /// only badges `"offline"`). Never carries keys or chat content
+        /// beyond the message itself.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route: Option<String>,
     },
     Thinking {
         text: String,
@@ -356,4 +363,32 @@ pub struct BoardDoc {
     pub name: String,
     pub content: String,
     pub updated_at: DateTime<Utc>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assistant_message_route_is_backward_compatible() {
+        // Events stored before the route field existed still parse.
+        let old: CanonicalEventKind =
+            serde_json::from_str(r#"{"type":"assistant_message","text":"hi"}"#).unwrap();
+        assert!(matches!(
+            old,
+            CanonicalEventKind::AssistantMessage { route: None, .. }
+        ));
+        // Offline answers carry the route; None is not serialized.
+        let offline = CanonicalEventKind::AssistantMessage {
+            text: "hi".into(),
+            route: Some("offline".into()),
+        };
+        let json = serde_json::to_string(&offline).unwrap();
+        assert!(json.contains(r#""route":"offline""#), "{json}");
+        let plain = CanonicalEventKind::AssistantMessage {
+            text: "hi".into(),
+            route: None,
+        };
+        assert!(!serde_json::to_string(&plain).unwrap().contains("route"));
+    }
 }

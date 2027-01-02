@@ -1,3 +1,4 @@
+pub mod agy_diag;
 pub mod api;
 pub mod auth;
 pub mod browser;
@@ -283,7 +284,7 @@ mod tests {
             saisoe_core::CanonicalEventKind::SystemNotice { text, .. }
                 if text.contains(&worker.title))));
         assert!(events.iter().any(|e| matches!(&e.payload,
-            saisoe_core::CanonicalEventKind::AssistantMessage { text }
+            saisoe_core::CanonicalEventKind::AssistantMessage { text, .. }
                 if text.contains("Context From Another Session"))));
 
         // 5. Verify shared board updated when spawning worker
@@ -496,6 +497,127 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agy_diagnostics_report_and_host_only_log() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = "a".repeat(64);
+        let auth =
+            AuthState::load_or_generate(None, Some(host.clone()), "127.0.0.1".into()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let state = AppState::new(
+            DbHandle::open_in_memory().unwrap(),
+            PtyManager::new(),
+            auth,
+            tmp.path().join("data"),
+            tmp.path().join("prefix"),
+            tmp.path().join("web"),
+            "id.volvasight.saisoecode".to_string(),
+            url.clone(),
+            None,
+            3,
+        );
+        let agent = state.auth.agent_token("sess-agy");
+        let app = build_router(state.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let http = reqwest::Client::new();
+
+        // Empty-token report: no credentials at all (that is the
+        // failure being reported), loopback only, marked unverified.
+        let res = http
+            .post(format!("{url}/api/diagnostics/agy/saisoe-ctl"))
+            .json(&json!({
+                "token_present": false,
+                "session_id_present": false,
+                "daemon_url_present": true,
+                "engine": "agy"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let body: serde_json::Value = res.json().await.unwrap();
+        assert_eq!(body["recorded"], json!(true));
+        assert_eq!(body["verified"], json!(false));
+
+        // Agent-token report: verified, and the agent token still
+        // cannot read or clear the log.
+        let res = http
+            .post(format!("{url}/api/diagnostics/agy/saisoe-ctl"))
+            .bearer_auth(&agent)
+            .json(&json!({
+                "token_present": true,
+                "session_id_present": true,
+                "daemon_url_present": true,
+                "engine": "agy"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let body: serde_json::Value = res.json().await.unwrap();
+        assert_eq!(body["verified"], json!(true));
+        for method in [reqwest::Method::GET, reqwest::Method::DELETE] {
+            let res = http
+                .request(method, format!("{url}/api/diagnostics/agy"))
+                .bearer_auth(&agent)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 403);
+        }
+        // Unauthenticated read is refused too.
+        let res = http
+            .get(format!("{url}/api/diagnostics/agy"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 401);
+
+        // Host reads both entries; no token value anywhere.
+        let res = http
+            .get(format!("{url}/api/diagnostics/agy"))
+            .bearer_auth(&host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let snap: serde_json::Value = res.json().await.unwrap();
+        let entries = snap["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0]["line"]
+            .as_str()
+            .unwrap()
+            .contains("SAISOE_TOKEN=EMPTY(unverified report)"));
+        assert!(entries[1]["line"]
+            .as_str()
+            .unwrap()
+            .contains("SAISOE_TOKEN=present(verified)"));
+        assert!(!snap.to_string().contains(&agent));
+        assert!(!snap.to_string().contains(&host));
+
+        // Host can clear.
+        let res = http
+            .delete(format!("{url}/api/diagnostics/agy"))
+            .bearer_auth(&host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let snap: serde_json::Value = http
+            .get(format!("{url}/api/diagnostics/agy"))
+            .bearer_auth(&host)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(snap["entries"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
     async fn engines_get_only_the_api_keys_they_can_use() {
         let tmp = tempfile::tempdir().unwrap();
         let state = AppState::new(
@@ -573,19 +695,29 @@ mod tests {
         // but not the preset address/model (their configs already carry those)
         // and never the NVIDIA backup keys/model (daemon proxy only).
         let multi = state.secrets_for_turn(&AgentKind::OpenCodeAcp).await;
-        assert_eq!(multi.len(), all - 16);
+        assert_eq!(multi.len(), all - 19);
         assert!(!multi.contains_key("NVIDIA_API_KEYS"));
+        // Offline routing/context settings are daemon-only too.
+        assert!(!multi.contains_key(crate::offline::KEY_OFFLINE_CTX));
         let generic = state.secrets_for_turn(&AgentKind::GenericAcp).await;
         assert!(!generic.contains_key("NINEROUTER_API_KEY"));
         assert!(!generic.contains_key("NVIDIA_API_KEYS"));
-        assert_eq!(generic.len(), all - 17);
+        assert_eq!(generic.len(), all - 20);
 
         // The daemon needs the key to call the provider, but the agent's commands do not.
-        // Direct API gets everything except the two connector tokens.
-        assert_eq!(
-            state.secrets_for_turn(&AgentKind::DirectLlm).await.len(),
-            all - 2
-        );
+        // Direct API gets everything except the two connector tokens
+        // and the two daemon-only AGY routing keys, plus the
+        // daemon-injected per-install offline key (routing).
+        let direct_turn = state.secrets_for_turn(&AgentKind::DirectLlm).await;
+        assert_eq!(direct_turn.len(), all - 3);
+        assert!(!direct_turn.contains_key(crate::nine_router::KEY_AGY_SOURCE));
+        assert!(!direct_turn.contains_key(crate::nine_router::KEY_AGY_MODEL));
+        let offline_key = direct_turn
+            .get(crate::offline::KEY_OFFLINE_API_KEY)
+            .expect("offline key injected for Direct API");
+        assert!(offline_key.len() >= 32 && offline_key != "offline");
+        // Engines/terminal never see it.
+        assert!(!multi.contains_key(crate::offline::KEY_OFFLINE_API_KEY));
         let direct = state::engine_secret_keys(&AgentKind::DirectLlm);
         assert!(keys_in(
             state
@@ -595,8 +727,8 @@ mod tests {
         .is_empty());
 
         // The user's terminal sees everything except the NVIDIA backup keys.
-        assert_eq!(state::terminal_secret_keys("").len(), all - 14);
-        assert_eq!(state::terminal_secret_keys("bash -l").len(), all - 14);
+        assert_eq!(state::terminal_secret_keys("").len(), all - 17);
+        assert_eq!(state::terminal_secret_keys("bash -l").len(), all - 17);
         assert!(!state::terminal_secret_keys("").contains(&"NVIDIA_API_KEYS"));
         assert_eq!(
             state::terminal_secret_keys("claude"),
@@ -604,7 +736,7 @@ mod tests {
         );
         assert_eq!(
             state::terminal_secret_keys("dsh --profile tui").len(),
-            all - 14
+            all - 17
         );
         assert!(state::terminal_secret_keys("opencode").contains(&"NINEROUTER_API_KEY"));
         assert!(state::terminal_secret_keys("kimi").contains(&"NINEROUTER_API_KEY"));
@@ -661,6 +793,56 @@ mod tests {
         assert!(env
             .iter()
             .all(|(k, v)| k != "NINEROUTER_API_KEY" && v != "nine-key"));
+
+        // AGY source built-in: AGY env clears the preset endpoint/key
+        // (empty = remove at spawn) and its turn secrets carry no
+        // Gemini key, while Claude keeps the preset. The saved
+        // Gemini key itself is not deleted.
+        state
+            .secrets
+            .write()
+            .await
+            .insert(crate::nine_router::KEY_AGY_SOURCE.into(), "builtin".into());
+        let env = state
+            .child_env(
+                None,
+                state::engine_secret_keys(&AgentKind::AgyCli),
+                Some(&AgentKind::AgyCli),
+            )
+            .await;
+        assert!(env.contains(&("GOOGLE_GEMINI_BASE_URL".into(), String::new())));
+        assert!(env.contains(&("GEMINI_API_KEY".into(), String::new())));
+        assert!(!env.iter().any(|(_, v)| v == "nine-key"));
+        let turn = state.secrets_for_turn(&AgentKind::AgyCli).await;
+        assert!(!turn.contains_key("GEMINI_API_KEY"));
+        assert!(state.secrets.read().await.contains_key("GEMINI_API_KEY"));
+        // Back to 9router with an AGY-specific model: AGY env points
+        // at the daemon proxy with the preset key again.
+        {
+            let mut guard = state.secrets.write().await;
+            guard.insert(
+                crate::nine_router::KEY_AGY_SOURCE.into(),
+                "nine_router".into(),
+            );
+            guard.insert(crate::nine_router::KEY_AGY_MODEL.into(), "AgyCombo".into());
+        }
+        let env = state
+            .child_env(
+                None,
+                state::engine_secret_keys(&AgentKind::AgyCli),
+                Some(&AgentKind::AgyCli),
+            )
+            .await;
+        assert!(env.contains(&(
+            "GOOGLE_GEMINI_BASE_URL".into(),
+            "http://127.0.0.1:1/proxy".into()
+        )));
+        assert!(env.contains(&("GEMINI_API_KEY".into(), "nine-key".into())));
+        // AGY routing keys never reach engine/terminal environments.
+        assert!(!env
+            .iter()
+            .any(|(k, _)| k == crate::nine_router::KEY_AGY_SOURCE
+                || k == crate::nine_router::KEY_AGY_MODEL));
     }
 
     #[tokio::test]
@@ -1197,7 +1379,7 @@ echo '{"type":"result","subtype":"success","session_id":"claude-sid-77","is_erro
         let mut saw_tool_result = false;
         for ev in events {
             match ev.payload {
-                saisoe_core::CanonicalEventKind::AssistantMessage { text } => {
+                saisoe_core::CanonicalEventKind::AssistantMessage { text, .. } => {
                     assistant_texts.push(text)
                 }
                 saisoe_core::CanonicalEventKind::Thinking { .. } => saw_thinking = true,
@@ -1708,7 +1890,7 @@ else:
         assert_eq!(agy_waited[0].status, SessionStatus::Done);
         let agy_events = db.list_events(agy_sess.id.clone(), 20).await.unwrap();
         assert!(agy_events.iter().any(|e| match &e.payload {
-            saisoe_core::CanonicalEventKind::AssistantMessage { text } =>
+            saisoe_core::CanonicalEventKind::AssistantMessage { text, .. } =>
                 text.contains("AGY reply ok"),
             _ => false,
         }));
@@ -1819,7 +2001,7 @@ else:
         let codex_texts: Vec<String> = codex_events
             .into_iter()
             .filter_map(|e| match e.payload {
-                saisoe_core::CanonicalEventKind::AssistantMessage { text } => Some(text),
+                saisoe_core::CanonicalEventKind::AssistantMessage { text, .. } => Some(text),
                 _ => None,
             })
             .collect();

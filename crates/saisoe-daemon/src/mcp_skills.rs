@@ -662,7 +662,7 @@ fn sync_codex(
 /// Managed entries we previously wrote into settings.json are removed.
 /// saisoe-ctl tool names, mirrored from saisoe-mcp's mcp_tools().
 /// AGY eager-declares them as mcp_saisoe_<tool>.
-const SAISOE_CTL_TOOLS: &[&str] = &[
+pub(crate) const SAISOE_CTL_TOOLS: &[&str] = &[
     "saisoe_session_list",
     "saisoe_session_read",
     "saisoe_spawn_worker",

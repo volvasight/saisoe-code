@@ -4,6 +4,152 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.33] - 2027-01-02
+
+### Added
+- Tahap 5 (AGY browser diagnostics + lazy MCP): Settings -> System
+  gains "Log diagnostik AGY (browser)", a bounded rotating log
+  (200 entries, 256 KB file, survives daemon restart, Refresh /
+  Copy / Bersihkan) recording only: the tool names AGY declared in
+  a Gemini request's `functionDeclarations` (proxy routes:
+  9router/offline), whether any `mcp_saisoe_*` name and/or the
+  lazy `call_mcp_tool` was among them, which instruction mode was
+  applied, the response status and whether a `functionCall` came
+  back (called tool names only), and each `saisoe-ctl mcp` start
+  with `SAISOE_TOKEN` present-or-empty (never the value; likewise
+  session-id/daemon-url presence and an allowlisted engine label).
+  No chat content, tool arguments/results, tokens, or API keys are
+  logged; tool names are sanitised/truncated. A report that the
+  token was empty cannot itself be authenticated, so such reports
+  are accepted loopback-only, marked unverified, and throttled;
+  reading/clearing the log needs the host token. Blind spot, by
+  construction: built-in-source AGY (agy login) does not pass the
+  daemon proxy, so it produces no `gemini_request`/
+  `gemini_response` entries — only `saisoe_ctl_start` — and the UI
+  says so.
+- Tahap 5 (lazy instruction): when a Gemini request declares no
+  `mcp_saisoe_*` tool but does declare `call_mcp_tool` (AGY lazy
+  MCP), the proxy appends a system instruction directing the
+  model to `call_mcp_tool` with ServerName `"saisoe"` and ToolName
+  set to the plain tool name (e.g. `"browser_status"`), using the
+  argument field names from the declared schema when present.
+  When `mcp_saisoe_*` names are declared the request is untouched
+  and the exact-name instruction stands as before; when neither is
+  declared the log records `none_declared`. The static engine
+  instruction (GEMINI.md/preamble) and the saisoe-ctl MCP
+  instructions now state the same conditional, covering the
+  built-in-login route the proxy cannot see.
+- Tahap 4 (AGY model source): Settings -> Models gains "Sumber
+  model AGY" with two choices. "Bawaan AGY (agy login)" runs AGY on
+  its own login and real model list: the 9router preset's
+  `GOOGLE_GEMINI_BASE_URL`/`GEMINI_API_KEY` are not set for AGY
+  (explicitly cleared from its process env, including a saved Gemini
+  key, which is withheld from AGY but not deleted), only the
+  app-written `settings.json` entries are cleaned (identified by the
+  app's own key/label; login files and user settings/custom models
+  are untouched), requests do not go through the daemon proxy, and
+  the picker shows AGY's own advertised models. "9router (pilih
+  model/combo)" keeps the previous behaviour, but the model/combo
+  can now be picked specifically for AGY from the scanned 9router
+  list without changing Claude/Codex/OpenCode/Direct (empty =
+  follow the preset default model, so existing setups are
+  unchanged). Switching source applies to new AGY sessions; a
+  running session is not stopped or force-changed. AGY's ACP picker
+  may still display a built-in Gemini label in 9router mode — that
+  label is cosmetic, routing is decided by env/settings/proxy
+  rewrite and never depends on the picker.
+- Interaction with routing modes (tahap 1-3): the AGY source wins
+  for AGY only. Built-in + offline routing = AGY stays online via
+  its own login while every other engine stays pinned to the local
+  GGUF model; built-in + combo = AGY goes straight to its login
+  with no offline/9router fallback, other engines keep combo.
+  9router source + offline/combo = AGY follows the routing mode
+  like the other engines (offline GGUF / combo order), using its
+  AGY-specific model on the 9router leg.
+
+### Fixed
+- Offline GGUF API key is now random per install (stored 0600 in the
+  app prefix, passed to `llama-server --api-key`, shown in Settings ->
+  Models for manual 9router registration); the old static key
+  `offline` is rejected everywhere.
+- Offline-only routing never falls back to NVIDIA/cloud, even when a
+  backup is configured.
+- When no fallback answers, 9router's original status and error
+  message (e.g. 429 quota) are returned verbatim instead of a generic
+  proxy 502.
+- Direct API follows the routing mode (9router / offline / combo)
+  through the daemon proxy; offline-only works without a 9router
+  preset.
+- Offline-only now really pins every engine (Claude, Codex, AGY,
+  OpenCode) to the local GGUF model: engine configs/env point at the
+  daemon proxy with the offline model, a model a session picked
+  earlier (cloud combo, another OpenCode provider) is overridden for
+  the turn without overwriting the saved session model, OpenCode's
+  model picker is locked while offline, routing-setting changes
+  rewrite engine configs, and offline mode without a model fails
+  closed at the proxy instead of pointing back at 9router/cloud.
+- Chat answers that actually came from the local GGUF model carry an
+  "Offline" badge. The daemon proxy records only which upstream
+  answered (route name, never keys or chat content); mixed or
+  unattributed turns get no badge rather than a false one.
+- Tahap 3 (context/performance): the llama-server context is no
+  longer hard-coded to 4096 (Codex needed 8507 tokens and Claude
+  Code 14782 on Kyra's phone). Settings -> Models -> Offline (GGUF)
+  offers 4096/8192/16384/32768, defaulting to 16384 when the
+  estimated RAM (model + KV cache + overhead) fits the available
+  RAM the daemon reads from `/proc/meminfo`, stepping down when it
+  does not. Each choice shows its estimate; starting with an
+  estimate above available RAM warns clearly first and needs an
+  explicit confirm, and a running server restarts when the context
+  changes.
+- Local inference timeouts are now phone-sized: the offline proxy
+  route and Direct API local routes wait up to 30 minutes (first
+  byte, body, and stream idle) instead of the cloud 120 s/180 s,
+  which are unchanged for 9router/NVIDIA/cloud providers.
+- AGY's Gemini route to the local model now really streams:
+  llama-server is asked for a Chat Completions stream and each
+  chunk is translated to a Gemini SSE event as it arrives (tool
+  calls accumulated, DSML conversion kept), instead of buffering
+  the whole reply into one event.
+- Context-overflow errors from llama-server are translated into a
+  clear message naming needed vs installed context tokens plus the
+  fix (raise context in Settings and restart, or pick a smaller
+  model), on the Anthropic/Responses/Chat, Gemini, and Direct API
+  routes — no longer a generic "server is not running".
+- Model pickers in offline mode list the downloaded GGUF models
+  (selected first, with the real llama-server context) instead of
+  the 9router/NVIDIA lists: Settings pickers, the Claude/Codex/
+  Direct chat pickers, and the daemon's `/proxy/v1/models` +
+  `/proxy/v1beta/models` catalogs. Combo modes show both.
+
+### On-device status (honest)
+- Phone-tested so far (on v1.4.32, before this build): `llama-cpp`
+  installed, `llama-server` runs, and a request reached the local
+  model — but it failed on the 4096 context limit (Codex needed
+  8507 tokens, Claude Code 14782).
+- Not yet phone-tested: everything else in this branch (per-engine
+  offline routing incl. OpenCode, the Offline badge, error
+  preservation, Direct API routing, all of tahap 3: 16384
+  context on the 6 GB Poco, RAM estimate/warning accuracy, long
+  local timeouts, AGY Gemini streaming, translated context errors,
+  offline pickers, and all of tahap 4: AGY built-in login actually
+  answering with its real model list, settings.json cleanup on a
+  real AGY install, AGY-specific combo routing, source switching
+  between sessions, and whether AGY's ACP picker shows the
+  relabelled combo or keeps a built-in Gemini label, and all of
+  tahap 5: whether AGY on the phone actually declares eager
+  `mcp_saisoe_*` or lazy `call_mcp_tool`, whether the lazy
+  instruction makes the combo model emit a real `call_mcp_tool`
+  functionCall that AGY executes, whether `SAISOE_TOKEN` reaches
+  saisoe-ctl through AGY's spawn, and the diagnostics log viewer
+  on the phone) is verified by unit tests and builds only. In
+  particular the AGY browser is NOT claimed fixed: tahap 5 adds
+  the evidence (declared names, functionCall presence, token
+  presence) and the lazy-mode instruction, but only a phone test
+  can show AGY executing the browser tools. The
+  RAM estimate is a conservative approximation, not a measurement
+  of llama-server's real footprint on the phone.
+
 ## [1.4.32] - 2027-01-02
 
 ### Added

@@ -18,6 +18,34 @@ use std::path::{Path, PathBuf};
 pub const KEY_BASE_URL: &str = "NINEROUTER_BASE_URL";
 pub const KEY_API_KEY: &str = "NINEROUTER_API_KEY";
 pub const KEY_MODEL: &str = "NINEROUTER_MODEL";
+/// AGY model source (Settings -> Models -> Sumber model AGY):
+/// `"builtin"` = AGY's own login/models, `"nine_router"` = the preset
+/// (default, the behaviour before this setting existed). Non-secret,
+/// daemon-only: never handed to an engine environment.
+pub const KEY_AGY_SOURCE: &str = "AGY_MODEL_SOURCE";
+/// Model/combo used only by AGY in 9router mode. Empty = follow the
+/// preset default model (`KEY_MODEL`), so existing setups are
+/// unchanged until the user picks an AGY-specific model.
+pub const KEY_AGY_MODEL: &str = "AGY_NINE_ROUTER_MODEL";
+pub const AGY_SOURCE_BUILTIN: &str = "builtin";
+pub const AGY_SOURCE_NINE_ROUTER: &str = "nine_router";
+
+/// True when the user chose AGY's built-in login/models. Anything
+/// else (unset, `"nine_router"`, garbage) keeps the preset behaviour.
+pub fn agy_builtin_from_secrets(secrets: &HashMap<String, String>) -> bool {
+    secrets
+        .get(KEY_AGY_SOURCE)
+        .is_some_and(|v| v.trim() == AGY_SOURCE_BUILTIN)
+}
+
+/// Canonical source string for status/UI, from saved settings.
+pub fn agy_source_from_secrets(secrets: &HashMap<String, String>) -> &'static str {
+    if agy_builtin_from_secrets(secrets) {
+        AGY_SOURCE_BUILTIN
+    } else {
+        AGY_SOURCE_NINE_ROUTER
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NineRouterPreset {
@@ -38,6 +66,14 @@ pub struct NineRouterPreset {
     /// forwarding to 9router. Without this AGY silently runs its default
     /// Gemini label against whatever key/endpoint it finds.
     pub agy_proxy_root: Option<String>,
+    /// AGY-specific 9router model/combo; empty = follow `model`.
+    /// Only AGY uses it — Claude/Codex/OpenCode/Direct keep `model`.
+    pub agy_model: String,
+    /// AGY uses its own login/models instead of the preset/offline
+    /// route. Wins over every routing mode for AGY only: in offline
+    /// or combo routing the other engines still follow the routing
+    /// mode, AGY talks to its own backend directly (no daemon proxy).
+    pub agy_builtin: bool,
 }
 
 impl NineRouterPreset {
@@ -57,6 +93,41 @@ impl NineRouterPreset {
     pub fn is_active(&self) -> bool {
         !self.root.is_empty() && !self.api_key.is_empty()
     }
+
+    /// Model AGY requests through the proxy in 9router/offline mode:
+    /// the AGY-specific pick when set, otherwise the preset model.
+    pub fn agy_effective_model(&self) -> &str {
+        let specific = self.agy_model.trim();
+        if specific.is_empty() {
+            self.model.trim()
+        } else {
+            specific
+        }
+    }
+}
+
+/// Label for AGY's model picker when the preset drives AGY, or
+/// `None` to leave AGY's own advertised options untouched (built-in
+/// source, inactive preset, no model). NOTE: AGY's ACP server only
+/// knows its built-in Gemini labels and may keep showing one in its
+/// picker even in 9router mode — that is cosmetic. Routing never
+/// depends on the picker: env + settings.json + the proxy rewrite
+/// decide where requests go, so a built-in label in the picker must
+/// not be read as "the combo is not running" (phone verification of
+/// the picker itself is still pending).
+pub fn agy_picker_label(preset: &NineRouterPreset, offline_mode: bool) -> Option<String> {
+    if preset.agy_builtin || !preset.is_active() {
+        return None;
+    }
+    let model = preset.agy_effective_model();
+    if model.is_empty() {
+        return None;
+    }
+    Some(if offline_mode {
+        format!("Offline ({model})")
+    } else {
+        format!("9router ({model})")
+    })
 }
 
 /// Reads the preset from saved settings. `Ok(None)` when no address is saved,
@@ -84,19 +155,39 @@ pub fn preset_from_secrets(
             .unwrap_or_default(),
         proxy_root: None,
         agy_proxy_root: None,
+        agy_model: secrets
+            .get(KEY_AGY_MODEL)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default(),
+        agy_builtin: agy_builtin_from_secrets(secrets),
     }))
 }
 
 /// Environment the preset injects for one engine kind. Empty for engines the
 /// preset does not apply to, so the 9router key never reaches them.
 pub fn derived_env(kind: &AgentKind, preset: &NineRouterPreset) -> Vec<(String, String)> {
+    // Built-in AGY: explicitly clear the preset's Gemini endpoint/key
+    // (empty value = remove from the child environment, honoured by
+    // the ACP/PTY spawns) so AGY falls back to its own login, even
+    // when a Gemini key is saved in Settings or inherited. The saved
+    // key itself is not deleted; Direct LLM can still use it. This
+    // applies even when the preset is inactive/half-filled.
+    if *kind == AgentKind::AgyCli && preset.agy_builtin {
+        return vec![
+            ("GOOGLE_GEMINI_BASE_URL".into(), String::new()),
+            ("GEMINI_API_KEY".into(), String::new()),
+        ];
+    }
     if !preset.is_active() {
         return Vec::new();
     }
     match kind {
         AgentKind::ClaudeBridge => {
             let mut env = vec![
-                ("ANTHROPIC_BASE_URL".into(), preset.effective_root().to_string()),
+                (
+                    "ANTHROPIC_BASE_URL".into(),
+                    preset.effective_root().to_string(),
+                ),
                 ("ANTHROPIC_AUTH_TOKEN".into(), preset.api_key.clone()),
                 // Cleared so Claude Code cannot fall back to a paid Anthropic key.
                 ("ANTHROPIC_API_KEY".into(), String::new()),
@@ -392,12 +483,15 @@ fn apply_agy(home: &Path, preset: Option<&NineRouterPreset>) -> Result<String, S
     let path = home.join(".gemini/antigravity-cli/settings.json");
     let mut root = read_json_object(&path)?;
     match preset {
-        Some(p) => {
+        // 9router/offline drives AGY: register the AGY-effective
+        // model (AGY-specific pick, else the preset model).
+        Some(p) if !p.agy_builtin => {
             root.insert("modelProvider".into(), json!("gemini"));
-            if !p.model.is_empty() {
+            let model = p.agy_effective_model();
+            if !model.is_empty() {
                 let entry = json!({
-                    "modelName": format!("gemini-api://{}", p.model),
-                    "label": format!("9router ({})", p.model),
+                    "modelName": format!("gemini-api://{model}"),
+                    "label": format!("9router ({model})"),
                 });
                 let config = object_entry(&mut root, "customModelsConfig");
                 let models = object_entry(config, "customModels");
@@ -409,10 +503,13 @@ fn apply_agy(home: &Path, preset: Option<&NineRouterPreset>) -> Result<String, S
             }
             write_json_object(&path, &root)
         }
-        None => {
-            let model_ours = root.get("model").and_then(Value::as_str).is_some_and(|m| {
-                m == AGY_CUSTOM_MODEL_KEY || m.starts_with("gemini-api://")
-            });
+        // Built-in AGY (agy login) or no preset: remove ONLY the
+        // entries this app wrote, identified by the app's own key /
+        // "9router (<model>)" label. The user's login files, their
+        // own custom models, model choice and other settings are
+        // never touched — a settings.json with no app footprint is
+        // left byte-for-byte alone.
+        _ => {
             let mut changed = false;
             if let Some(models) = root
                 .get_mut("customModelsConfig")
@@ -420,26 +517,66 @@ fn apply_agy(home: &Path, preset: Option<&NineRouterPreset>) -> Result<String, S
                 .and_then(|c| c.get_mut("customModels"))
                 .and_then(Value::as_object_mut)
             {
-                for key in [AGY_CUSTOM_MODEL_KEY]
-                    .into_iter()
-                    .chain(AGY_HELPER_MODELS)
-                {
-                    let ours = models
-                        .get(key)
-                        .and_then(|e| e.get("modelName"))
-                        .and_then(Value::as_str)
-                        .is_some_and(|m| m.starts_with("gemini-api://"));
+                for key in [AGY_CUSTOM_MODEL_KEY].into_iter().chain(AGY_HELPER_MODELS) {
+                    let ours = models.get(key).is_some_and(|e| {
+                        let model_name = e
+                            .get("modelName")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let label = e.get("label").and_then(Value::as_str).unwrap_or_default();
+                        model_name.starts_with("gemini-api://")
+                            && (key == AGY_CUSTOM_MODEL_KEY || label.starts_with("9router ("))
+                    });
                     if ours {
                         changed |= models.remove(key).is_some();
                     }
                 }
             }
+            // Drop containers the app created once they are empty;
+            // containers holding user entries stay.
+            if changed {
+                if let Some(config) = root
+                    .get_mut("customModelsConfig")
+                    .and_then(Value::as_object_mut)
+                {
+                    if config
+                        .get("customModels")
+                        .and_then(Value::as_object)
+                        .is_some_and(|m| m.is_empty())
+                    {
+                        config.remove("customModels");
+                    }
+                }
+                if root
+                    .get("customModelsConfig")
+                    .and_then(Value::as_object)
+                    .is_some_and(|c| c.is_empty())
+                {
+                    root.remove("customModelsConfig");
+                }
+            }
+            let model = root
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            // "saisoe-9router" is the app's key. A top-level
+            // "gemini-api://..." model was written by an old app
+            // version, but only treat it as ours when other app
+            // entries were just removed — otherwise it may be the
+            // user's own experiment.
+            let model_ours =
+                model == AGY_CUSTOM_MODEL_KEY || (changed && model.starts_with("gemini-api://"));
             if model_ours {
                 root.remove("model");
                 changed = true;
-                if root.get("modelProvider").and_then(Value::as_str) == Some("gemini") {
-                    root.remove("modelProvider");
-                }
+            }
+            // modelProvider "gemini" is what the app writes for
+            // API-key mode; remove it only with an app footprint,
+            // so a user who set it themselves keeps it. Without it
+            // AGY returns to its login-based default.
+            if changed && root.get("modelProvider").and_then(Value::as_str) == Some("gemini") {
+                root.remove("modelProvider");
             }
             if changed {
                 write_json_object(&path, &root)
@@ -598,7 +735,9 @@ mod tests {
             api_key: "test-key-not-real".into(),
             model: "my-combo".into(),
             proxy_root: None,
-                agy_proxy_root: None,
+            agy_proxy_root: None,
+            agy_model: String::new(),
+            agy_builtin: false,
         }
     }
 
@@ -726,11 +865,21 @@ mod tests {
         assert_eq!(agy["modelProvider"], "gemini");
         assert_eq!(agy["model"], "saisoe-9router");
         let custom = &agy["customModelsConfig"]["customModels"];
-        assert_eq!(custom["saisoe-9router"]["modelName"], "gemini-api://my-combo");
+        assert_eq!(
+            custom["saisoe-9router"]["modelName"],
+            "gemini-api://my-combo"
+        );
         // Helper/default names are mapped to the combo as well, so AGY
         // background calls cannot fall back to gemini-4-neon.
-        for helper in ["gemini-4-neon", "gemini-3.8-flash", "gemini-3.1-flash-lite-preview"] {
-            assert_eq!(custom[helper]["modelName"], "gemini-api://my-combo", "{helper}");
+        for helper in [
+            "gemini-4-neon",
+            "gemini-3.8-flash",
+            "gemini-3.1-flash-lite-preview",
+        ] {
+            assert_eq!(
+                custom[helper]["modelName"], "gemini-api://my-combo",
+                "{helper}"
+            );
         }
 
         // The key itself must not land in any config file.
@@ -753,6 +902,84 @@ mod tests {
                 .permissions()
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn offline_preset_points_every_engine_at_local_gguf_via_proxy() {
+        // Shape effective_preset_from_secrets builds in offline mode:
+        // llama-server root, daemon proxy for every engine, GGUF model.
+        let p = NineRouterPreset {
+            root: "http://127.0.0.1:18080".into(),
+            api_key: "random-per-install".into(),
+            model: "qwen.gguf".into(),
+            proxy_root: Some("http://127.0.0.1:45207/proxy".into()),
+            agy_proxy_root: Some("http://127.0.0.1:45207/proxy".into()),
+            agy_model: String::new(),
+            agy_builtin: false,
+        };
+        // Claude: env only.
+        let claude = derived_env(&AgentKind::ClaudeBridge, &p);
+        assert!(claude.contains(&(
+            "ANTHROPIC_BASE_URL".into(),
+            "http://127.0.0.1:45207/proxy".into()
+        )));
+        assert!(claude.contains(&("ANTHROPIC_MODEL".into(), "qwen.gguf".into())));
+        assert!(claude.contains(&("ANTHROPIC_API_KEY".into(), String::new())));
+        // Codex/OpenCode: key via env, endpoint+model in config files.
+        for kind in [AgentKind::CodexCli, AgentKind::OpenCodeAcp] {
+            assert!(
+                derived_env(&kind, &p).contains(&(KEY_API_KEY.into(), "random-per-install".into()))
+            );
+        }
+        // AGY: Gemini base URL at the proxy, offline key as GEMINI key.
+        let agy = derived_env(&AgentKind::AgyCli, &p);
+        assert!(agy.contains(&(
+            "GOOGLE_GEMINI_BASE_URL".into(),
+            "http://127.0.0.1:45207/proxy".into()
+        )));
+        assert!(agy.contains(&("GEMINI_API_KEY".into(), "random-per-install".into())));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let results = apply_preset_configs(home, Some(&p));
+        assert!(results.iter().all(|r| r.ok), "{results:?}");
+
+        let opencode: Value =
+            serde_json::from_str(&read(&home.join(".config/opencode/opencode.json"))).unwrap();
+        assert_eq!(opencode["model"], "nine-router/qwen.gguf");
+        assert_eq!(
+            opencode["provider"]["nine-router"]["options"]["baseURL"],
+            "http://127.0.0.1:45207/proxy/v1"
+        );
+        assert!(opencode["provider"]["nine-router"]["models"]
+            .get("qwen.gguf")
+            .is_some());
+
+        let codex = read(&home.join(".codex/config.toml"));
+        assert!(
+            codex.contains("base_url = \"http://127.0.0.1:45207/proxy/v1\""),
+            "{codex}"
+        );
+        assert!(codex.contains("model = \"qwen.gguf\""), "{codex}");
+
+        let agy_cfg: Value =
+            serde_json::from_str(&read(&home.join(".gemini/antigravity-cli/settings.json")))
+                .unwrap();
+        assert_eq!(
+            agy_cfg["customModelsConfig"]["customModels"]["saisoe-9router"]["modelName"],
+            "gemini-api://qwen.gguf"
+        );
+
+        // Nothing points at 9router/cloud and the key is in no file.
+        for rel in [
+            ".config/opencode/opencode.json",
+            ".codex/config.toml",
+            ".gemini/antigravity-cli/settings.json",
+        ] {
+            let text = read(&home.join(rel));
+            assert!(!text.contains("20128"), "{rel} still points at 9router: {text}");
+            assert!(!text.contains("random-per-install"), "{rel} leaks the key");
         }
     }
 
@@ -834,5 +1061,165 @@ mod tests {
             "http://127.0.0.1:20128/v1/models".into(),
         );
         assert!(preset_from_secrets(&secrets).is_err());
+    }
+
+    #[test]
+    fn agy_source_defaults_to_nine_router_and_parses_builtin() {
+        let mut secrets = HashMap::new();
+        secrets.insert(KEY_BASE_URL.into(), "http://127.0.0.1:20128".into());
+        secrets.insert(KEY_API_KEY.into(), "k".into());
+        secrets.insert(KEY_MODEL.into(), "Buddy".into());
+        // Unset: pre-existing behaviour (preset drives AGY, follows
+        // the preset default model).
+        let p = preset_from_secrets(&secrets).unwrap().unwrap();
+        assert!(!p.agy_builtin);
+        assert_eq!(p.agy_effective_model(), "Buddy");
+        assert_eq!(agy_source_from_secrets(&secrets), "nine_router");
+        // AGY-specific model wins for AGY only.
+        secrets.insert(KEY_AGY_MODEL.into(), "AgyCombo".into());
+        let p = preset_from_secrets(&secrets).unwrap().unwrap();
+        assert_eq!(p.model, "Buddy");
+        assert_eq!(p.agy_effective_model(), "AgyCombo");
+        // Built-in source; garbage falls back to nine_router.
+        secrets.insert(KEY_AGY_SOURCE.into(), "builtin".into());
+        assert!(preset_from_secrets(&secrets).unwrap().unwrap().agy_builtin);
+        assert_eq!(agy_source_from_secrets(&secrets), "builtin");
+        secrets.insert(KEY_AGY_SOURCE.into(), "whatever".into());
+        assert!(!preset_from_secrets(&secrets).unwrap().unwrap().agy_builtin);
+    }
+
+    #[test]
+    fn builtin_agy_env_clears_preset_endpoint_and_key_only_for_agy() {
+        let mut p = preset();
+        p.agy_proxy_root = Some("http://127.0.0.1:45207/proxy".into());
+        p.agy_builtin = true;
+        // Empty value = remove from child env (spawn honours it), so
+        // neither the preset key nor a saved/inherited Gemini key or
+        // endpoint reaches AGY; its own login decides.
+        assert_eq!(
+            derived_env(&AgentKind::AgyCli, &p),
+            vec![
+                ("GOOGLE_GEMINI_BASE_URL".into(), String::new()),
+                ("GEMINI_API_KEY".into(), String::new()),
+            ]
+        );
+        // Other engines keep the preset untouched.
+        let claude = derived_env(&AgentKind::ClaudeBridge, &p);
+        assert!(claude.contains(&("ANTHROPIC_MODEL".into(), "my-combo".into())));
+        assert!(claude.contains(&("ANTHROPIC_AUTH_TOKEN".into(), "test-key-not-real".into())));
+        // Even a half-filled/inactive preset clears AGY in builtin mode.
+        p.api_key = String::new();
+        assert_eq!(derived_env(&AgentKind::AgyCli, &p).len(), 2);
+        assert!(derived_env(&AgentKind::ClaudeBridge, &p).is_empty());
+    }
+
+    #[test]
+    fn agy_specific_model_applies_to_agy_config_not_other_engines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let mut p = preset();
+        p.agy_model = "AgyCombo".into();
+        let results = apply_preset_configs(home, Some(&p));
+        assert!(results.iter().all(|r| r.ok), "{results:?}");
+        let agy: Value =
+            serde_json::from_str(&read(&home.join(".gemini/antigravity-cli/settings.json")))
+                .unwrap();
+        assert_eq!(
+            agy["customModelsConfig"]["customModels"]["saisoe-9router"]["modelName"],
+            "gemini-api://AgyCombo"
+        );
+        assert_eq!(
+            agy["customModelsConfig"]["customModels"]["gemini-4-neon"]["label"],
+            "9router (AgyCombo)"
+        );
+        // Claude/Codex/OpenCode still use the preset default model.
+        let opencode: Value =
+            serde_json::from_str(&read(&home.join(".config/opencode/opencode.json"))).unwrap();
+        assert_eq!(opencode["model"], "nine-router/my-combo");
+        let codex = read(&home.join(".codex/config.toml"));
+        assert!(codex.contains("model = \"my-combo\""), "{codex}");
+        assert!(!codex.contains("AgyCombo"), "{codex}");
+    }
+
+    #[test]
+    fn builtin_agy_cleans_only_app_entries_and_preserves_user_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        // Start from a full 9router apply, then add user settings
+        // around the app entries (own custom model, theme, login-ish
+        // keys AGY itself owns).
+        let results = apply_preset_configs(home, Some(&preset()));
+        assert!(results.iter().all(|r| r.ok), "{results:?}");
+        let path = home.join(".gemini/antigravity-cli/settings.json");
+        let mut cfg: Value = serde_json::from_str(&read(&path)).unwrap();
+        cfg["theme"] = json!("dark");
+        cfg["customModelsConfig"]["customModels"]["mine"] = json!({
+            "modelName": "gemini-api://my-own-model",
+            "label": "Mine",
+        });
+        cfg["customModelsConfig"]["otherSetting"] = json!(true);
+        std::fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+        let mut p = preset();
+        p.agy_builtin = true;
+        let results = apply_preset_configs(home, Some(&p));
+        assert!(results.iter().all(|r| r.ok), "{results:?}");
+        let agy: Value = serde_json::from_str(&read(&path)).unwrap();
+        // App entries gone, back to login default...
+        assert!(agy.get("model").is_none(), "{agy}");
+        assert!(agy.get("modelProvider").is_none(), "{agy}");
+        let custom = &agy["customModelsConfig"]["customModels"];
+        assert!(custom.get("saisoe-9router").is_none(), "{agy}");
+        for helper in AGY_HELPER_MODELS {
+            assert!(custom.get(helper).is_none(), "{helper} in {agy}");
+        }
+        // ...user entries untouched.
+        assert_eq!(agy["theme"], "dark");
+        assert_eq!(custom["mine"]["modelName"], "gemini-api://my-own-model");
+        assert_eq!(agy["customModelsConfig"]["otherSetting"], true);
+        // Other engines still get the preset in builtin-AGY mode.
+        let opencode: Value =
+            serde_json::from_str(&read(&home.join(".config/opencode/opencode.json"))).unwrap();
+        assert_eq!(opencode["model"], "nine-router/my-combo");
+    }
+
+    #[test]
+    fn builtin_agy_leaves_user_only_settings_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let dir = home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&dir).unwrap();
+        // No app footprint: user set modelProvider/model/custom
+        // model themselves (incl. a gemini-api:// entry under a
+        // helper key with their own label).
+        let original = "{\n  \"modelProvider\": \"gemini\",\n  \"model\": \"gemini-3.8-flash\",\n  \"customModelsConfig\": { \"customModels\": { \"gemini-4-neon\": { \"modelName\": \"gemini-api://mine\", \"label\": \"Mine\" } } }\n}\n";
+        std::fs::write(dir.join("settings.json"), original).unwrap();
+        let mut p = preset();
+        p.agy_builtin = true;
+        let results = apply_preset_configs(home, Some(&p));
+        assert!(results.iter().all(|r| r.ok), "{results:?}");
+        assert_eq!(read(&dir.join("settings.json")), original);
+    }
+
+    #[test]
+    fn agy_picker_label_only_when_preset_drives_agy() {
+        let mut p = preset();
+        assert_eq!(
+            agy_picker_label(&p, false).as_deref(),
+            Some("9router (my-combo)")
+        );
+        p.agy_model = "AgyCombo".into();
+        assert_eq!(
+            agy_picker_label(&p, false).as_deref(),
+            Some("9router (AgyCombo)")
+        );
+        assert_eq!(
+            agy_picker_label(&p, true).as_deref(),
+            Some("Offline (AgyCombo)")
+        );
+        // Built-in: AGY's own model list stays as advertised.
+        p.agy_builtin = true;
+        assert!(agy_picker_label(&p, false).is_none());
+        assert!(agy_picker_label(&p, true).is_none());
     }
 }

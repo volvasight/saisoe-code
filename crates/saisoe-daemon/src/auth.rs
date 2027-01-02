@@ -170,6 +170,9 @@ pub fn agent_may_call(method: &Method, path: &str) -> bool {
             | ("POST", ["api", "host", "open-url"])
             | ("POST", ["api", "browser", "command"])
             | ("GET", ["api", "browser", "status"])
+            // saisoe-ctl startup diagnostics (presence booleans
+            // only). Reading/clearing the log stays host-only.
+            | ("POST", ["api", "diagnostics", "agy", "saisoe-ctl"])
     )
 }
 

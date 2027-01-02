@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import {
   AgentKind,
+  AgyDiagnostics,
   api,
   BridgeConfig,
   DaemonInfo,
@@ -171,6 +172,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [shellTest, setShellTest] = useState<ShellTestResult | null>(null);
   const [shellTestBusy, setShellTestBusy] = useState(false);
   const [shellTestErr, setShellTestErr] = useState("");
+  const [agyDiag, setAgyDiag] = useState<AgyDiagnostics | null>(null);
+  const [agyDiagBusy, setAgyDiagBusy] = useState(false);
+  const [agyDiagErr, setAgyDiagErr] = useState("");
+  const [agyDiagCopied, setAgyDiagCopied] = useState(false);
   const [claudeStatus, setClaudeStatus] = useState<NativeClaudeStatus | null>(null);
   const [agyStatus, setAgyStatus] = useState<NativeAgyStatus | null>(null);
   const [codexStatus, setCodexStatus] = useState<NativeCodexStatus | null>(null);
@@ -201,6 +206,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [nineMsg, setNineMsg] = useState("");
   const [nineErr, setNineErr] = useState("");
   const [nineScan, setNineScan] = useState<ModelScanState>(emptyScan);
+  // Sumber model AGY: "builtin" (agy login) | "nine_router".
+  const [agySource, setAgySource] = useState<"builtin" | "nine_router">("nine_router");
+  const [agyModel, setAgyModel] = useState("");
+  const [agyBusy, setAgyBusy] = useState(false);
+  const [agyMsg, setAgyMsg] = useState("");
+  const [agyErr, setAgyErr] = useState("");
+  const [agyPickerFilter, setAgyPickerFilter] = useState("");
 
   const [nvidiaStatus, setNvidiaStatus] = useState<NvidiaBackupStatus | null>(null);
   const [nvidiaKeys, setNvidiaKeys] = useState("");
@@ -216,6 +228,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [offlineMsg, setOfflineMsg] = useState("");
   const [offlineUrl, setOfflineUrl] = useState("");
   const [offlinePath, setOfflinePath] = useState("/sdcard/Download/model.gguf");
+  const [offlinePickerFilter, setOfflinePickerFilter] = useState("");
 
   const [connStatus, setConnStatus] = useState<ConnectorsStatus | null>(null);
   const [ghToken, setGhToken] = useState("");
@@ -417,6 +430,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setNineSvc(nineSvcStatus);
       setNineBaseUrl(nine.base_url || "");
       setNineModel(nine.model || "");
+      setAgySource(nine.agy_source === "builtin" ? "builtin" : "nine_router");
+      setAgyModel(nine.agy_model || "");
       setInfo(i);
       setSecretsStatus(sec);
       setPresets(cat.presets);
@@ -463,6 +478,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
     if (tab === "browser") {
       api.browserStatus().then((r) => setBrowserStatus(r.result)).catch(() => {});
+    }
+    if (tab === "system") {
+      api.agyDiagnostics().then(setAgyDiag).catch((e: unknown) =>
+        setAgyDiagErr(e instanceof Error ? e.message : "Failed loading AGY diagnostics")
+      );
     }
     if (tab === "skills" && !skillData) {
       api.listSkills().then(setSkillData).catch((e: unknown) =>
@@ -1058,6 +1078,71 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       : "Kembali ke preset 9router/Buddy.");
   };
 
+  const offlineMode = offline?.mode === "offline";
+  // In offline mode every model picker shows the local GGUF models
+  // (selected first), never the 9router/NVIDIA lists.
+  const offlinePickerScan: ModelScanState = {
+    busy: false,
+    filter: offlinePickerFilter,
+    err: "",
+    models: (offline?.models || [])
+      .filter((m) => m.size > 0)
+      .sort((a, b) =>
+        a.name === offline?.preset_model ? -1 : b.name === offline?.preset_model ? 1 : a.name.localeCompare(b.name)
+      )
+      .map((m) => ({ id: m.name, owned_by: "offline-gguf" })),
+  };
+
+  const changeOfflineContext = async (ctx: number) => {
+    await runOffline("context", async () => {
+      const st = await api.offlineContext(ctx);
+      saveHostSecret("OFFLINE_GGUF_CTX", String(ctx));
+      return st;
+    }, offline?.running && offline.context_running !== ctx
+      ? `Konteks ${ctx} tersimpan. Server yang jalan masih memakai ${offline.context_running ?? "-"}; tap Restart di baris konteks untuk menerapkannya.`
+      : `Konteks llama-server: ${ctx} token (berlaku saat Start).`);
+  };
+
+  // Start with the chosen context. The daemon's RAM estimate is
+  // shown before starting: when it does not fit the RAM the daemon
+  // sees as available, the user confirms explicitly (force), and a
+  // daemon-side warning for a different model gets the same ask.
+  const startOffline = async (model: string) => {
+    const ctx = offline?.context_size;
+    const option = offline?.context_options?.find((o) => o.size === ctx);
+    let force = false;
+    if (offline && option && !option.fits_available) {
+      const warning =
+        offline.context_warning ||
+        `Konteks ${ctx} diperkirakan butuh ~${option.est_ram_mb} MB RAM, tapi RAM bebas saat ini ${offline.ram_available_mb} MB. llama-server bisa gagal start atau dimatikan Android.`;
+      if (!window.confirm(`${warning}\n\nTetap start ${model} dengan konteks ${ctx}?`)) return;
+      force = true;
+    }
+    setOfflineBusy("start");
+    setOfflineErr("");
+    try {
+      let st: OfflineStatus;
+      try {
+        st = await api.offlineStart(model, ctx, force);
+      } catch (e) {
+        const message = e instanceof Error ? e.message : "";
+        if (!force && /RAM|konteks/i.test(message) && window.confirm(`${message}\n\nTetap start?`)) {
+          st = await api.offlineStart(model, ctx, true);
+        } else {
+          throw e;
+        }
+      }
+      setOffline(st);
+      saveHostSecret("OFFLINE_GGUF_CTX", String(st.context_running ?? st.context_size));
+      setOfflineMsg(`llama-server jalan: ${model}, konteks ${st.context_running ?? st.context_size} token.`);
+    } catch (e: unknown) {
+      setOfflineErr(e instanceof Error ? e.message : "Offline start failed");
+      api.getOffline().then(setOffline).catch(() => {});
+    } finally {
+      setOfflineBusy("");
+    }
+  };
+
   const openNineDashboard = async () => {
     const url = nineSvc?.dashboard_url || "http://127.0.0.1:20128";
     try {
@@ -1112,6 +1197,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setNineStatus(status);
     setNineBaseUrl(status.base_url || "");
     setNineModel(status.model || "");
+    setAgySource(status.agy_source === "builtin" ? "builtin" : "nine_router");
+    setAgyModel(status.agy_model || "");
     setNineApiKey("");
     const failed = (status.applied || []).filter((a) => !a.ok);
     if (failed.length > 0) {
@@ -1177,7 +1264,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       if (status.key_configured) void scanNineModels();
       setNineMsg(
         status.configured
-          ? "9router preset active for Claude Code, Codex, OpenCode and AGY."
+          ? "9router preset active for Claude Code, Codex and OpenCode (AGY follows its model source below)."
           : "9router address saved. Add the API key to activate the preset."
       );
     } catch (e: unknown) {
@@ -1202,6 +1289,35 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setNineErr(e instanceof Error ? e.message : "Failed clearing 9router preset");
     } finally {
       setNineBusy(false);
+    }
+  };
+
+  const saveAgySource = async () => {
+    setAgyBusy(true);
+    setAgyErr("");
+    setAgyMsg("");
+    try {
+      const updated = await api.updateSecrets({
+        AGY_MODEL_SOURCE: agySource,
+        AGY_NINE_ROUTER_MODEL: agyModel.trim(),
+      });
+      setSecretsStatus(updated);
+      // Persist in the Android vault so the choice survives restarts.
+      saveHostSecret("AGY_MODEL_SOURCE", agySource);
+      if (agyModel.trim()) {
+        saveHostSecret("AGY_NINE_ROUTER_MODEL", agyModel.trim());
+      } else {
+        deleteHostSecret("AGY_NINE_ROUTER_MODEL");
+      }
+      setAgyMsg(
+        agySource === "builtin"
+          ? "Sumber model AGY: Bawaan AGY (agy login). Berlaku di sesi AGY baru — sesi yang sedang jalan tidak diubah paksa. Entri settings.json buatan app dibersihkan; login dan setting buatanmu tidak disentuh."
+          : `Sumber model AGY: 9router${agyModel.trim() ? ` (${agyModel.trim()})` : " (ikut model/combo preset)"}. Berlaku di sesi AGY baru — sesi yang sedang jalan tidak diubah paksa.`
+      );
+    } catch (e: unknown) {
+      setAgyErr(e instanceof Error ? e.message : "Failed saving AGY model source");
+    } finally {
+      setAgyBusy(false);
     }
   };
 
@@ -2158,8 +2274,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </span>
               </div>
               <p className="modal-desc">
-                Fill in once: Claude Code, Codex, OpenCode, AGY and Direct
-                API are pointed at your 9router. The address may be a
+                Fill in once: Claude Code, Codex, OpenCode, Direct
+                API — and AGY when its model source below is 9router —
+                are pointed at your 9router. The address may be a
                 localhost or Tailscale host (with or without <code>/v1</code>); the model
                 must be a 9router combo/model with tool calling. The key is stored in
                 AndroidKeyStore and only handed to those engines — engine config files
@@ -2244,12 +2361,159 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     )}
                   </div>
                 </div>
-                <ModelPicker
-                  scan={nineScan}
-                  selected={nineModel}
-                  onFilter={(v) => setNineScan((st) => ({ ...st, filter: v }))}
-                  onPick={(id) => setNineModel(id)}
-                />
+                {offlineMode ? (
+                  <>
+                    <p className="modal-desc">
+                      Mode offline aktif: picker menampilkan model GGUF lokal
+                      terdownload, bukan daftar 9router. Tap untuk memakai di engine.
+                    </p>
+                    <ModelPicker
+                      scan={offlinePickerScan}
+                      selected={offline?.preset_model || ""}
+                      onFilter={setOfflinePickerFilter}
+                      onPick={(id) => void useOfflinePreset(id, true)}
+                    />
+                  </>
+                ) : (
+                  <ModelPicker
+                    scan={nineScan}
+                    selected={nineModel}
+                    onFilter={(v) => setNineScan((st) => ({ ...st, filter: v }))}
+                    onPick={(id) => setNineModel(id)}
+                  />
+                )}
+              </div>
+              <div className="section-split-head">
+                <span className="section-label">Sumber model AGY</span>
+                <span className={`status-pill ${agySource === "builtin" ? "" : "ok"}`}>
+                  {agySource === "builtin"
+                    ? "Bawaan AGY"
+                    : `9router${agyModel.trim() ? ` · ${agyModel.trim()}` : ""}`}
+                </span>
+              </div>
+              <p className="modal-desc">
+                AGY saja — engine lain tidak berubah. Ganti sumber berlaku
+                di <strong>sesi AGY baru</strong>; sesi yang sedang jalan
+                tidak dihentikan atau diubah paksa.
+                {offline?.mode === "offline" && (
+                  <>
+                    {" "}Routing saat ini <strong>offline</strong>: kalau sumber
+                    AGY bawaan, AGY tetap online lewat login-nya sendiri
+                    (bawaan menang untuk AGY), engine lain tetap offline
+                    GGUF. Kalau sumber AGY 9router, AGY ikut offline GGUF
+                    seperti engine lain.
+                  </>
+                )}
+                {(offline?.mode === "combo" || offline?.mode === "combo_offline") && (
+                  <>
+                    {" "}Routing saat ini <strong>combo</strong>: sumber bawaan
+                    membuat AGY langsung ke login-nya sendiri tanpa fallback
+                    offline/9router; sumber 9router membuat AGY ikut urutan
+                    combo. Engine lain tetap combo.
+                  </>
+                )}
+              </p>
+              {agyMsg && <div className="inspector-banner">{agyMsg}</div>}
+              {agyErr && <div className="error-banner">{agyErr}</div>}
+              <div className="settings-group">
+                <div className="provider-row">
+                  <div className="provider-meta">
+                    <span className="provider-name">Bawaan AGY (agy login)</span>
+                    <span className="provider-desc">
+                      Model asli AGY dari login kamu. Preset 9router tidak
+                      diset ke AGY (endpoint/key preset tidak dipakai, request
+                      tidak lewat proxy), entri settings.json buatan app
+                      dibersihkan, login &amp; setting buatanmu tidak disentuh.
+                      Picker menampilkan daftar model asli AGY.
+                    </span>
+                  </div>
+                  <div className="secret-input-row">
+                    <button
+                      type="button"
+                      className={`btn-sm ${agySource === "builtin" ? "btn-primary" : "btn-secondary"}`}
+                      onClick={() => setAgySource("builtin")}
+                    >
+                      {agySource === "builtin" ? "Dipilih" : "Pilih"}
+                    </button>
+                  </div>
+                </div>
+                <div className="provider-row">
+                  <div className="provider-meta">
+                    <span className="provider-name">9router (pilih model/combo)</span>
+                    <span className="provider-desc">
+                      AGY diarahkan ke 9router lewat proxy daemon, model/combo
+                      khusus AGY bisa beda dari preset engine lain. Kosongkan
+                      untuk ikut Default model / combo preset di atas.
+                      Catatan: picker di dalam AGY bisa tetap menampilkan
+                      label Gemini bawaannya — itu cuma label, request tetap
+                      diarahkan proxy ke model/combo terpilih.
+                    </span>
+                  </div>
+                  <div className="secret-input-row">
+                    <button
+                      type="button"
+                      className={`btn-sm ${agySource === "nine_router" ? "btn-primary" : "btn-secondary"}`}
+                      onClick={() => setAgySource("nine_router")}
+                    >
+                      {agySource === "nine_router" ? "Dipilih" : "Pilih"}
+                    </button>
+                  </div>
+                </div>
+                {agySource === "nine_router" && (
+                  <>
+                    <div className="provider-row">
+                      <div className="provider-meta">
+                        <span className="provider-name">Model/combo khusus AGY</span>
+                        <span className="provider-desc">
+                          {agyModel.trim()
+                            ? `AGY memakai ${agyModel.trim()}; engine lain tetap ${nineModel.trim() || "model preset"}.`
+                            : `Kosong = ikut preset (${nineModel.trim() || "belum diisi"}). Scan lalu tap model untuk memilih khusus AGY.`}
+                          {!nineStatus?.configured &&
+                            " Preset 9router belum aktif: AGY baru diarahkan setelah alamat + key preset tersimpan."}
+                        </span>
+                      </div>
+                      <div className="secret-input-row">
+                        <input
+                          type="text"
+                          placeholder={nineModel.trim() || "combo name"}
+                          value={agyModel}
+                          onChange={(e) => setAgyModel(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className="btn-sm btn-secondary"
+                          onClick={() => void scanNineModels()}
+                          disabled={nineScan.busy || (!nineBaseUrl.trim() && !nineStatus?.base_url)}
+                        >
+                          <RefreshCw size={12} /> {nineScan.busy ? "Scanning…" : "Scan models"}
+                        </button>
+                      </div>
+                    </div>
+                    <ModelPicker
+                      scan={{ ...nineScan, filter: agyPickerFilter }}
+                      selected={agyModel}
+                      onFilter={setAgyPickerFilter}
+                      onPick={(id) => setAgyModel(id)}
+                    />
+                  </>
+                )}
+                <div className="provider-row">
+                  <div className="provider-meta">
+                    <span className="provider-name">Simpan sumber AGY</span>
+                    <span className="provider-desc">
+                      Berlaku di sesi AGY baru.
+                    </span>
+                  </div>
+                  <div className="secret-input-row">
+                    <button
+                      className="btn-sm btn-primary"
+                      onClick={() => void saveAgySource()}
+                      disabled={agyBusy}
+                    >
+                      {agyBusy ? "Menyimpan…" : "Simpan"}
+                    </button>
+                  </div>
+                </div>
               </div>
               <div className="section-split-head">
                 <span className="section-label">NVIDIA NIM (backup 9router)</span>
@@ -2268,9 +2532,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 Paste as many <code>nvapi-</code> keys as you like, one per line — they
                 rotate automatically and a rate-limited key cools down for a minute.
                 Keys stay in AndroidKeyStore and only the daemon proxy uses them; they
-                are never written to engine configs. AGY goes through the daemon
-                proxy only to rewrite its built-in Gemini label to your combo;
-                it has no NVIDIA fallback.
+                are never written to engine configs. AGY in 9router mode goes
+                through the daemon proxy only to rewrite its built-in Gemini
+                label to your combo; it has no NVIDIA fallback. AGY in
+                built-in mode does not use the proxy at all.
               </p>
               {nvidiaMsg && <div className="inspector-banner">{nvidiaMsg}</div>}
               {nvidiaErr && <div className="error-banner">{nvidiaErr}</div>}
@@ -2335,12 +2600,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     )}
                   </div>
                 </div>
-                <ModelPicker
-                  scan={nvidiaScan}
-                  selected={nvidiaModel}
-                  onFilter={(v) => setNvidiaScan((st) => ({ ...st, filter: v }))}
-                  onPick={(id) => setNvidiaModel(id)}
-                />
+                {offlineMode ? (
+                  <p className="modal-desc">
+                    Mode offline aktif: NVIDIA backup tidak dipakai. Model lokal
+                    dipilih di picker Offline (GGUF) di bawah.
+                  </p>
+                ) : (
+                  <ModelPicker
+                    scan={nvidiaScan}
+                    selected={nvidiaModel}
+                    onFilter={(v) => setNvidiaScan((st) => ({ ...st, filter: v }))}
+                    onPick={(id) => setNvidiaModel(id)}
+                  />
+                )}
               </div>
 
               <div className="section-split-head">
@@ -2397,6 +2669,46 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   </div>
                 )}
+                <div className="provider-row">
+                  <div className="provider-meta">
+                    <span className="provider-name">Konteks llama-server (-c)</span>
+                    <span className="provider-desc">
+                      Default 16384 kalau RAM cukup (prompt Claude Code ~14782 token,
+                      Codex ~8507; 4096 kepanjangan). Estimasi untuk{" "}
+                      {offline?.context_model || "model terpilih"} dari RAM bebas yang
+                      dibaca daemon ({offline ? `${offline.ram_available_mb} MB bebas dari ${offline.ram_total_mb} MB` : "-"}).
+                      {offline?.running
+                        ? ` Server jalan dengan konteks ${offline.context_running ?? "-"}${offline.context_running !== offline.context_size ? `; pilihan ${offline.context_size} berlaku setelah Restart` : ""}.`
+                        : ""}
+                    </span>
+                  </div>
+                  <div className="secret-input-row">
+                    <select
+                      value={offline?.context_size ?? 16384}
+                      disabled={!!offlineBusy}
+                      onChange={(e) => void changeOfflineContext(Number(e.target.value))}
+                      aria-label="Konteks llama-server"
+                    >
+                      {(offline?.context_options || []).map((o) => (
+                        <option key={o.size} value={o.size}>
+                          {o.size} token · estimasi ~{o.est_ram_mb} MB{o.fits_available ? "" : " · RAM mungkin kurang"}
+                        </option>
+                      ))}
+                    </select>
+                    {offline?.running && offline.active_model && offline.context_running !== offline.context_size && (
+                      <button
+                        className="btn-sm btn-primary"
+                        disabled={!!offlineBusy}
+                        onClick={() => void startOffline(offline.active_model || "")}
+                      >
+                        {offlineBusy === "start" ? "Restart…" : "Restart dengan konteks ini"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {offline?.context_warning && (
+                  <div className="error-banner">{offline.context_warning}</div>
+                )}
                 {(offline?.catalog || []).map((m) => {
                   const local = offline?.models.find((x) => x.name === m.file);
                   const ready = !!local && local.size > 0;
@@ -2425,7 +2737,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           <button
                             className="btn-sm btn-primary"
                             disabled={!!offlineBusy || !offline?.llama_installed}
-                            onClick={() => void runOffline("start", () => api.offlineStart(m.file), "llama-server jalan.")}
+                            onClick={() => void startOffline(m.file)}
                           >
                             {offlineBusy === "start" ? "Loading model…" : "Start"}
                           </button>
@@ -2470,7 +2782,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                     <div className="secret-input-row">
                       {offline?.active_model !== m.name && (
-                        <button className="btn-sm btn-secondary" disabled={!!offlineBusy || !offline?.llama_installed} onClick={() => void runOffline("start", () => api.offlineStart(m.name), "llama-server jalan.")}>
+                        <button className="btn-sm btn-secondary" disabled={!!offlineBusy || !offline?.llama_installed} onClick={() => void startOffline(m.name)}>
                           Start
                         </button>
                       )}
@@ -2494,6 +2806,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   </div>
                 ))}
+                {offline?.openai_base_url && (
+                  <div className="provider-row">
+                    <div className="provider-meta">
+                      <span className="provider-name">Endpoint untuk didaftarkan di 9router</span>
+                      <span className="provider-desc">
+                        {offline.openai_base_url} · API key acak per instalasi di bawah
+                        (jangan dibagikan).
+                      </span>
+                    </div>
+                    <div className="secret-input-row">
+                      <input type="text" readOnly value={offline.api_key || ""} />
+                      <button className="btn-sm btn-secondary" onClick={() => void navigator.clipboard?.writeText(offline.api_key || "")}>
+                        Copy key
+                      </button>
+                    </div>
+                  </div>
+                )}
                 {offline?.log_tail && offline.log_tail.length > 0 && (
                   <pre className="modal-desc" style={{ whiteSpace: "pre-wrap" }}>
                     {offline.log_tail.slice(-6).join("\n")}
@@ -3349,6 +3678,98 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </>
                     )}
                   </div>
+                )}
+              </div>
+
+              <div className="engine-card">
+                <div className="engine-card-head">
+                  <div>
+                    <div className="engine-card-title">Log diagnostik AGY (browser)</div>
+                    <div className="engine-card-sub">
+                      {agyDiag
+                        ? `${agyDiag.entries.length}/${agyDiag.capacity} entri terakhir (log berputar, maks ${Math.round(agyDiag.max_file_bytes / 1024)} KB). `
+                        : ""}
+                      Isinya hanya: nama tool yang dideklarasikan AGY di request Gemini
+                      (functionDeclarations), ada/tidaknya functionCall di respons, dan
+                      saisoe-ctl menerima SAISOE_TOKEN atau kosong (tanpa nilai token).
+                      Tanpa isi chat, argumen tool, token, atau API key. Catatan: AGY
+                      sumber bawaan (agy login) tidak lewat proxy daemon, jadi
+                      gemini_request/gemini_response tidak muncul untuk mode itu —
+                      yang tetap tercatat hanya saisoe_ctl_start.
+                    </div>
+                  </div>
+                  <span className="status-pill">
+                    {agyDiag ? `${agyDiag.entries.length} entri` : "—"}
+                  </span>
+                </div>
+                <div className="engine-actions">
+                  <button
+                    type="button"
+                    className="btn-sm btn-secondary"
+                    disabled={agyDiagBusy}
+                    onClick={async () => {
+                      setAgyDiagBusy(true);
+                      setAgyDiagErr("");
+                      setAgyDiagCopied(false);
+                      try {
+                        setAgyDiag(await api.agyDiagnostics());
+                      } catch (e) {
+                        setAgyDiagErr(e instanceof Error ? e.message : String(e));
+                      } finally {
+                        setAgyDiagBusy(false);
+                      }
+                    }}
+                  >
+                    <RefreshCw size={13} className={agyDiagBusy ? "spin" : ""} /> Refresh log
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-sm btn-secondary"
+                    disabled={!agyDiag || agyDiag.entries.length === 0}
+                    onClick={async () => {
+                      const text = (agyDiag?.entries || []).map((e) => e.line).join("\n");
+                      try {
+                        await navigator.clipboard.writeText(text);
+                        setAgyDiagCopied(true);
+                      } catch {
+                        setAgyDiagErr("Copy gagal — screenshot saja log ini.");
+                      }
+                    }}
+                  >
+                    {agyDiagCopied ? "Tercopy" : "Copy log"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-sm btn-secondary"
+                    disabled={agyDiagBusy || !agyDiag || agyDiag.entries.length === 0}
+                    onClick={async () => {
+                      setAgyDiagBusy(true);
+                      setAgyDiagErr("");
+                      try {
+                        await api.clearAgyDiagnostics();
+                        setAgyDiag(await api.agyDiagnostics());
+                      } catch (e) {
+                        setAgyDiagErr(e instanceof Error ? e.message : String(e));
+                      } finally {
+                        setAgyDiagBusy(false);
+                      }
+                    }}
+                  >
+                    <Trash2 size={13} /> Bersihkan
+                  </button>
+                </div>
+                {agyDiagErr && <div className="engine-note">{agyDiagErr}</div>}
+                {agyDiag && agyDiag.entries.length === 0 && (
+                  <div className="engine-note">
+                    Belum ada entri. Jalankan sesi AGY (minta cek browser), lalu Refresh
+                    log. Kalau tetap kosong: request AGY tidak lewat proxy daemon
+                    (sumber bawaan) dan saisoe-ctl belum pernah start.
+                  </div>
+                )}
+                {agyDiag && agyDiag.entries.length > 0 && (
+                  <pre className="pkg-log-box agy-diag-log">
+                    {agyDiag.entries.map((e) => e.line).join("\n")}
+                  </pre>
                 )}
               </div>
 

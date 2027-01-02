@@ -19,7 +19,14 @@ or if the built-in browser fails for that page (then say so before switching). \
 In AGY/Antigravity these tools are named exactly `mcp_saisoe_browser_open`, `mcp_saisoe_browser_text`, \
 `mcp_saisoe_browser_snapshot`, `mcp_saisoe_browser_click`, `mcp_saisoe_browser_type`, \
 `mcp_saisoe_browser_screenshot`, `mcp_saisoe_browser_eval`, `mcp_saisoe_browser_status`, \
-`mcp_saisoe_browser_close` — call them by those exact names, never by a shortened or renamed variant.";
+`mcp_saisoe_browser_close` — call them by those exact names, never by a shortened or renamed variant. \
+EXCEPTION (AGY lazy MCP): if those `mcp_saisoe_*` names are NOT in your declared tool list but \
+`call_mcp_tool` is, the saisoe tools are lazy-loaded — do not invent `mcp_saisoe_*` names and do not \
+say the browser tools are unavailable. Call `call_mcp_tool` with ServerName \"saisoe\" and ToolName set \
+to the plain tool name without any prefix (for example ToolName \"browser_status\", \"browser_open\", \
+\"browser_text\"), passing the tool's own arguments as its arguments. The same applies to the other \
+saisoe tools (plain names like \"saisoe_board_read\"). If `mcp_saisoe_*` names ARE declared, use those \
+exact names directly instead of `call_mcp_tool`.";
 use async_trait::async_trait;
 use saisoe_core::{HandoffPacket, SessionStatus};
 use serde::{Deserialize, Serialize};

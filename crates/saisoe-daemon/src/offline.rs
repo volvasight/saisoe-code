@@ -24,6 +24,134 @@ pub const OFFLINE_PORT: u16 = 18080;
 pub const KEY_OFFLINE_ACTIVE: &str = "OFFLINE_GGUF_ACTIVE";
 pub const KEY_OFFLINE_MODEL: &str = "OFFLINE_GGUF_MODEL";
 pub const KEY_OFFLINE_MODE: &str = "OFFLINE_GGUF_MODE";
+/// llama-server context size (`-c`), chosen in Settings -> Models.
+/// Non-secret; persisted like the offline model/mode.
+pub const KEY_OFFLINE_CTX: &str = "OFFLINE_GGUF_CTX";
+
+/// Context sizes offered in Settings. 4096 was too small for real
+/// engine prompts on Kyra's phone (Codex needed 8507 tokens, Claude
+/// Code 14782), so the default is 16384 when RAM allows it.
+pub const CONTEXT_CHOICES: &[u32] = &[4096, 8192, 16384, 32768];
+pub const DEFAULT_CONTEXT: u32 = 16384;
+
+/// Conservative KV-cache estimate per context token. Qwen2.5 1.5B/3B
+/// (the catalog models) use ~28-36 KiB/token of f16 KV cache; other
+/// GGUF architectures vary, so this is an estimate for the warning,
+/// never a guarantee. Plus fixed compute/runtime overhead.
+const KV_BYTES_PER_TOKEN: u64 = 40 * 1024;
+const RUNTIME_OVERHEAD_MB: u64 = 512;
+
+/// Estimated resident RAM (MB) for `model_size` bytes at `ctx` tokens:
+/// model weights + KV cache + runtime overhead.
+pub fn estimate_ram_mb(model_size: u64, ctx: u32) -> u64 {
+    model_size / (1024 * 1024)
+        + (u64::from(ctx) * KV_BYTES_PER_TOKEN) / (1024 * 1024)
+        + RUNTIME_OVERHEAD_MB
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ContextOption {
+    pub size: u32,
+    /// Estimated RAM for the reference model (selected/downloaded).
+    pub est_ram_mb: u64,
+    /// Estimate fits the RAM the daemon actually sees as available
+    /// (/proc/meminfo MemAvailable). False also when RAM is unknown.
+    pub fits_available: bool,
+}
+
+/// Configured context from settings, if it is one of the choices.
+pub fn configured_context(secrets: &std::collections::HashMap<String, String>) -> Option<u32> {
+    secrets
+        .get(KEY_OFFLINE_CTX)
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|c| CONTEXT_CHOICES.contains(c))
+}
+
+/// Effective context: the user's choice when set, otherwise 16384
+/// when the estimate fits available RAM, stepping down to the
+/// largest choice that fits (4096 floor, with a warning upstream).
+/// `ram_available_mb == 0` means /proc/meminfo was unreadable: RAM
+/// is unknown, not guessed, so the conservative 8192 is used and
+/// the UI says RAM could not be read.
+pub fn effective_context(configured: Option<u32>, model_size: u64, ram_available_mb: u64) -> u32 {
+    if let Some(c) = configured {
+        return c;
+    }
+    if ram_available_mb == 0 {
+        return 8192;
+    }
+    for &c in CONTEXT_CHOICES.iter().rev() {
+        if c <= DEFAULT_CONTEXT && estimate_ram_mb(model_size, c) <= ram_available_mb {
+            return c;
+        }
+    }
+    CONTEXT_CHOICES[0]
+}
+
+/// Clear pre-start warning when the estimate exceeds the RAM the
+/// daemon sees as available, or when RAM could not be read at all.
+/// None when it fits.
+pub fn context_warning(
+    model_name: &str,
+    model_size: u64,
+    ctx: u32,
+    ram_available_mb: u64,
+) -> Option<String> {
+    let est = estimate_ram_mb(model_size, ctx);
+    if ram_available_mb == 0 {
+        return Some(format!(
+            "RAM bebas HP tidak terbaca dari /proc/meminfo, jadi konteks {ctx} untuk {model_name} (estimasi ~{est} MB) belum bisa dipastikan muat. Start tetap bisa dicoba; kalau llama-server mati sendiri, turunkan konteks atau pilih model lebih kecil."
+        ));
+    }
+    if est > ram_available_mb {
+        return Some(format!(
+            "Konteks {ctx} untuk {model_name} diperkirakan butuh ~{est} MB RAM, tapi RAM bebas saat ini hanya {ram_available_mb} MB. llama-server bisa gagal start atau dimatikan Android. Turunkan konteks, pilih model lebih kecil, atau tutup aplikasi lain dulu."
+        ));
+    }
+    None
+}
+/// Daemon-injected into Direct API turns only; the value itself lives in
+/// `home/.saisoe/offline-api-key` (0600), never in engine/terminal env.
+pub const KEY_OFFLINE_API_KEY: &str = "OFFLINE_GGUF_API_KEY";
+
+fn api_key_path(prefix: &Path) -> PathBuf {
+    prefix.join("home/.saisoe/offline-api-key")
+}
+
+/// Random per-install API key for the local llama-server and the daemon
+/// proxy's offline route. Generated once (32 bytes from /dev/urandom,
+/// hex), stored 0600 under the app prefix, never logged. The old static
+/// key "offline" is explicitly rejected and regenerated if found.
+pub fn api_key(prefix: &Path) -> Result<String, String> {
+    let path = api_key_path(prefix);
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let existing = existing.trim().to_string();
+        if existing.len() >= 32 && existing != "offline" {
+            return Ok(existing);
+        }
+    }
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|e| format!("read /dev/urandom: {e}"))?;
+    let key: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, &key).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(key)
+}
+
+/// True only for the real per-install key; the old static "offline"
+/// (or an empty/missing key) never authorizes anything.
+pub fn api_key_matches(presented: &str, key: &str) -> bool {
+    !key.is_empty() && key != "offline" && presented == key
+}
 
 /// Routing mode chosen in Settings -> Models:
 /// `nine` (9router only), `offline` (GGUF only),
@@ -120,17 +248,33 @@ pub struct OfflineStatus {
     /// OpenAI-compatible endpoint, for registering manually as a
     /// provider inside the 9router dashboard (combo on the 9router side).
     pub openai_base_url: String,
+    /// Per-install key for registering the endpoint in 9router manually.
+    /// Shown in Settings only; never logged.
+    pub api_key: String,
     pub models: Vec<LocalModel>,
     pub catalog: Vec<CatalogModel>,
     pub download: Option<DownloadState>,
     pub ram_total_mb: u64,
     pub ram_available_mb: u64,
+    /// Effective context for the next start (user choice or the
+    /// RAM-aware default; see effective_context).
+    pub context_size: u32,
+    /// Context the running llama-server was actually started with.
+    pub context_running: Option<u32>,
+    /// Per-choice estimate/fit for the reference model below.
+    pub context_options: Vec<ContextOption>,
+    /// Model the estimates were computed for (preset, else running,
+    /// else first downloaded); empty when nothing is downloaded.
+    pub context_model: String,
+    /// Pre-start warning for the effective context, if any.
+    pub context_warning: Option<String>,
     pub log_tail: Vec<String>,
 }
 
 pub struct OfflineService {
     child: Mutex<Option<tokio::process::Child>>,
     active_model: Mutex<Option<String>>,
+    active_context: Mutex<Option<u32>>,
     log: Mutex<VecDeque<String>>,
     download: Mutex<Option<DownloadState>>,
     cancel: Arc<AtomicBool>,
@@ -147,6 +291,7 @@ impl OfflineService {
         Self {
             child: Mutex::new(None),
             active_model: Mutex::new(None),
+            active_context: Mutex::new(None),
             log: Mutex::new(VecDeque::new()),
             download: Mutex::new(None),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -504,7 +649,10 @@ pub fn cancel_download(svc: &OfflineService) {
     svc.cancel.store(true, Ordering::SeqCst);
 }
 
-fn ram_mb() -> (u64, u64) {
+/// (total, available) RAM in MB from /proc/meminfo; (0, 0) when
+/// unreadable. The daemon reads the device itself; callers must
+/// treat 0 as unknown, never as a guess.
+pub fn ram_mb() -> (u64, u64) {
     let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let get = |key: &str| -> u64 {
         text.lines()
@@ -523,6 +671,7 @@ pub async fn status(
     preset_active: bool,
     preset_model: String,
     mode: String,
+    configured_ctx: Option<u32>,
 ) -> OfflineStatus {
     let (running, pid) = {
         let mut guard = svc.child.lock().await;
@@ -536,42 +685,100 @@ pub async fn status(
     };
     if !running {
         *svc.active_model.lock().await = None;
+        *svc.active_context.lock().await = None;
     }
     let (ram_total_mb, ram_available_mb) = ram_mb();
+    let models = list_models(prefix);
+    let active_model = svc.active_model.lock().await.clone();
+    // Estimates are for one named reference model: the preset model
+    // the engines will use, else the running one, else the first
+    // downloaded. Starting a different model re-checks in start().
+    let reference = [&preset_model, active_model.as_deref().unwrap_or("")]
+        .into_iter()
+        .find_map(|name| models.iter().find(|m| &m.name == name && m.size > 0))
+        .or_else(|| models.iter().find(|m| m.size > 0));
+    let (context_model, reference_size) = reference
+        .map(|m| (m.name.clone(), m.size))
+        .unwrap_or_default();
+    let context_size = effective_context(configured_ctx, reference_size, ram_available_mb);
+    let context_options = CONTEXT_CHOICES
+        .iter()
+        .map(|&size| {
+            let est_ram_mb = estimate_ram_mb(reference_size, size);
+            ContextOption {
+                size,
+                est_ram_mb,
+                fits_available: ram_available_mb > 0 && est_ram_mb <= ram_available_mb,
+            }
+        })
+        .collect();
+    let context_warning = if context_model.is_empty() {
+        None
+    } else {
+        context_warning(
+            &context_model,
+            reference_size,
+            context_size,
+            ram_available_mb,
+        )
+    };
     OfflineStatus {
         llama_installed: prefix.join("bin/llama-server").is_file(),
         running,
         pid,
         port: OFFLINE_PORT,
         base_url: format!("http://127.0.0.1:{OFFLINE_PORT}"),
-        active_model: svc.active_model.lock().await.clone(),
+        active_model,
         preset_active,
         preset_model,
         mode,
         openai_base_url: format!("http://127.0.0.1:{OFFLINE_PORT}/v1"),
-        models: list_models(prefix),
+        api_key: api_key(prefix).unwrap_or_default(),
+        models,
         catalog: CATALOG.to_vec(),
         download: svc.download.lock().await.clone(),
         ram_total_mb,
         ram_available_mb,
+        context_size,
+        context_running: if running {
+            *svc.active_context.lock().await
+        } else {
+            None
+        },
+        context_options,
+        context_model,
+        context_warning,
         log_tail: svc.log.lock().await.iter().cloned().collect(),
     }
 }
 
+/// Start llama-server for `model_name` at `ctx` tokens (None = the
+/// RAM-aware default). When the estimate exceeds the RAM the daemon
+/// sees as available this refuses with a clear warning unless
+/// `force` is set (the UI shows the warning and asks first). A
+/// server already running with a different model/context is
+/// restarted so a context change actually takes effect.
 pub async fn start(
     svc: &Arc<OfflineService>,
     prefix: &Path,
     model_name: &str,
-) -> Result<(), String> {
-    {
-        let mut guard = svc.child.lock().await;
-        if let Some(child) = guard.as_mut() {
-            if matches!(child.try_wait(), Ok(None)) {
-                return Ok(());
-            }
-            *guard = None;
+    ctx: Option<u32>,
+    force: bool,
+) -> Result<u32, String> {
+    if let Some(c) = ctx {
+        if !CONTEXT_CHOICES.contains(&c) {
+            return Err(format!(
+                "Konteks {c} tidak dikenal. Pilihan: {}.",
+                CONTEXT_CHOICES
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
     }
+    let model = resolve_model(prefix, model_name)
+        .ok_or_else(|| format!("Model not downloaded yet: {model_name}"))?;
     let bin = prefix.join("bin/llama-server");
     if !bin.is_file() {
         return Err(
@@ -579,10 +786,56 @@ pub async fn start(
                 .into(),
         );
     }
-    let model = resolve_model(prefix, model_name)
-        .ok_or_else(|| format!("Model not downloaded yet: {model_name}"))?;
     if !is_gguf(&model) {
         return Err("That file is not a GGUF model (bad magic header).".into());
+    }
+    let model_size = std::fs::metadata(&model).map(|m| m.len()).unwrap_or(0);
+    let (_, ram_available_mb) = ram_mb();
+    // A running server's own RAM comes back when it stops for a
+    // restart, so add its estimate back before judging the fit;
+    // otherwise every context raise would warn against itself.
+    let (running_model, running_ctx) = {
+        let mut guard = svc.child.lock().await;
+        let alive = matches!(guard.as_mut().map(|c| c.try_wait()), Some(Ok(None)));
+        if alive {
+            (
+                svc.active_model.lock().await.clone(),
+                *svc.active_context.lock().await,
+            )
+        } else {
+            *guard = None;
+            (None, None)
+        }
+    };
+    let freed_mb = match (&running_model, running_ctx) {
+        (Some(name), Some(c)) => list_models(prefix)
+            .iter()
+            .find(|m| &m.name == name)
+            .map(|m| estimate_ram_mb(m.size, c))
+            .unwrap_or(0),
+        _ => 0,
+    };
+    let effective_available = if ram_available_mb == 0 {
+        0
+    } else {
+        ram_available_mb + freed_mb
+    };
+    let ctx = effective_context(ctx, model_size, effective_available);
+    if running_model.as_deref() == Some(model_name) && running_ctx == Some(ctx) {
+        return Ok(ctx);
+    }
+    // Warn before touching a running server: refusing here must not
+    // leave the user with no server at all.
+    if !force {
+        if let Some(warning) = context_warning(model_name, model_size, ctx, effective_available) {
+            return Err(format!(
+                "{warning} Kalau tetap mau start, konfirmasi di Settings (tombol Start akan bertanya dulu)."
+            ));
+        }
+    }
+    if running_model.is_some() {
+        // Different model/context: restart with the new settings.
+        stop(svc).await?;
     }
     match std::net::TcpListener::bind(("127.0.0.1", OFFLINE_PORT)) {
         Ok(listener) => drop(listener),
@@ -593,6 +846,7 @@ pub async fn start(
         }
     }
     let home = prefix.join("home");
+    let key = api_key(prefix)?;
     let mut cmd = tokio::process::Command::new(&bin);
     cmd.args([
         "--host",
@@ -602,12 +856,14 @@ pub async fn start(
         "-m",
         &model.to_string_lossy(),
         "-c",
-        "4096",
+        &ctx.to_string(),
         "--parallel",
         "1",
         "--jinja",
         "--alias",
         model_name,
+        "--api-key",
+        &key,
     ])
     .env("HOME", &home)
     .env("PREFIX", prefix)
@@ -680,21 +936,28 @@ pub async fn start(
         }
         if let Ok(resp) = client
             .get(format!("http://127.0.0.1:{OFFLINE_PORT}/health"))
+            .bearer_auth(&key)
             .timeout(std::time::Duration::from_secs(2))
             .send()
             .await
         {
             if resp.status().is_success() {
                 *svc.active_model.lock().await = Some(model_name.to_string());
+                *svc.active_context.lock().await = Some(ctx);
                 svc.push_log(format!(
-                    "llama-server ready on 127.0.0.1:{OFFLINE_PORT} ({model_name})"
+                    "llama-server ready on 127.0.0.1:{OFFLINE_PORT} ({model_name}, konteks {ctx})"
                 ))
                 .await;
-                return Ok(());
+                return Ok(ctx);
             }
         }
     }
     Err("llama-server did not become ready within 120 seconds; check the log below.".into())
+}
+
+/// Context the running llama-server was started with, if any.
+pub async fn running_context(svc: &OfflineService) -> Option<u32> {
+    *svc.active_context.lock().await
 }
 
 pub async fn stop(svc: &OfflineService) -> Result<(), String> {
@@ -714,6 +977,7 @@ pub async fn stop(svc: &OfflineService) -> Result<(), String> {
         let _ = child.wait().await;
     }
     *svc.active_model.lock().await = None;
+    *svc.active_context.lock().await = None;
     Ok(())
 }
 
@@ -740,6 +1004,72 @@ mod tests {
         assert_eq!(routing_mode(&secrets), "combo");
         secrets.insert(KEY_OFFLINE_MODE.into(), "bogus".into());
         assert_eq!(routing_mode(&secrets), "offline");
+    }
+
+    #[test]
+    fn api_key_is_random_per_install_and_static_offline_rejected() {
+        let dir = std::env::temp_dir().join(format!("saisoe-offline-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = api_key(&dir).unwrap();
+        assert!(key.len() >= 32);
+        assert_ne!(key, "offline");
+        // Stable across calls (same install), different install differs.
+        assert_eq!(api_key(&dir).unwrap(), key);
+        let dir2 = std::env::temp_dir().join(format!("saisoe-offline-key2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        assert_ne!(api_key(&dir2).unwrap(), key);
+        // The old static key never authorizes.
+        assert!(!api_key_matches("offline", &key));
+        assert!(!api_key_matches("", &key));
+        assert!(!api_key_matches("offline", "offline"));
+        assert!(api_key_matches(&key, &key));
+        // A planted static key file is regenerated.
+        std::fs::write(api_key_path(&dir), "offline").unwrap();
+        let regenerated = api_key(&dir).unwrap();
+        assert_ne!(regenerated, "offline");
+        assert!(regenerated.len() >= 32);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn context_default_16384_when_ram_fits_and_steps_down_otherwise() {
+        let size_1_5b = CATALOG[0].size;
+        // Plenty of available RAM: the 16384 default (Claude Code's
+        // ~14782-token prompt fits; 4096 did not).
+        assert_eq!(effective_context(None, size_1_5b, 3000), 16384);
+        // Tighter RAM steps down instead of guessing.
+        assert_eq!(effective_context(None, size_1_5b, 2000), 8192);
+        // Nothing fits: floor, and the warning says so clearly.
+        assert_eq!(effective_context(None, size_1_5b, 1000), 4096);
+        assert!(context_warning("m.gguf", size_1_5b, 4096, 1000)
+            .unwrap()
+            .contains("1000 MB"));
+        // RAM unreadable: conservative, never a guessed 16384.
+        assert_eq!(effective_context(None, size_1_5b, 0), 8192);
+        assert!(context_warning("m.gguf", size_1_5b, 8192, 0)
+            .unwrap()
+            .contains("tidak terbaca"));
+        // The user's explicit choice always wins.
+        assert_eq!(effective_context(Some(32768), size_1_5b, 1000), 32768);
+        assert_eq!(effective_context(Some(4096), size_1_5b, 8000), 4096);
+        // Fits: no warning.
+        assert!(context_warning("m.gguf", size_1_5b, 16384, 3000).is_none());
+        // Estimate grows with context and model size.
+        assert!(estimate_ram_mb(size_1_5b, 32768) > estimate_ram_mb(size_1_5b, 16384));
+        assert!(estimate_ram_mb(CATALOG[2].size, 16384) > estimate_ram_mb(size_1_5b, 16384));
+    }
+
+    #[test]
+    fn configured_context_only_accepts_offered_choices() {
+        let mut secrets = std::collections::HashMap::new();
+        assert_eq!(configured_context(&secrets), None);
+        secrets.insert(KEY_OFFLINE_CTX.into(), "16384".into());
+        assert_eq!(configured_context(&secrets), Some(16384));
+        secrets.insert(KEY_OFFLINE_CTX.into(), "9999".into());
+        assert_eq!(configured_context(&secrets), None);
+        secrets.insert(KEY_OFFLINE_CTX.into(), "bukan-angka".into());
+        assert_eq!(configured_context(&secrets), None);
     }
 
     #[test]

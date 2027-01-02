@@ -107,6 +107,16 @@ async fn main() -> Result<()> {
 }
 
 async fn run_mcp_stdio(client: DaemonClient) -> Result<()> {
+    // AGY diagnostics: report token presence (never the value) so
+    // Settings -> System -> Diagnostics can show whether
+    // SAISOE_TOKEN survived the engine -> saisoe-ctl spawn. Spawned
+    // so a slow/dead daemon never delays the MCP handshake.
+    {
+        let diag_client = client.clone();
+        tokio::spawn(async move {
+            diag_client.report_startup_diagnostics().await;
+        });
+    }
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut lines = BufReader::new(stdin).lines();
