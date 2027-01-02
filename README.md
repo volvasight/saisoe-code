@@ -78,7 +78,7 @@ memilih lebih dari dua engine memunculkan peringatan RAM.
 
 ---
 
-## Models: 9router dan NVIDIA NIM
+## Models: 9router, NVIDIA NIM, dan Offline GGUF
 
 Tab **Settings → Models** menampung pengaturan model:
 
@@ -105,6 +105,20 @@ Tab **Settings → Models** menampung pengaturan model:
   sendiri, dan model/combo bawaan yang mendukung tool calling. Preset
   mengarahkan Claude Code, Codex, OpenCode, AGY, dan Direct API ke
   9router tersebut.
+- **Offline (GGUF)** — model AI jalan lokal di HP tanpa internet.
+  Pasang llama.cpp sekali (preset paket `llama-cpp`), lalu download
+  model kecil dari katalog Hugging Face (Qwen2.5-Coder 1.5B, Qwen2.5
+  1.5B, Qwen2.5-Coder 3B — Q4_K_M, download bisa resume dan
+  diverifikasi SHA-256), paste URL file `.gguf` Hugging Face lain,
+  atau daftarkan file GGUF yang sudah ada di storage HP. Daemon
+  menjalankan `llama-server` di `127.0.0.1:18080`; tombol **Pakai di
+  engine** mengarahkan semua engine ke model lokal lewat proxy daemon
+  (preset 9router/Buddy tidak berubah, satu ketuk kembali). Jujur:
+  model 1.5-3B di HP 6 GB lambat dan tool-calling-nya lemah — ini
+  cadangan saat offline, bukan pengganti Buddy. Catatan build tes
+  v1.4.32: paket `llama-cpp` terverifikasi bisa dipasang lewat jalur
+  aplikasi, tetapi eksekusi `llama-server` di HP ARM64 asli belum
+  terbukti saat build ini dibuat — itu yang dites dari tab Packages.
 - **NVIDIA NIM (backup 9router)** — menerima banyak key `nvapi-` (satu per
   baris) dan satu model NIM hosted. Bila terisi, engine preset (Claude
   Code, Codex, OpenCode, Direct API) melewati proxy daemon

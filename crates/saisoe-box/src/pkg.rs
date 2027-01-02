@@ -53,6 +53,10 @@ pub const PRESETS: &[(&str, &str)] = &[
     ("wget", "File downloader (HTTP/HTTPS/FTP)"),
     ("ffmpeg", "Audio/video converter and processor (large)"),
     (
+        "llama-cpp",
+        "llama.cpp inference (llama-server) for offline GGUF models",
+    ),
+    (
         "cloudflared",
         "Cloudflare Tunnel daemon (quick tunnels + named tunnels)",
     ),
@@ -104,6 +108,7 @@ fn package_payload_candidates(name: &str) -> Option<&'static [&'static str]> {
         "wget" => &["bin/wget"],
         "ffmpeg" => &["bin/ffmpeg"],
         "cloudflared" => &["bin/cloudflared"],
+        "llama-cpp" => &["bin/llama-server"],
         _ => return None,
     })
 }

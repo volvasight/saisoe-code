@@ -4,6 +4,28 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.32] - 2027-01-02
+
+### Added
+- **Offline AI models (GGUF)**: Settings -> Models gains an
+  "Offline (GGUF)" section. Install llama.cpp once (new `llama-cpp`
+  package preset, Termux build with `llama-server`), then either
+  download a small catalog model from Hugging Face (Qwen2.5-Coder
+  1.5B / Qwen2.5 1.5B / Qwen2.5-Coder 3B, Q4_K_M) with resumable
+  Range downloads and SHA-256 verification, paste any Hugging Face
+  `.gguf` URL, or register a GGUF file already on the phone without
+  copying it. The daemon runs `llama-server` on 127.0.0.1:18080
+  (OpenAI-compatible), shows RAM and download progress, and
+  "Pakai di engine" points every engine at the local model through
+  the existing daemon proxy — the saved 9router/Buddy preset is
+  untouched and one tap returns to it. Honest limits: a 1.5-3B
+  model on a 6 GB phone is slow and its tool-calling is weak; this
+  is a no-network fallback, not a Buddy replacement.
+  Test build note: this release is for on-device verification of
+  the GGUF stage 1 path (install the `llama-cpp` package from
+  Settings -> Packages on the phone); `llama-server` execution on
+  a real ARM64 phone had not been proven when this was built.
+
 ## [1.4.31] - 2027-01-02
 
 ### Fixed

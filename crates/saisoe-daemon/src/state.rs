@@ -42,6 +42,11 @@ pub const KNOWN_SECRET_KEYS: &[&str] = &[
     crate::connectors::KEY_CLOUDFLARE_LAST_TEST,
     crate::connectors::KEY_GITHUB_ACCESS,
     crate::connectors::KEY_CLOUDFLARE_ACCESS,
+    // Offline GGUF preset toggle/model (non-secret; overrides the
+    // 9router preset while active, Buddy settings stay untouched).
+    crate::offline::KEY_OFFLINE_ACTIVE,
+    crate::offline::KEY_OFFLINE_MODEL,
+    crate::offline::KEY_OFFLINE_MODE,
 ];
 
 /// Saved settings the user's own terminal may see: everything except the
@@ -297,6 +302,7 @@ pub struct AppState {
     pub nvidia_pool: Arc<crate::nvidia_proxy::KeyPool>,
     pub browser: Arc<crate::browser::BrowserHub>,
     pub nine_router_service: Arc<crate::nine_router_service::NineRouterService>,
+    pub offline_service: Arc<crate::offline::OfflineService>,
 }
 
 impl AppState {
@@ -360,6 +366,7 @@ impl AppState {
             nvidia_pool: Arc::new(crate::nvidia_proxy::KeyPool::default()),
             browser: Arc::new(crate::browser::BrowserHub::default()),
             nine_router_service: Arc::new(crate::nine_router_service::NineRouterService::new()),
+            offline_service: Arc::new(crate::offline::OfflineService::new()),
         }
     }
 
@@ -397,6 +404,25 @@ impl AppState {
         &self,
     ) -> Result<Option<crate::nine_router::NineRouterPreset>, String> {
         let secrets = self.secrets_snapshot().await;
+        // Offline GGUF preset wins while active: engines point at the
+        // local llama-server through the daemon proxy (Anthropic/Gemini
+        // translation included); the saved 9router preset is untouched
+        // and comes back when offline is switched off.
+        let mode = crate::offline::routing_mode(&secrets);
+        let offline_model = secrets
+            .get(crate::offline::KEY_OFFLINE_MODEL)
+            .cloned()
+            .unwrap_or_default();
+        if mode == "offline" && !offline_model.is_empty() {
+            let proxy = format!("{}/proxy", self.daemon_url.trim_end_matches('/'));
+            return Ok(Some(crate::nine_router::NineRouterPreset {
+                root: format!("http://127.0.0.1:{}", crate::offline::OFFLINE_PORT),
+                api_key: "offline".into(),
+                model: offline_model,
+                proxy_root: Some(proxy.clone()),
+                agy_proxy_root: Some(proxy),
+            }));
+        }
         let mut preset = crate::nine_router::preset_from_secrets(&secrets)?;
         if let Some(p) = preset.as_mut() {
             if p.is_active() {
@@ -406,7 +432,11 @@ impl AppState {
                 // preset combo (see nine_router::agy_proxy_root).
                 p.agy_proxy_root = Some(proxy.clone());
                 if crate::nvidia_proxy::nvidia_from_secrets(&secrets).is_some_and(|n| n.is_active())
+                    || mode.starts_with("combo")
                 {
+                    // Combo routing lives in the daemon proxy: engines
+                    // always talk to the proxy, which tries 9router and
+                    // the offline GGUF server in the chosen order.
                     p.proxy_root = Some(proxy);
                 }
             }

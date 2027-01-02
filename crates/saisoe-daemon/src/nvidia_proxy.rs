@@ -1102,6 +1102,9 @@ impl StreamTranslator {
 struct ProxyContext {
     preset: crate::nine_router::NineRouterPreset,
     nvidia: Option<NvidiaPreset>,
+    /// nine | offline | combo | combo_offline (Settings -> Models).
+    mode: String,
+    offline_model: String,
 }
 
 async fn proxy_context(state: &AppState, headers: &HeaderMap) -> Result<ProxyContext, Response> {
@@ -1113,6 +1116,11 @@ async fn proxy_context(state: &AppState, headers: &HeaderMap) -> Result<ProxyCon
         ));
     }
     let secrets = state.secrets_snapshot().await;
+    let mode = crate::offline::routing_mode(&secrets);
+    let offline_model = secrets
+        .get(crate::offline::KEY_OFFLINE_MODEL)
+        .cloned()
+        .unwrap_or_default();
     let preset = crate::nine_router::preset_from_secrets(&secrets)
         .ok()
         .flatten()
@@ -1121,7 +1129,8 @@ async fn proxy_context(state: &AppState, headers: &HeaderMap) -> Result<ProxyCon
     let authorized = state.auth.verify_token(&presented)
         || preset
             .as_ref()
-            .is_some_and(|p| secret_eq(&presented, &p.api_key));
+            .is_some_and(|p| secret_eq(&presented, &p.api_key))
+        || (mode != "nine" && secret_eq(&presented, "offline"));
     if !authorized {
         return Err(error_response(
             ProxyFormat::Chat,
@@ -1129,16 +1138,31 @@ async fn proxy_context(state: &AppState, headers: &HeaderMap) -> Result<ProxyCon
             "unauthorized",
         ));
     }
-    let Some(preset) = preset else {
-        return Err(error_response(
-            ProxyFormat::Chat,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "9router preset is not configured",
-        ));
+    // Offline-only routing needs no 9router preset at all.
+    let preset = match preset {
+        Some(p) => p,
+        None if mode != "nine" && !offline_model.is_empty() => {
+            crate::nine_router::NineRouterPreset {
+                root: format!("http://127.0.0.1:{}", crate::offline::OFFLINE_PORT),
+                api_key: "offline".into(),
+                model: offline_model.clone(),
+                proxy_root: None,
+                agy_proxy_root: None,
+            }
+        }
+        None => {
+            return Err(error_response(
+                ProxyFormat::Chat,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "9router preset is not configured",
+            ));
+        }
     };
     Ok(ProxyContext {
         preset,
         nvidia: nvidia_from_secrets(&secrets).filter(|n| n.is_active()),
+        mode,
+        offline_model,
     })
 }
 
@@ -1327,6 +1351,100 @@ async fn nvidia_fallback(
     )
 }
 
+
+/// One attempt against the local llama-server (OpenAI Chat Completions),
+/// translating Anthropic/Responses formats like the NVIDIA fallback.
+/// Err(()) means retryable failure (connect/timeout/429/5xx) so combo
+/// routing can fall through to the next upstream.
+async fn offline_attempt(
+    ctx: &ProxyContext,
+    format: ProxyFormat,
+    body: &Value,
+    want_stream: bool,
+) -> Result<Response, ()> {
+    if ctx.offline_model.is_empty() {
+        return Err(());
+    }
+    let request_model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or(&ctx.preset.model)
+        .to_string();
+    let mut chat_body = to_chat_request(format, body, &ctx.offline_model);
+    chat_body["stream"] = json!(want_stream);
+    if want_stream {
+        chat_body["stream_options"] = json!({ "include_usage": true });
+    }
+    let client = http_client();
+    let sent = tokio::time::timeout(
+        PRIMARY_TIMEOUT,
+        client
+            .post(format!(
+                "http://127.0.0.1:{}/v1/chat/completions",
+                crate::offline::OFFLINE_PORT
+            ))
+            .bearer_auth("offline")
+            .header(header::CONTENT_TYPE, "application/json")
+            .json(&chat_body)
+            .send(),
+    )
+    .await;
+    let resp = match sent {
+        Ok(Ok(resp)) => resp,
+        _ => return Err(()),
+    };
+    let status = resp.status().as_u16();
+    if status == 429 || status >= 500 {
+        let _ = resp.bytes().await;
+        return Err(());
+    }
+    if !resp.status().is_success() {
+        return Ok(passthrough_response(resp));
+    }
+    if want_stream {
+        return Ok(translated_stream_response(resp, format, &request_model));
+    }
+    match resp.json::<Value>().await {
+        Ok(chat) => Ok(Json(from_chat_response(format, &chat, &request_model)).into_response()),
+        Err(_) => Err(()),
+    }
+}
+
+/// One attempt against 9router in the client's own format.
+/// Err(()) = retryable (connect/timeout/429/5xx).
+async fn nine_router_attempt(
+    ctx: &ProxyContext,
+    headers: &HeaderMap,
+    format: ProxyFormat,
+    body: &Bytes,
+) -> Result<Response, ()> {
+    let client = http_client();
+    let mut req = client
+        .post(format!("{}{}", ctx.preset.root, format.primary_path()))
+        .bearer_auth(&ctx.preset.api_key)
+        .header("x-api-key", &ctx.preset.api_key)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body.to_vec());
+    if let Some(version) = headers.get("anthropic-version").and_then(|v| v.to_str().ok()) {
+        req = req.header("anthropic-version", version);
+    }
+    if let Some(beta) = headers.get("anthropic-beta").and_then(|v| v.to_str().ok()) {
+        req = req.header("anthropic-beta", beta);
+    }
+    match tokio::time::timeout(PRIMARY_TIMEOUT, req.send()).await {
+        Ok(Ok(resp)) => {
+            let status = resp.status().as_u16();
+            if status == 429 || status >= 500 {
+                let _ = resp.bytes().await;
+                Err(())
+            } else {
+                Ok(passthrough_response(resp))
+            }
+        }
+        _ => Err(()),
+    }
+}
+
 async fn proxy_request(
     state: AppState,
     headers: HeaderMap,
@@ -1343,44 +1461,48 @@ async fn proxy_request(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    // Primary: 9router passthrough in the client's own format.
-    let client = http_client();
-    let mut req = client
-        .post(format!("{}{}", ctx.preset.root, format.primary_path()))
-        .bearer_auth(&ctx.preset.api_key)
-        .header("x-api-key", &ctx.preset.api_key)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(body.to_vec());
-    if let Some(version) = headers
-        .get("anthropic-version")
-        .and_then(|v| v.to_str().ok())
-    {
-        req = req.header("anthropic-version", version);
-    }
-    if let Some(beta) = headers.get("anthropic-beta").and_then(|v| v.to_str().ok()) {
-        req = req.header("anthropic-beta", beta);
-    }
-    // The timeout covers connecting and waiting for response headers; once
-    // streaming starts the body is forwarded without a total-time cap.
-    match tokio::time::timeout(PRIMARY_TIMEOUT, req.send()).await {
-        Ok(Ok(resp)) => {
-            let status = resp.status().as_u16();
-            if status == 429 || status >= 500 {
-                if ctx.nvidia.is_some() {
-                    let _ = resp.bytes().await;
-                    return nvidia_fallback(&state, &ctx, format, &parsed, want_stream).await;
-                }
-            }
-            passthrough_response(resp)
+    // Routing mode (Settings -> Models): nine | offline | combo
+    // (9router first) | combo_offline (offline first). NVIDIA backup,
+    // when configured, stays the last resort in every mode.
+    let offline_first = ctx.mode == "offline" || ctx.mode == "combo_offline";
+    let nine_first = ctx.mode == "nine" || ctx.mode == "combo";
+    if offline_first {
+        if let Ok(resp) = offline_attempt(&ctx, format, &parsed, want_stream).await {
+            return resp;
         }
-        Ok(Err(_)) | Err(_) => {
+        if ctx.mode == "offline" {
             if ctx.nvidia.is_some() {
-                nvidia_fallback(&state, &ctx, format, &parsed, want_stream).await
-            } else {
-                error_response(format, StatusCode::BAD_GATEWAY, "could not reach 9router")
+                return nvidia_fallback(&state, &ctx, format, &parsed, want_stream).await;
             }
+            return error_response(
+                format,
+                StatusCode::BAD_GATEWAY,
+                "offline GGUF server is not running (Settings -> Models -> Offline: Start)",
+            );
         }
     }
+    if nine_first || ctx.mode == "combo_offline" {
+        if let Ok(resp) = nine_router_attempt(&ctx, &headers, format, &body).await {
+            return resp;
+        }
+    }
+    if ctx.mode == "combo" {
+        if let Ok(resp) = offline_attempt(&ctx, format, &parsed, want_stream).await {
+            return resp;
+        }
+    }
+    if ctx.nvidia.is_some() {
+        return nvidia_fallback(&state, &ctx, format, &parsed, want_stream).await;
+    }
+    error_response(
+        format,
+        StatusCode::BAD_GATEWAY,
+        match ctx.mode.as_str() {
+            "combo" => "9router and the offline GGUF server are both unavailable",
+            "combo_offline" => "offline GGUF server and 9router are both unavailable",
+            _ => "could not reach 9router",
+        },
+    )
 }
 
 pub async fn proxy_messages(
@@ -2335,13 +2457,191 @@ fn gemini_buffered_response(status: StatusCode, is_sse: bool, bytes: Bytes, decl
     }
 }
 
+
+/// Gemini generateContent -> OpenAI Chat Completions (for the offline
+/// llama-server, which has no Gemini API). Text, functionCall and
+/// functionResponse parts are translated; images are dropped (small
+/// local models here are text-only).
+pub fn gemini_to_chat(body: &Value, model: &str) -> Value {
+    let mut messages = Vec::new();
+    if let Some(sys) = body.get("systemInstruction") {
+        let text: Vec<&str> = sys
+            .get("parts")
+            .and_then(Value::as_array)
+            .map(|ps| ps.iter().filter_map(|p| p.get("text")?.as_str()).collect())
+            .unwrap_or_default();
+        if !text.is_empty() {
+            messages.push(json!({"role": "system", "content": text.join("\n")}));
+        }
+    }
+    if let Some(contents) = body.get("contents").and_then(Value::as_array) {
+        for turn in contents {
+            let role = turn.get("role").and_then(Value::as_str).unwrap_or("user");
+            let parts = turn
+                .get("parts")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut text = String::new();
+            let mut tool_calls = Vec::new();
+            for (i, part) in parts.iter().enumerate() {
+                if let Some(t) = part.get("text").and_then(Value::as_str) {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(t);
+                } else if let Some(fc) = part.get("functionCall") {
+                    tool_calls.push(json!({
+                        "id": fc.get("id").and_then(Value::as_str).map(str::to_string)
+                            .unwrap_or_else(|| format!("call_{i}")),
+                        "type": "function",
+                        "function": {
+                            "name": fc.get("name").and_then(Value::as_str).unwrap_or_default(),
+                            "arguments": fc.get("args").map(|a| a.to_string()).unwrap_or_else(|| "{}".into()),
+                        }
+                    }));
+                } else if let Some(fr) = part.get("functionResponse") {
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": fr.get("id").and_then(Value::as_str).unwrap_or_default(),
+                        "name": fr.get("name").and_then(Value::as_str).unwrap_or_default(),
+                        "content": fr.get("response").map(|r| r.to_string()).unwrap_or_default(),
+                    }));
+                }
+            }
+            if role == "model" {
+                let mut msg = json!({"role": "assistant", "content": text});
+                if !tool_calls.is_empty() {
+                    msg["tool_calls"] = json!(tool_calls);
+                }
+                messages.push(msg);
+            } else if !text.is_empty() {
+                messages.push(json!({"role": "user", "content": text}));
+            }
+        }
+    }
+    let mut tools = Vec::new();
+    if let Some(decls) = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .and_then(|t| t.first())
+        .and_then(|t| t.get("functionDeclarations"))
+        .and_then(Value::as_array)
+    {
+        for d in decls {
+            tools.push(json!({
+                "type": "function",
+                "function": {
+                    "name": d.get("name").and_then(Value::as_str).unwrap_or_default(),
+                    "description": d.get("description").and_then(Value::as_str).unwrap_or_default(),
+                    "parameters": d.get("parameters").cloned().unwrap_or_else(|| json!({"type":"object","properties":{}})),
+                }
+            }));
+        }
+    }
+    let mut out = json!({"model": model, "messages": messages, "stream": false});
+    if !tools.is_empty() {
+        out["tools"] = json!(tools);
+    }
+    out
+}
+
+/// OpenAI Chat Completions reply -> Gemini generateContent reply.
+pub fn chat_to_gemini(chat: &Value) -> Value {
+    let msg = chat
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|c| c.first())
+        .and_then(|c| c.get("message"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let mut parts = Vec::new();
+    if let Some(text) = msg.get("content").and_then(Value::as_str) {
+        if !text.is_empty() {
+            parts.push(json!({"text": text}));
+        }
+    }
+    if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) {
+        for call in calls {
+            let f = call.get("function").cloned().unwrap_or_else(|| json!({}));
+            let args: Value = f
+                .get("arguments")
+                .and_then(Value::as_str)
+                .and_then(|a| serde_json::from_str(a).ok())
+                .unwrap_or_else(|| json!({}));
+            parts.push(json!({"functionCall": {
+                "id": call.get("id").and_then(Value::as_str).unwrap_or_default(),
+                "name": f.get("name").and_then(Value::as_str).unwrap_or_default(),
+                "args": args,
+            }}));
+        }
+    }
+    if parts.is_empty() {
+        parts.push(json!({"text": ""}));
+    }
+    json!({
+        "candidates": [{
+            "content": {"role": "model", "parts": parts},
+            "finishReason": "STOP",
+        }],
+        "usageMetadata": {
+            "promptTokenCount": chat.pointer("/usage/prompt_tokens").cloned().unwrap_or(json!(0)),
+            "candidatesTokenCount": chat.pointer("/usage/completion_tokens").cloned().unwrap_or(json!(0)),
+        }
+    })
+}
+
+/// AGY Gemini request answered by the offline llama-server.
+/// Err(()) = retryable failure for combo fallthrough.
+async fn offline_gemini_attempt(
+    ctx: &ProxyContext,
+    req_value: &Value,
+    want_sse: bool,
+) -> Result<Response, ()> {
+    if ctx.offline_model.is_empty() {
+        return Err(());
+    }
+    let chat_body = gemini_to_chat(req_value, &ctx.offline_model);
+    let client = http_client();
+    let sent = tokio::time::timeout(
+        PRIMARY_TIMEOUT,
+        client
+            .post(format!(
+                "http://127.0.0.1:{}/v1/chat/completions",
+                crate::offline::OFFLINE_PORT
+            ))
+            .bearer_auth("offline")
+            .header(header::CONTENT_TYPE, "application/json")
+            .json(&chat_body)
+            .send(),
+    )
+    .await;
+    let resp = match sent {
+        Ok(Ok(resp)) if resp.status().is_success() => resp,
+        _ => return Err(()),
+    };
+    let chat: Value = resp.json().await.map_err(|_| ())?;
+    let gemini = chat_to_gemini(&chat);
+    if want_sse {
+        let body = format!("data: {gemini}\n\n");
+        Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::from(body))
+            .map_err(|_| ())?)
+    } else {
+        Ok(Json(gemini).into_response())
+    }
+}
+
 /// Gemini-native front for AGY: forwards `/proxy/v1beta/...` to 9router
 /// with the model rewritten to the preset combo (see above), streaming
 /// the reply back untouched. No NVIDIA translation for Gemini format:
 /// a 9router failure is reported as-is instead of silently changing
 /// engines.
-pub async fn proxy_gemini(
-    State(state): State<AppState>,
+async fn proxy_gemini_primary(
+    state: AppState,
     axum::extract::Path(rest): axum::extract::Path<String>,
     uri: axum::http::Uri,
     headers: HeaderMap,
@@ -2447,6 +2747,48 @@ pub async fn proxy_gemini(
     gemini_buffered_response(status, is_sse, bytes, &declared)
 }
 
+
+/// AGY Gemini route with routing mode: offline-only and
+/// combo-offline-first try the local GGUF server (translated);
+/// combo tries 9router first and falls back to offline on
+/// 429/5xx/connect failure.
+pub async fn proxy_gemini(
+    State(state): State<AppState>,
+    axum::extract::Path(rest): axum::extract::Path<String>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let ctx = match proxy_context(&state, &headers).await {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
+    let req_value: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+    let want_sse = rest.contains("streamGenerateContent")
+        || uri.query().is_some_and(|q| q.contains("alt=sse"));
+    if ctx.mode == "offline" || ctx.mode == "combo_offline" {
+        if let Ok(resp) = offline_gemini_attempt(&ctx, &req_value, want_sse).await {
+            return resp;
+        }
+        if ctx.mode == "offline" {
+            return error_response(
+                ProxyFormat::Chat,
+                StatusCode::BAD_GATEWAY,
+                "offline GGUF server is not running (Settings -> Models -> Offline: Start)",
+            );
+        }
+    }
+    let resp = proxy_gemini_primary(state, axum::extract::Path(rest), uri, headers, body).await;
+    if ctx.mode == "combo"
+        && (resp.status().as_u16() == 429 || resp.status().as_u16() >= 500)
+    {
+        if let Ok(offline_resp) = offline_gemini_attempt(&ctx, &req_value, want_sse).await {
+            return offline_resp;
+        }
+    }
+    resp
+}
+
 /// `GET /proxy/v1beta/models`: the combo as a Gemini model list, so AGY
 /// model discovery sees the preset instead of only built-in labels.
 pub async fn proxy_gemini_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -2530,6 +2872,33 @@ pub async fn proxy_models(State(state): State<AppState>, headers: HeaderMap) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemini_offline_translation_roundtrip() {
+        let req = json!({
+            "systemInstruction": {"parts": [{"text": "kamu agen"}]},
+            "contents": [
+                {"role": "user", "parts": [{"text": "cek browser"}]},
+                {"role": "model", "parts": [{"functionCall": {"id": "c1", "name": "mcp_saisoe_browser_status", "args": {}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"id": "c1", "name": "mcp_saisoe_browser_status", "response": {"ok": true}}}]}
+            ],
+            "tools": [{"functionDeclarations": [{"name": "mcp_saisoe_browser_status", "description": "status", "parameters": {"type": "object", "properties": {}}}]}]
+        });
+        let chat = gemini_to_chat(&req, "qwen.gguf");
+        assert_eq!(chat["model"], json!("qwen.gguf"));
+        assert_eq!(chat["messages"][0]["role"], json!("system"));
+        assert_eq!(chat["messages"][2]["tool_calls"][0]["function"]["name"], json!("mcp_saisoe_browser_status"));
+        assert_eq!(chat["messages"][3]["role"], json!("tool"));
+        assert_eq!(chat["tools"][0]["function"]["name"], json!("mcp_saisoe_browser_status"));
+        let reply = json!({"choices": [{"message": {"content": "siap", "tool_calls": [
+            {"id": "c2", "type": "function", "function": {"name": "mcp_saisoe_browser_open", "arguments": "{\"url\":\"https://example.com\"}"}}
+        ]}}], "usage": {"prompt_tokens": 3, "completion_tokens": 5}});
+        let gemini = chat_to_gemini(&reply);
+        let parts = &gemini["candidates"][0]["content"]["parts"];
+        assert_eq!(parts[0]["text"], json!("siap"));
+        assert_eq!(parts[1]["functionCall"]["name"], json!("mcp_saisoe_browser_open"));
+        assert_eq!(parts[1]["functionCall"]["args"]["url"], json!("https://example.com"));
+    }
 
     #[test]
     fn model_catalog_lists_combo_and_backup() {

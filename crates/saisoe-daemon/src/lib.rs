@@ -9,6 +9,7 @@ pub mod mcp_skills;
 pub mod model_scan;
 pub mod nine_router;
 pub mod nine_router_service;
+pub mod offline;
 pub mod nvidia_proxy;
 pub mod orchestrator;
 pub mod ota;
@@ -572,12 +573,12 @@ mod tests {
         // but not the preset address/model (their configs already carry those)
         // and never the NVIDIA backup keys/model (daemon proxy only).
         let multi = state.secrets_for_turn(&AgentKind::OpenCodeAcp).await;
-        assert_eq!(multi.len(), all - 13);
+        assert_eq!(multi.len(), all - 16);
         assert!(!multi.contains_key("NVIDIA_API_KEYS"));
         let generic = state.secrets_for_turn(&AgentKind::GenericAcp).await;
         assert!(!generic.contains_key("NINEROUTER_API_KEY"));
         assert!(!generic.contains_key("NVIDIA_API_KEYS"));
-        assert_eq!(generic.len(), all - 14);
+        assert_eq!(generic.len(), all - 17);
 
         // The daemon needs the key to call the provider, but the agent's commands do not.
         // Direct API gets everything except the two connector tokens.
@@ -594,8 +595,8 @@ mod tests {
         .is_empty());
 
         // The user's terminal sees everything except the NVIDIA backup keys.
-        assert_eq!(state::terminal_secret_keys("").len(), all - 11);
-        assert_eq!(state::terminal_secret_keys("bash -l").len(), all - 11);
+        assert_eq!(state::terminal_secret_keys("").len(), all - 14);
+        assert_eq!(state::terminal_secret_keys("bash -l").len(), all - 14);
         assert!(!state::terminal_secret_keys("").contains(&"NVIDIA_API_KEYS"));
         assert_eq!(
             state::terminal_secret_keys("claude"),
@@ -603,7 +604,7 @@ mod tests {
         );
         assert_eq!(
             state::terminal_secret_keys("dsh --profile tui").len(),
-            all - 11
+            all - 14
         );
         assert!(state::terminal_secret_keys("opencode").contains(&"NINEROUTER_API_KEY"));
         assert!(state::terminal_secret_keys("kimi").contains(&"NINEROUTER_API_KEY"));

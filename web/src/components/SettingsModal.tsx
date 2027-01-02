@@ -36,6 +36,7 @@ import {
   NineRouterServiceStatus,
   NineRouterStatus,
   NvidiaBackupStatus,
+  OfflineStatus,
   ScannedModel,
   ShellTestResult,
   SkillListResult,
@@ -208,6 +209,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [nvidiaMsg, setNvidiaMsg] = useState("");
   const [nvidiaErr, setNvidiaErr] = useState("");
   const [nvidiaScan, setNvidiaScan] = useState<ModelScanState>(emptyScan);
+
+  const [offline, setOffline] = useState<OfflineStatus | null>(null);
+  const [offlineBusy, setOfflineBusy] = useState("");
+  const [offlineErr, setOfflineErr] = useState("");
+  const [offlineMsg, setOfflineMsg] = useState("");
+  const [offlineUrl, setOfflineUrl] = useState("");
+  const [offlinePath, setOfflinePath] = useState("/sdcard/Download/model.gguf");
 
   const [connStatus, setConnStatus] = useState<ConnectorsStatus | null>(null);
   const [ghToken, setGhToken] = useState("");
@@ -385,7 +393,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const loadAll = async () => {
     try {
-      const [i, sec, cat, br, set, cn, ag, cx, engs, nine, nineSvcStatus, nvidia, conn] = await Promise.all([
+      const [i, sec, cat, br, set, cn, ag, cx, engs, nine, nineSvcStatus, nvidia, conn, offlineStatus] = await Promise.all([
         api.getInfo(),
         api.getSecrets(),
         api.pkgCatalog(),
@@ -399,8 +407,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         api.getNineRouterService().catch(() => null),
         api.getNvidiaBackup(),
         api.getConnectors(),
+        api.getOffline().catch(() => null),
       ]);
       setConnStatus(conn);
+      setOffline(offlineStatus);
       setNvidiaStatus(nvidia);
       setNvidiaModel(nvidia.model || "");
       setNineStatus(nine);
@@ -1013,6 +1023,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     } finally {
       setNineSvcBusy("");
     }
+  };
+
+  const runOffline = async (action: string, fn: () => Promise<OfflineStatus>, msg?: string) => {
+    setOfflineBusy(action);
+    setOfflineErr("");
+    try {
+      setOffline(await fn());
+      if (msg) setOfflineMsg(msg);
+    } catch (e: unknown) {
+      setOfflineErr(e instanceof Error ? e.message : `Offline ${action} failed`);
+      api.getOffline().then(setOffline).catch(() => {});
+    } finally {
+      setOfflineBusy("");
+    }
+  };
+
+  useEffect(() => {
+    if (tab !== "models" || !offline?.download?.active) return;
+    const t = window.setInterval(() => {
+      api.getOffline().then(setOffline).catch(() => {});
+    }, 2000);
+    return () => window.clearInterval(t);
+  }, [tab, offline?.download?.active]);
+
+  const useOfflinePreset = async (model: string, active: boolean) => {
+    await runOffline(active ? "use" : "unuse", async () => {
+      const st = await api.offlineUse(model, active);
+      saveHostSecret("OFFLINE_GGUF_ACTIVE", active ? "1" : "0");
+      if (active) saveHostSecret("OFFLINE_GGUF_MODEL", model);
+      return st;
+    }, active
+      ? `Offline (GGUF) aktif: engine memakai ${model} lokal. Preset 9router/Buddy tidak berubah.`
+      : "Kembali ke preset 9router/Buddy.");
   };
 
   const openNineDashboard = async () => {
@@ -2298,6 +2341,164 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   onFilter={(v) => setNvidiaScan((st) => ({ ...st, filter: v }))}
                   onPick={(id) => setNvidiaModel(id)}
                 />
+              </div>
+
+              <div className="section-split-head">
+                <span className="section-label">Offline (GGUF)</span>
+                <span className={`status-pill ${offline?.running ? "ok" : ""}`}>
+                  {offline?.running
+                    ? `Running · ${offline.active_model || ""}`
+                    : offline?.preset_active
+                    ? "Preset aktif · server berhenti"
+                    : offline?.llama_installed
+                    ? "llama.cpp siap · berhenti"
+                    : "llama.cpp belum terinstall"}
+                </span>
+              </div>
+              <p className="modal-desc">
+                Model AI jalan lokal di HP lewat llama.cpp (llama-server di
+                127.0.0.1:{offline?.port || 18080}), tanpa internet sesudah
+                model terdownload. Jujur: model 1.5-3B di HP 6 GB itu lambat
+                dan tool-calling-nya lemah — ini cadangan saat offline, bukan
+                pengganti Buddy. RAM: {offline ? `${offline.ram_available_mb} MB bebas dari ${offline.ram_total_mb} MB` : "-"}.
+              </p>
+              {offlineMsg && <div className="inspector-banner">{offlineMsg}</div>}
+              {offlineErr && <div className="error-banner">{offlineErr}</div>}
+              {offline?.download && (offline.download.active || offline.download.error) && (
+                <div className={offline.download.error ? "error-banner" : "inspector-banner"}>
+                  {offline.download.error
+                    ? offline.download.error
+                    : `Download ${offline.download.file}: ${(offline.download.downloaded / 1048576).toFixed(0)} / ${offline.download.total ? (offline.download.total / 1048576).toFixed(0) : "?"} MB${offline.download.total ? ` (${Math.floor((offline.download.downloaded * 100) / offline.download.total)}%)` : ""}`}
+                  {offline.download.active && (
+                    <button className="btn-sm btn-secondary" onClick={() => void runOffline("cancel", api.offlineDownloadCancel)}>
+                      Cancel (resume nanti)
+                    </button>
+                  )}
+                </div>
+              )}
+              <div className="settings-group">
+                {!offline?.llama_installed && (
+                  <div className="provider-row">
+                    <div className="provider-meta">
+                      <span className="provider-name">llama.cpp</span>
+                      <span className="provider-desc">Paket Termux llama-cpp (~9 MB), sekali install</span>
+                    </div>
+                    <div className="secret-input-row">
+                      <button
+                        className="btn-sm btn-primary"
+                        disabled={!!offlineBusy}
+                        onClick={() => void runOffline("install-llama", async () => {
+                          await api.pkgInstall(["llama-cpp"]);
+                          return api.getOffline();
+                        }, "Install llama-cpp dimulai; cek tab Packages, lalu kembali ke sini.")}
+                      >
+                        Install llama.cpp
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {(offline?.catalog || []).map((m) => {
+                  const local = offline?.models.find((x) => x.name === m.file);
+                  const ready = !!local && local.size > 0;
+                  return (
+                    <div className="provider-row" key={m.id}>
+                      <div className="provider-meta">
+                        <span className="provider-name">{m.label}</span>
+                        <span className="provider-desc">
+                          {(m.size / 1073741824).toFixed(2)} GB · {m.note}
+                          {local && local.partial_bytes > 0 && !ready
+                            ? ` · terdownload sebagian ${(local.partial_bytes / 1048576).toFixed(0)} MB, download lagi untuk resume`
+                            : ""}
+                        </span>
+                      </div>
+                      <div className="secret-input-row">
+                        {!ready && (
+                          <button
+                            className="btn-sm btn-primary"
+                            disabled={!!offlineBusy || !!offline?.download?.active}
+                            onClick={() => void runOffline("download", () => api.offlineDownload({ catalog_id: m.id }))}
+                          >
+                            {local && local.partial_bytes > 0 ? "Resume download" : "Download"}
+                          </button>
+                        )}
+                        {ready && offline?.active_model !== m.file && (
+                          <button
+                            className="btn-sm btn-primary"
+                            disabled={!!offlineBusy || !offline?.llama_installed}
+                            onClick={() => void runOffline("start", () => api.offlineStart(m.file), "llama-server jalan.")}
+                          >
+                            {offlineBusy === "start" ? "Loading model…" : "Start"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+                <div className="provider-row">
+                  <div className="provider-meta">
+                    <span className="provider-name">Download dari URL Hugging Face</span>
+                    <span className="provider-desc">Paste link file .gguf (resolve/blob), resume otomatis</span>
+                  </div>
+                  <div className="secret-input-row">
+                    <input type="text" placeholder="https://huggingface.co/.../model.gguf" value={offlineUrl} onChange={(e) => setOfflineUrl(e.target.value)} />
+                    <button className="btn-sm btn-primary" disabled={!!offlineBusy || !offlineUrl.trim() || !!offline?.download?.active} onClick={() => void runOffline("download-url", () => api.offlineDownload({ url: offlineUrl.trim() }))}>
+                      Download
+                    </button>
+                  </div>
+                </div>
+                <div className="provider-row">
+                  <div className="provider-meta">
+                    <span className="provider-name">Pakai file GGUF lokal</span>
+                    <span className="provider-desc">Path file di storage HP, didaftarkan tanpa copy</span>
+                  </div>
+                  <div className="secret-input-row">
+                    <input type="text" value={offlinePath} onChange={(e) => setOfflinePath(e.target.value)} />
+                    <button className="btn-sm btn-primary" disabled={!!offlineBusy || !offlinePath.trim()} onClick={() => void runOffline("import", () => api.offlineImport(offlinePath.trim()), "Model lokal terdaftar.")}>
+                      Daftarkan
+                    </button>
+                  </div>
+                </div>
+                {(offline?.models || []).filter((m) => m.size > 0).map((m) => (
+                  <div className="provider-row" key={m.path}>
+                    <div className="provider-meta">
+                      <span className="provider-name">{m.name}</span>
+                      <span className="provider-desc">
+                        {(m.size / 1073741824).toFixed(2)} GB{m.external ? " · file lokal" : ""}
+                        {offline?.active_model === m.name ? " · sedang jalan" : ""}
+                        {offline?.preset_active && offline?.preset_model === m.name ? " · preset engine" : ""}
+                      </span>
+                    </div>
+                    <div className="secret-input-row">
+                      {offline?.active_model !== m.name && (
+                        <button className="btn-sm btn-secondary" disabled={!!offlineBusy || !offline?.llama_installed} onClick={() => void runOffline("start", () => api.offlineStart(m.name), "llama-server jalan.")}>
+                          Start
+                        </button>
+                      )}
+                      {offline?.active_model === m.name && (
+                        <button className="btn-sm btn-secondary" disabled={!!offlineBusy} onClick={() => void runOffline("stop", api.offlineStop, "llama-server berhenti.")}>
+                          Stop
+                        </button>
+                      )}
+                      {!(offline?.preset_active && offline?.preset_model === m.name) ? (
+                        <button className="btn-sm btn-primary" disabled={!!offlineBusy} onClick={() => void useOfflinePreset(m.name, true)}>
+                          Pakai di engine
+                        </button>
+                      ) : (
+                        <button className="btn-sm btn-secondary" disabled={!!offlineBusy} onClick={() => void useOfflinePreset(m.name, false)}>
+                          Kembali ke Buddy
+                        </button>
+                      )}
+                      <button className="btn-sm btn-secondary" disabled={!!offlineBusy} onClick={() => { if (window.confirm(m.external ? "Lepas pendaftaran model ini? File aslinya tidak dihapus." : "Hapus model ini dari HP?")) void runOffline("delete", () => api.offlineDelete(m.name)); }}>
+                        Hapus
+                      </button>
+                    </div>
+                  </div>
+                ))}
+                {offline?.log_tail && offline.log_tail.length > 0 && (
+                  <pre className="modal-desc" style={{ whiteSpace: "pre-wrap" }}>
+                    {offline.log_tail.slice(-6).join("\n")}
+                  </pre>
+                )}
               </div>
 
             </div>

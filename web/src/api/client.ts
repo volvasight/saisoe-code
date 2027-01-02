@@ -507,6 +507,33 @@ export interface NineRouterStatus {
   applied?: NineRouterApplyResult[];
 }
 
+export interface OfflineCatalogModel {
+  id: string; label: string; repo: string; file: string;
+  size: number; sha256: string; note: string;
+}
+export interface OfflineLocalModel {
+  name: string; path: string; size: number; external: boolean; partial_bytes: number;
+}
+export interface OfflineStatus {
+  llama_installed: boolean;
+  running: boolean;
+  pid: number | null;
+  port: number;
+  base_url: string;
+  active_model: string | null;
+  preset_active: boolean;
+  preset_model: string;
+  models: OfflineLocalModel[];
+  catalog: OfflineCatalogModel[];
+  download: {
+    file: string; url: string; downloaded: number; total: number;
+    active: boolean; error: string | null; done: boolean;
+  } | null;
+  ram_total_mb: number;
+  ram_available_mb: number;
+  log_tail: string[];
+}
+
 export interface ConnectorLastTest {
   ok: boolean;
   at: number;
@@ -971,6 +998,20 @@ export const api = {
       body: JSON.stringify(body),
     }),
   getNvidiaBackup: () => req<NvidiaBackupStatus>("/api/nvidia-backup"),
+  getOffline: () => req<OfflineStatus>("/api/offline"),
+  offlineDownload: (body: { catalog_id?: string; url?: string; sha256?: string }) =>
+    req<OfflineStatus>("/api/offline/download", { method: "POST", body: JSON.stringify(body) }),
+  offlineDownloadCancel: () =>
+    req<OfflineStatus>("/api/offline/download/cancel", { method: "POST" }),
+  offlineImport: (path: string) =>
+    req<OfflineStatus>("/api/offline/import", { method: "POST", body: JSON.stringify({ path }) }),
+  offlineDelete: (model: string) =>
+    req<OfflineStatus>("/api/offline/delete", { method: "POST", body: JSON.stringify({ model }) }),
+  offlineStart: (model: string) =>
+    req<OfflineStatus>("/api/offline/start", { method: "POST", body: JSON.stringify({ model }) }),
+  offlineStop: () => req<OfflineStatus>("/api/offline/stop", { method: "POST" }),
+  offlineUse: (model: string, active: boolean) =>
+    req<OfflineStatus>("/api/offline/use", { method: "POST", body: JSON.stringify({ model, active }) }),
   getConnectors: () => req<ConnectorsStatus>("/api/connectors"),
   updateGithubConnector: (body: { token?: string; clear?: boolean; access?: ConnectorAccess }) =>
     req<ConnectorsStatus>("/api/connectors/github", {

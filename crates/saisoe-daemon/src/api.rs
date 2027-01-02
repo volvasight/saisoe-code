@@ -250,6 +250,15 @@ pub fn build_router(state: AppState) -> Router {
             "/api/nine-router/service/import",
             post(import_nine_router_data),
         )
+        // Offline GGUF models (llama-server on 127.0.0.1)
+        .route("/api/offline", get(get_offline_status))
+        .route("/api/offline/download", post(offline_download))
+        .route("/api/offline/download/cancel", post(offline_download_cancel))
+        .route("/api/offline/import", post(offline_import))
+        .route("/api/offline/delete", post(offline_delete))
+        .route("/api/offline/start", post(offline_start))
+        .route("/api/offline/stop", post(offline_stop))
+        .route("/api/offline/use", post(offline_use))
         .route(
             "/api/nvidia-backup",
             get(get_nvidia_backup).post(update_nvidia_backup),
@@ -3071,6 +3080,249 @@ async fn restart_nine_router_service(State(state): State<AppState>) -> Response 
         Ok(()) => nine_router_service_status(&state).await,
         Err(e) => service_error(e),
     }
+}
+
+
+// ---------- Offline GGUF models ----------
+
+async fn offline_status_response(state: &AppState) -> Response {
+    let secrets = state.secrets_snapshot().await;
+    let mode = crate::offline::routing_mode(&secrets);
+    let preset_active = mode != "nine";
+    let preset_model = secrets
+        .get(crate::offline::KEY_OFFLINE_MODEL)
+        .cloned()
+        .unwrap_or_default();
+    Json(
+        crate::offline::status(
+            &state.offline_service,
+            &state.prefix_dir,
+            preset_active,
+            preset_model,
+            mode,
+        )
+        .await,
+    )
+    .into_response()
+}
+
+async fn get_offline_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    offline_status_response(&state).await
+}
+
+#[derive(Deserialize)]
+struct OfflineDownloadBody {
+    #[serde(default)]
+    catalog_id: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    sha256: Option<String>,
+}
+
+async fn offline_download(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<OfflineDownloadBody>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    let (url, file, size, sha) = if let Some(id) = body.catalog_id.as_deref() {
+        let Some(m) = crate::offline::CATALOG.iter().find(|m| m.id == id) else {
+            return service_error(format!("Unknown catalog model: {id}"));
+        };
+        (
+            format!(
+                "https://huggingface.co/{}/resolve/main/{}",
+                m.repo, m.file
+            ),
+            m.file.to_string(),
+            m.size,
+            Some(m.sha256.to_string()),
+        )
+    } else if let Some(url) = body.url.filter(|u| !u.trim().is_empty()) {
+        let url = url.trim().to_string();
+        // Accept a Hugging Face page/blob link and turn it into the
+        // resolve (direct download) form.
+        let url = url.replace("/blob/", "/resolve/");
+        let file = url
+            .split('?')
+            .next()
+            .unwrap_or_default()
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        if !file.to_lowercase().ends_with(".gguf") {
+            return service_error(
+                "URL must point to a .gguf file (Hugging Face resolve link).".into(),
+            );
+        }
+        (url, file, 0, body.sha256)
+    } else {
+        return service_error("Pick a catalog model or paste a GGUF URL.".into());
+    };
+    match crate::offline::start_download(
+        &state.offline_service,
+        &state.prefix_dir,
+        url,
+        file,
+        size,
+        sha,
+    )
+    .await
+    {
+        Ok(()) => offline_status_response(&state).await,
+        Err(e) => service_error(e),
+    }
+}
+
+async fn offline_download_cancel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    crate::offline::cancel_download(&state.offline_service);
+    offline_status_response(&state).await
+}
+
+#[derive(Deserialize)]
+struct OfflinePathBody {
+    #[serde(default)]
+    path: String,
+}
+
+async fn offline_import(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<OfflinePathBody>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    match crate::offline::import_local(&state.prefix_dir, &body.path) {
+        Ok(_) => offline_status_response(&state).await,
+        Err(e) => service_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct OfflineModelBody {
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    active: Option<bool>,
+    #[serde(default)]
+    mode: Option<String>,
+}
+
+async fn offline_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<OfflineModelBody>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    match crate::offline::delete_model(&state.prefix_dir, body.model.trim()) {
+        Ok(()) => offline_status_response(&state).await,
+        Err(e) => service_error(e),
+    }
+}
+
+async fn offline_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<OfflineModelBody>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    match crate::offline::start(&state.offline_service, &state.prefix_dir, body.model.trim()).await
+    {
+        Ok(()) => offline_status_response(&state).await,
+        Err(e) => service_error(e),
+    }
+}
+
+async fn offline_stop(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    let _ = crate::offline::stop(&state.offline_service).await;
+    offline_status_response(&state).await
+}
+
+/// Point every engine at the offline model (or back to the saved
+/// 9router preset). The 9router address/key/model are never touched.
+async fn offline_use(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<OfflineModelBody>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers, q.token.as_deref()) {
+        return r;
+    }
+    let mode = match body.mode.as_deref() {
+        Some(m @ ("nine" | "offline" | "combo" | "combo_offline")) => m.to_string(),
+        Some(other) => return service_error(format!("Unknown routing mode: {other}")),
+        None => {
+            if body.active.unwrap_or(true) {
+                "offline".into()
+            } else {
+                "nine".into()
+            }
+        }
+    };
+    {
+        let mut guard = state.secrets.write().await;
+        if mode != "nine" {
+            let model = if body.model.trim().is_empty() {
+                guard
+                    .get(crate::offline::KEY_OFFLINE_MODEL)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                body.model.trim().to_string()
+            };
+            if model.is_empty() {
+                return service_error("Pick a downloaded model first.".into());
+            }
+            guard.insert(crate::offline::KEY_OFFLINE_MODEL.into(), model);
+        }
+        guard.insert(crate::offline::KEY_OFFLINE_MODE.into(), mode.clone());
+        guard.insert(
+            crate::offline::KEY_OFFLINE_ACTIVE.into(),
+            if mode == "offline" { "1".into() } else { "0".into() },
+        );
+    }
+    let applied = apply_nine_router_configs(&state).await;
+    let mut resp = offline_status_response(&state).await;
+    resp.headers_mut().insert(
+        "x-saisoe-applied",
+        header::HeaderValue::from_str(&applied.len().to_string()).unwrap(),
+    );
+    resp
 }
 
 async fn nine_router_dashboard_password(
