@@ -4,6 +4,29 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.31] - 2027-01-02
+
+### Fixed
+- **AGY wrote its intention and stopped without calling the tool**:
+  with tool names finally correct (`mcp_saisoe_browser_status`),
+  the 9router combo model sometimes replied only "Let me check the
+  browser status now." / "Saya jalankan sekarang langsung." and
+  ended the turn — no DSML, no functionCall, nothing for the proxy
+  to convert, so AGY stopped and waited. For AGY requests that
+  declare tools and ask for an action, the proxy now buffers the
+  reply and, if it is intention-only text with no functionCall,
+  automatically re-asks 9router (max 2 retries) with a firm
+  instruction to emit the tool call now plus Gemini
+  `toolConfig.functionCallingConfig.mode = "ANY"` (falling back to
+  a plain retry if the upstream rejects toolConfig). A retry reply
+  containing a functionCall replaces the stalled reply. Normal
+  chat without tools or an action request still streams untouched
+  and is never retried; replies that already call a tool are never
+  retried. The retry instruction also tells the model to answer in
+  one language instead of repeating itself in English+Indonesian.
+  Trade-off: guarded action replies arrive buffered instead of
+  token-streamed, which is what makes the retry possible.
+
 ## [1.4.30] - 2027-01-02
 
 ### Fixed

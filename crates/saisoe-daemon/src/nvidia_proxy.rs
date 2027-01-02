@@ -2070,6 +2070,271 @@ fn gemini_dsml_stream_response(resp: reqwest::Response, declared: Vec<String>) -
         })
 }
 
+
+/// v1.4.31 phone report: with the tool names finally correct
+/// (`mcp_saisoe_browser_status`), the Buddy combo model sometimes
+/// only *writes its intention* ("Let me check the browser status
+/// now." / "Saya jalankan sekarang langsung.") and ends the turn
+/// without emitting any tool call at all — no DSML, no functionCall
+/// for the proxy to convert. AGY then stops and waits for the user.
+///
+/// Fix at the proxy: for AGY requests that declare tools and ask for
+/// an action, buffer the reply; if it is text-only intention with
+/// no functionCall, automatically re-ask 9router (max 2 retries)
+/// with a firm instruction to emit the tool call now, plus Gemini
+/// `toolConfig.functionCallingConfig.mode = "ANY"` so the model
+/// must call a function. A retry reply containing a functionCall
+/// replaces the intention-only reply. Normal chat (no tools, or no
+/// action requested) keeps streaming untouched and is never
+/// retried.
+const INTENT_PHRASES: &[&str] = &[
+    "let me check", "let me call", "let me open", "let me verify",
+    "let me run", "let me look", "let me test", "let me try",
+    "i'll check", "i'll open", "i'll call", "i'll verify",
+    "i'll run", "i'll test", "i will check", "i will open",
+    "i will call", "i will verify", "i will run", "i will test",
+    "checking the browser", "checking browser", "checking the tool",
+    "call the browser", "calling the browser", "calling the tool",
+    "verify the browser", "done checking", "waiting for the browser",
+    "saya cek", "saya akan cek", "saya jalankan", "saya buka",
+    "saya akan buka", "saya panggil", "saya periksa",
+    "saya verifikasi", "saya akan periksa", "cek langsung",
+    "jalankan sekarang", "panggil tool", "memanggil tool",
+    "saya coba cek", "saya coba buka", "saya coba jalankan",
+];
+
+const ACTION_KEYWORDS: &[&str] = &[
+    "browser", "browsing", "buka", "open", "cek", "check", "riset",
+    "research", "cari", "search", "jalankan", "run", "buat",
+    "create", "edit", "perbaiki", "fix", "lihat", "look", "kunjungi",
+    "visit", "google", "http", "tool", "status", "tes", "test",
+    "kemampuan", "pakai", "gunakan", "use", "klik", "click",
+];
+
+/// Text-only reply that announces a tool call instead of making
+/// one. Short replies only: a long answer that merely contains
+/// "let me check" mid-way is a real answer, not a stalled turn.
+pub fn is_intent_only_text(text: &str, declared: &[String]) -> bool {
+    let t = text.trim().to_lowercase();
+    if t.is_empty() || t.chars().count() > 1200 {
+        return false;
+    }
+    if INTENT_PHRASES.iter().any(|p| t.contains(p)) {
+        return true;
+    }
+    // Mentions a declared tool by name plus an immediacy word, but
+    // (checked by caller) emitted no call: "tool
+    // mcp_saisoe_browser_status ... sekarang langsung".
+    let mentions_tool = declared
+        .iter()
+        .any(|d| !d.is_empty() && t.contains(&d.to_lowercase()));
+    mentions_tool
+        && ["sekarang", "langsung", "now", "right away"]
+            .iter()
+            .any(|w| t.contains(w))
+}
+
+pub fn user_requests_action(text: &str) -> bool {
+    let t = text.to_lowercase();
+    ACTION_KEYWORDS.iter().any(|k| t.contains(k))
+}
+
+/// Should this AGY request be guarded (buffered + intention-retry)?
+/// Only when tools are declared and the conversation is asking for
+/// an action: last user turn requests one, a functionResponse is
+/// being continued, or a recent model turn already stalled on
+/// intention-only text (user follow-ups like "kenapa berhenti?!").
+pub fn gemini_request_needs_guard(body: &Value, declared: &[String]) -> bool {
+    if declared.is_empty() {
+        return false;
+    }
+    let Some(contents) = body.get("contents").and_then(Value::as_array) else {
+        return false;
+    };
+    let mut last_user = String::new();
+    let mut has_function_response = false;
+    let mut recent_model_intent = false;
+    for turn in contents.iter().rev().take(6) {
+        let role = turn.get("role").and_then(Value::as_str).unwrap_or("");
+        let parts = turn.get("parts").and_then(Value::as_array);
+        let text: String = parts
+            .map(|ps| {
+                ps.iter()
+                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        if parts.is_some_and(|ps| ps.iter().any(|p| p.get("functionResponse").is_some())) {
+            has_function_response = true;
+        }
+        if role == "user" && last_user.is_empty() && !text.trim().is_empty() {
+            last_user = text.clone();
+        }
+        if role == "model" && is_intent_only_text(&text, declared) {
+            recent_model_intent = true;
+        }
+    }
+    has_function_response || recent_model_intent || user_requests_action(&last_user)
+}
+
+/// (has_function_call, full_text) of a buffered Gemini reply, SSE
+/// or plain JSON. DSML text counts as a call (it converts cleanly).
+pub fn gemini_response_state(bytes: &[u8], is_sse: bool, declared: &[String]) -> (bool, String) {
+    let mut events: Vec<Value> = Vec::new();
+    if is_sse {
+        for line in String::from_utf8_lossy(bytes).lines() {
+            if let Some(data) = line.trim().strip_prefix("data:") {
+                let data = data.trim();
+                if data != "[DONE]" {
+                    if let Ok(v) = serde_json::from_str::<Value>(data) {
+                        events.push(v);
+                    }
+                }
+            }
+        }
+    } else if let Ok(v) = serde_json::from_slice::<Value>(bytes) {
+        events.push(v);
+    }
+    let mut has_call = false;
+    let mut full = String::new();
+    for event in &events {
+        if let Some(parts) = event
+            .pointer("/candidates/0/content/parts")
+            .and_then(Value::as_array)
+        {
+            if parts.iter().any(|p| p.get("functionCall").is_some()) {
+                has_call = true;
+            }
+            let text: String = parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("");
+            if !text.is_empty() {
+                // Cumulative-snapshot streams repeat the whole reply.
+                if text.len() > full.len() && text.starts_with(full.as_str()) && !full.is_empty() {
+                    full = text;
+                } else if text != full {
+                    full.push_str(&text);
+                }
+            }
+        }
+    }
+    if !has_call && dsml_to_function_calls(&full, declared).is_some() {
+        has_call = true;
+    }
+    (has_call, full)
+}
+
+pub fn should_retry_intention(guard: bool, has_call: bool, text: &str, declared: &[String], attempt: usize) -> bool {
+    guard && !has_call && attempt < 2 && is_intent_only_text(text, declared)
+}
+
+/// Retry request: original conversation + the stalled intention as
+/// the model turn + a firm user instruction. `toolConfig` mode ANY
+/// forces a function call in Gemini format; callers fall back to
+/// the same body without it if the upstream rejects it.
+pub fn build_intention_retry_body(orig: &Value, intent_text: &str, with_tool_config: bool) -> Value {
+    let mut body = orig.clone();
+    if let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) {
+        contents.push(json!({"role": "model", "parts": [{"text": intent_text}]}));
+        contents.push(json!({"role": "user", "parts": [{"text":
+            "STOP. Kamu tadi hanya menulis niat tanpa memanggil tool, jadi turn berhenti. \
+             SEKARANG keluarkan tool call-nya langsung (functionCall) untuk menyelesaikan \
+             permintaan saya di atas. Jangan tulis \"let me check\" / \"saya cek sekarang\" \
+             lagi, jangan jelaskan niat, langsung panggil tool yang sesuai. \
+             Jawab dalam satu bahasa saja (bahasa saya), jangan dobel Inggris+Indonesia. \
+             Emit the functionCall NOW instead of describing your intention."}]}));
+    }
+    if with_tool_config {
+        body["toolConfig"] = json!({"functionCallingConfig": {"mode": "ANY"}});
+    }
+    body
+}
+
+/// Run buffered SSE bytes through the DSML transform offline.
+fn transform_sse_bytes(bytes: &[u8], declared: &[String]) -> Bytes {
+    let mut state = GeminiDsmlState {
+        stream: Box::pin(futures_util::stream::empty()),
+        buffer: String::new(),
+        pending: VecDeque::new(),
+        held_text: String::new(),
+        holding: false,
+        emitted_text: String::new(),
+        prev_snapshot: String::new(),
+        last_event: None,
+        upstream_done: false,
+        finished: false,
+        declared: declared.to_vec(),
+    };
+    for line in String::from_utf8_lossy(bytes).lines() {
+        if let Some(data) = line.trim().strip_prefix("data:") {
+            let data = data.trim();
+            if data != "[DONE]" {
+                if let Ok(event) = serde_json::from_str::<Value>(data) {
+                    state.feed_event(event);
+                }
+            }
+        }
+    }
+    state.finish();
+    let out: String = state.pending.into_iter().collect();
+    Bytes::from(out)
+}
+
+async fn fetch_gemini(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+    body: Vec<u8>,
+) -> Option<(StatusCode, bool, Bytes)> {
+    let req = client
+        .post(url)
+        .bearer_auth(api_key)
+        .header("x-goog-api-key", api_key)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body);
+    let resp = tokio::time::timeout(PRIMARY_TIMEOUT, req.send()).await.ok()?.ok()?;
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let is_sse = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.contains("text/event-stream"));
+    let bytes = tokio::time::timeout(PRIMARY_TIMEOUT, resp.bytes()).await.ok()?.ok()?;
+    Some((status, is_sse, bytes))
+}
+
+fn gemini_buffered_response(status: StatusCode, is_sse: bool, bytes: Bytes, declared: &[String]) -> Response {
+    if is_sse {
+        let body = transform_sse_bytes(&bytes, declared);
+        Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::from(body))
+            .unwrap_or_else(|_| error_response(ProxyFormat::Chat, StatusCode::BAD_GATEWAY, "proxy error"))
+    } else {
+        let body = match serde_json::from_slice::<Value>(&bytes) {
+            Ok(mut v) => {
+                if transform_gemini_dsml(&mut v, declared) {
+                    Bytes::from(v.to_string())
+                } else {
+                    bytes
+                }
+            }
+            _ => bytes,
+        };
+        Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::from(body))
+            .unwrap_or_else(|_| error_response(ProxyFormat::Chat, StatusCode::BAD_GATEWAY, "proxy error"))
+    }
+}
+
 /// Gemini-native front for AGY: forwards `/proxy/v1beta/...` to 9router
 /// with the model rewritten to the preset combo (see above), streaming
 /// the reply back untouched. No NVIDIA translation for Gemini format:
@@ -2086,73 +2351,100 @@ pub async fn proxy_gemini(
         Ok(ctx) => ctx,
         Err(resp) => return resp,
     };
-    let declared = serde_json::from_slice::<Value>(&body)
-        .map(|v| declared_tool_names(&v))
-        .unwrap_or_default();
+    let req_value: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+    let declared = declared_tool_names(&req_value);
+    let guard = gemini_request_needs_guard(&req_value, &declared);
     let path = rewrite_gemini_model_path(&rest, &ctx.preset.model);
     let query = uri.query().map(|q| format!("?{q}")).unwrap_or_default();
     let url = format!("{}/v1beta/{}{}", ctx.preset.root, path, query);
     let client = http_client();
-    let req = client
-        .post(&url)
-        .bearer_auth(&ctx.preset.api_key)
-        .header("x-goog-api-key", &ctx.preset.api_key)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(body.to_vec());
-    match tokio::time::timeout(PRIMARY_TIMEOUT, req.send()).await {
-        Ok(Ok(resp)) => {
-            let is_sse = resp
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|ct| ct.contains("text/event-stream"));
-            if is_sse && resp.status().is_success() {
-                gemini_dsml_stream_response(resp, declared)
-            } else if resp.status().is_success() {
-                // Non-streaming Gemini JSON: rewrite DSML text parts.
-                let status =
-                    StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-                match resp.bytes().await {
-                    Ok(bytes) => {
-                        let body = match serde_json::from_slice::<Value>(&bytes) {
-                            Ok(mut v) => {
-                                if transform_gemini_dsml(&mut v, &declared) {
-                                    Bytes::from(v.to_string())
-                                } else {
-                                    bytes
-                                }
-                            }
-                            _ => bytes,
-                        };
-                        Response::builder()
-                            .status(status)
-                            .header(header::CONTENT_TYPE, "application/json")
-                            .header(header::CACHE_CONTROL, "no-store")
-                            .body(Body::from(body))
-                            .unwrap_or_else(|_| {
-                                error_response(
-                                    ProxyFormat::Chat,
-                                    StatusCode::BAD_GATEWAY,
-                                    "proxy error",
-                                )
-                            })
+    if !guard {
+        // Normal chat: stream through untouched (DSML transform only).
+        let req = client
+            .post(&url)
+            .bearer_auth(&ctx.preset.api_key)
+            .header("x-goog-api-key", &ctx.preset.api_key)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body.to_vec());
+        return match tokio::time::timeout(PRIMARY_TIMEOUT, req.send()).await {
+            Ok(Ok(resp)) => {
+                let is_sse = resp
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.contains("text/event-stream"));
+                if is_sse && resp.status().is_success() {
+                    gemini_dsml_stream_response(resp, declared)
+                } else if resp.status().is_success() {
+                    let status = StatusCode::from_u16(resp.status().as_u16())
+                        .unwrap_or(StatusCode::BAD_GATEWAY);
+                    match resp.bytes().await {
+                        Ok(bytes) => gemini_buffered_response(status, false, bytes, &declared),
+                        Err(_) => error_response(
+                            ProxyFormat::Chat,
+                            StatusCode::BAD_GATEWAY,
+                            "could not read 9router reply (AGY Gemini route)",
+                        ),
                     }
-                    Err(_) => error_response(
-                        ProxyFormat::Chat,
-                        StatusCode::BAD_GATEWAY,
-                        "could not read 9router reply (AGY Gemini route)",
-                    ),
+                } else {
+                    passthrough_response(resp)
                 }
-            } else {
-                passthrough_response(resp)
             }
-        }
-        Ok(Err(_)) | Err(_) => error_response(
+            Ok(Err(_)) | Err(_) => error_response(
+                ProxyFormat::Chat,
+                StatusCode::BAD_GATEWAY,
+                "could not reach 9router (AGY Gemini route)",
+            ),
+        };
+    }
+    // Guarded action request: buffer so an intention-only stall can
+    // be retried before AGY ever sees it (v1.4.31).
+    let Some((mut status, mut is_sse, mut bytes)) =
+        fetch_gemini(&client, &url, &ctx.preset.api_key, body.to_vec()).await
+    else {
+        return error_response(
             ProxyFormat::Chat,
             StatusCode::BAD_GATEWAY,
             "could not reach 9router (AGY Gemini route)",
-        ),
+        );
+    };
+    if !status.is_success() {
+        return gemini_buffered_response(status, is_sse, bytes, &declared);
     }
+    for attempt in 0..2 {
+        let (has_call, text) = gemini_response_state(&bytes, is_sse, &declared);
+        if !should_retry_intention(guard, has_call, &text, &declared, attempt) {
+            break;
+        }
+        let retry_any = build_intention_retry_body(&req_value, &text, true);
+        let mut got = fetch_gemini(
+            &client,
+            &url,
+            &ctx.preset.api_key,
+            retry_any.to_string().into_bytes(),
+        )
+        .await;
+        if got.as_ref().is_none_or(|(st, _, _)| !st.is_success()) {
+            // Upstream may reject toolConfig ANY; retry plain.
+            let retry_plain = build_intention_retry_body(&req_value, &text, false);
+            got = fetch_gemini(
+                &client,
+                &url,
+                &ctx.preset.api_key,
+                retry_plain.to_string().into_bytes(),
+            )
+            .await;
+        }
+        match got {
+            Some((st, sse, b)) if st.is_success() => {
+                status = st;
+                is_sse = sse;
+                bytes = b;
+            }
+            _ => break,
+        }
+    }
+    gemini_buffered_response(status, is_sse, bytes, &declared)
 }
 
 /// `GET /proxy/v1beta/models`: the combo as a Gemini model list, so AGY
@@ -2707,5 +2999,96 @@ mod tests {
         ] {
             assert!(joined.contains(needle), "missing {needle} in {joined}");
         }
+    }
+    #[test]
+    fn intention_only_stall_detected_and_retried() {
+        // Exact v1.4.30 Poco replies: correct tool name known, but
+        // only intention written, turn stopped, no tool call.
+        let declared = vec!["mcp_saisoe_browser_status".to_string(), "mcp_saisoe_browser_open".to_string()];
+        for text in [
+            "Let me check the browser status and tool availability directly.",
+            "Ada. Saya bisa memakai browser bawaan lewat MCP saisoe. Saya cek langsung dulu apakah tool-nya bisa diakses sekarang.\n\nLet me check the browser status and tool availability directly.",
+            "Karena saya belum benar-benar memanggil tool mcp_saisoe_browser_status; saya sempat hanya menulis niatnya. Saya jalankan sekarang langsung.\n\nDone checking the browser status.\n\nLet me verify the browser tools are reachable and working now.",
+            "Maaf, saya berhenti karena tidak ada tool call yang benar-benar terkirim. Sekarang saya panggil tool browser-nya secara langsung.\n\nChecking the browser tool availability directly now.\n\nLet me call the browser status tool now.",
+        ] {
+            assert!(is_intent_only_text(text, &declared), "not detected: {text}");
+            assert!(should_retry_intention(true, false, text, &declared, 0));
+            assert!(should_retry_intention(true, false, text, &declared, 1));
+            assert!(!should_retry_intention(true, false, text, &declared, 2), "max 2 retries");
+        }
+        // A reply that actually calls a tool is never retried.
+        assert!(!should_retry_intention(true, true, "Let me check now.", &declared, 0));
+        // Unguarded (normal chat) is never retried.
+        assert!(!should_retry_intention(false, false, "Let me check now.", &declared, 0));
+    }
+
+    #[test]
+    fn normal_chat_not_guarded_not_retried() {
+        let declared = vec!["mcp_saisoe_browser_open".to_string()];
+        // Real answers are not intention stalls.
+        for text in [
+            "Browser bawaan bisa membuka halaman web, membaca teks, klik, dan screenshot.",
+            "Halo! Ada yang bisa saya bantu?",
+            "Let me explain how photosynthesis works: plants convert sunlight, water and carbon dioxide into oxygen and glucose through a two-stage process in the chloroplasts.",
+        ] {
+            assert!(!is_intent_only_text(text, &declared), "false positive: {text}");
+        }
+        // Chat request without action keywords: no guard, streams.
+        let chat = json!({"contents":[{"role":"user","parts":[{"text":"halo, apa kabar?"}]}],
+            "tools":[{"functionDeclarations":[{"name":"mcp_saisoe_browser_open"}]}]});
+        assert!(!gemini_request_needs_guard(&chat, &declared));
+        // No tools declared: never guarded even for action words.
+        let no_tools = json!({"contents":[{"role":"user","parts":[{"text":"cek browser kamu"}]}]});
+        assert!(!gemini_request_needs_guard(&no_tools, &[]));
+        // Action request with tools: guarded.
+        let action = json!({"contents":[{"role":"user","parts":[{"text":"cek kemampuan browsing kamu"}]}],
+            "tools":[{"functionDeclarations":[{"name":"mcp_saisoe_browser_open"}]}]});
+        assert!(gemini_request_needs_guard(&action, &declared));
+        // Follow-up after a stalled model turn: guarded even though
+        // the user only asks why it stopped.
+        let followup = json!({"contents":[
+            {"role":"user","parts":[{"text":"cek browser"}]},
+            {"role":"model","parts":[{"text":"Let me check the browser status now."}]},
+            {"role":"user","parts":[{"text":"kenapa berhenti terus sih?!"}]}],
+            "tools":[{"functionDeclarations":[{"name":"mcp_saisoe_browser_open"}]}]});
+        assert!(gemini_request_needs_guard(&followup, &declared));
+    }
+
+    #[test]
+    fn intention_retry_body_forces_tool_call() {
+        let orig = json!({"contents":[{"role":"user","parts":[{"text":"cek browser"}]}],
+            "tools":[{"functionDeclarations":[{"name":"mcp_saisoe_browser_status"}]}]});
+        let retry = build_intention_retry_body(&orig, "Let me check now.", true);
+        assert_eq!(retry["toolConfig"]["functionCallingConfig"]["mode"], json!("ANY"));
+        let contents = retry["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 3);
+        assert_eq!(contents[1]["role"], json!("model"));
+        assert!(contents[2]["parts"][0]["text"].as_str().unwrap().contains("functionCall"));
+        let plain = build_intention_retry_body(&orig, "Let me check now.", false);
+        assert!(plain.get("toolConfig").is_none());
+    }
+
+    #[test]
+    fn buffered_response_state_and_transform() {
+        let declared = vec!["mcp_saisoe_browser_status".to_string()];
+        // Intention-only SSE: no call, text extracted.
+        let sse = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Let me check the browser status now.\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+        let (has_call, text) = gemini_response_state(sse.as_bytes(), true, &declared);
+        assert!(!has_call);
+        assert!(is_intent_only_text(&text, &declared));
+        // Retry reply with a real functionCall: call detected, and
+        // the buffered transform passes it through.
+        let sse2 = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"mcp_saisoe_browser_status\",\"args\":{}}}]}}]}\n\n";
+        let (has_call2, _) = gemini_response_state(sse2.as_bytes(), true, &declared);
+        assert!(has_call2);
+        let out = transform_sse_bytes(sse2.as_bytes(), &declared);
+        assert!(String::from_utf8_lossy(&out).contains("mcp_saisoe_browser_status"));
+        // DSML in buffered SSE counts as a call and converts.
+        let sse3 = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Cek. <|DSML|calls><|DSML|invoke name=\\\"BrowserStatus\\\"></|DSML|invoke></|DSML|calls>\"}]}}]}\n\n";
+        let (has_call3, _) = gemini_response_state(sse3.as_bytes(), true, &declared);
+        assert!(has_call3);
+        let out3 = transform_sse_bytes(sse3.as_bytes(), &declared);
+        let out3 = String::from_utf8_lossy(&out3);
+        assert!(out3.contains("functionCall") && out3.contains("mcp_saisoe_browser_status"), "{out3}");
     }
 }
