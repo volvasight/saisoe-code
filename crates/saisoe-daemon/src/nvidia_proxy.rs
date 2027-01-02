@@ -1956,6 +1956,500 @@ pub fn declared_tool_names(body: &Value) -> Vec<String> {
     names
 }
 
+/// One `call_mcp_tool` dispatch as the model emitted it:
+/// `(server, tool, inner_arguments)`. Argument field spellings vary
+/// by combo model (`ServerName`/`server_name`/`server`,
+/// `ToolName`/`tool_name`/`tool`, `Arguments`/`arguments`/`args`,
+/// the last sometimes a JSON string instead of an object).
+pub fn parse_call_mcp_tool(args: &Value) -> Option<(String, String, Value)> {
+    let obj = args.as_object()?;
+    let pick = |keys: &[&str]| -> Option<&Value> {
+        obj.iter()
+            .find(|(k, _)| keys.iter().any(|want| k.eq_ignore_ascii_case(want)))
+            .map(|(_, v)| v)
+    };
+    let server = pick(&["ServerName", "server_name", "server"])?
+        .as_str()?
+        .trim()
+        .to_string();
+    let tool = pick(&["ToolName", "tool_name", "tool"])?
+        .as_str()?
+        .trim()
+        .to_string();
+    if server.is_empty() || tool.is_empty() {
+        return None;
+    }
+    let inner = match pick(&["Arguments", "arguments", "args"]) {
+        Some(Value::Object(_)) => pick(&["Arguments", "arguments", "args"]).unwrap().clone(),
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s)
+            .ok()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({})),
+        Some(_) | None => {
+            // No wrapper: whatever is left besides the dispatch keys
+            // (and AGY's toolSummary) is the tool's own arguments.
+            let mut rest = Map::new();
+            for (k, v) in obj {
+                let lower = k.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "servername"
+                        | "server_name"
+                        | "server"
+                        | "toolname"
+                        | "tool_name"
+                        | "tool"
+                        | "arguments"
+                        | "args"
+                        | "toolsummary"
+                        | "tool_summary"
+                ) {
+                    continue;
+                }
+                rest.insert(k.clone(), v.clone());
+            }
+            Value::Object(rest)
+        }
+    };
+    Some((server, tool, inner))
+}
+
+/// Eager declared name for a saisoe plain tool name, when AGY
+/// declared it: `browser_status` -> `mcp_saisoe_browser_status`,
+/// `saisoe_board_read` -> `mcp_saisoe_saisoe_board_read`. A tool
+/// already carrying the eager name maps to itself.
+fn eager_saisoe_name(tool: &str, declared: &[String]) -> Option<String> {
+    let plain = tool
+        .trim()
+        .strip_prefix("mcp_saisoe_")
+        .unwrap_or(tool.trim());
+    let candidate = format!("mcp_saisoe_{plain}");
+    declared
+        .iter()
+        .find(|d| d.eq_ignore_ascii_case(&candidate))
+        .cloned()
+}
+
+/// Rewrite one `call_mcp_tool` functionCall part into the direct
+/// eager `mcp_saisoe_<tool>` call AGY declared. Phone log v1.4.33:
+/// with eager names present the Buddy model still dispatched
+/// through `call_mcp_tool` almost every time and looped ~100
+/// requests in 3 minutes without finishing; the eager path is the
+/// one proven to execute. Only rewrites when the eager name is
+/// actually declared (lazy-only sessions keep `call_mcp_tool`) and
+/// the server is saisoe. Returns the `(server, tool)` dispatch for
+/// diagnostics whenever the part was a parseable `call_mcp_tool`,
+/// rewritten or not.
+pub fn rewrite_call_mcp_tool_part(
+    part: &mut Value,
+    declared: &[String],
+) -> Option<(String, String)> {
+    let name = part.pointer("/functionCall/name")?.as_str()?.to_string();
+    if !name.eq_ignore_ascii_case("call_mcp_tool") {
+        return None;
+    }
+    let args = part
+        .pointer("/functionCall/args")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let (server, tool, inner) = parse_call_mcp_tool(&args)?;
+    let dispatch = (server.clone(), tool.clone());
+    let server_norm = server.to_ascii_lowercase();
+    if !matches!(server_norm.as_str(), "saisoe" | "saisoe-ctl" | "saisoe_ctl") {
+        return Some(dispatch);
+    }
+    if let Some(eager) = eager_saisoe_name(&tool, declared) {
+        part["functionCall"]["name"] = json!(eager);
+        part["functionCall"]["args"] = inner;
+    }
+    Some(dispatch)
+}
+
+/// Canonical identity of one history functionCall for the loop
+/// guard: the name AGY will execute (call_mcp_tool dispatches
+/// resolved to their eager name, mangled names repaired) plus the
+/// arguments with object keys sorted recursively. `None` for
+/// parts that are not functionCalls.
+fn canonical_call_identity(part: &Value, declared: &[String]) -> Option<(String, String)> {
+    fn canonical(v: &Value) -> String {
+        match v {
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                let inner: Vec<String> = keys
+                    .iter()
+                    .map(|k| format!("{}:{}", json!(k), canonical(&map[*k])))
+                    .collect();
+                format!("{{{}}}", inner.join(","))
+            }
+            Value::Array(items) => {
+                let inner: Vec<String> = items.iter().map(canonical).collect();
+                format!("[{}]", inner.join(","))
+            }
+            other => other.to_string(),
+        }
+    }
+    let mut part = part.clone();
+    rewrite_call_mcp_tool_part(&mut part, declared);
+    let name = part.pointer("/functionCall/name")?.as_str()?;
+    let name = normalize_tool_name(name, declared);
+    let args = part
+        .pointer("/functionCall/args")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    Some((name, canonical(&args)))
+}
+
+/// Consecutive identical tool calls that trip the guard: more
+/// than five in a row (Kyra's rule). Phone log v1.4.33 looped
+/// ~100 requests in 3 minutes on `call_mcp_tool`/
+/// `browser_status`; six identical calls with identical arguments
+/// back to back is a loop, not progress.
+pub const MAX_IDENTICAL_TOOL_CALLS: usize = 6;
+
+/// Detect a tool-call loop in the request history: the same
+/// functionCall (name + arguments) already executed more than
+/// five times consecutively since the last plain user message
+/// (tool-result turns between calls do not break the run; a
+/// different call does). Returns `(tool_name, run_length)`. The
+/// caller answers locally with a clear error instead of burning
+/// another upstream request (and quota) on the next identical
+/// call.
+pub fn repeated_tool_loop(body: &Value, declared: &[String]) -> Option<(String, usize)> {
+    let contents = body.get("contents")?.as_array()?;
+    let mut calls: Vec<(String, String)> = Vec::new();
+    for turn in contents {
+        let parts = turn.get("parts").and_then(Value::as_array);
+        let role = turn.get("role").and_then(Value::as_str).unwrap_or("");
+        if role != "model" {
+            // A plain user message starts a new turn; tool results
+            // (functionResponse parts) do not.
+            let plain_user = parts.is_some_and(|ps| {
+                ps.iter().any(|p| {
+                    p.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| !t.trim().is_empty())
+                })
+            });
+            if plain_user {
+                calls.clear();
+            }
+            continue;
+        }
+        if let Some(parts) = parts {
+            for part in parts {
+                if let Some(identity) = canonical_call_identity(part, declared) {
+                    calls.push(identity);
+                }
+            }
+        }
+    }
+    // Longest consecutive run of one identical call.
+    let mut best: Option<((String, String), usize)> = None;
+    let mut run = 0usize;
+    let mut prev: Option<&(String, String)> = None;
+    for identity in &calls {
+        run = if prev == Some(identity) { run + 1 } else { 1 };
+        prev = Some(identity);
+        if best.as_ref().is_none_or(|(_, n)| run > *n) {
+            best = Some((identity.clone(), run));
+        }
+    }
+    let ((name, _), count) = best?;
+    (count >= MAX_IDENTICAL_TOOL_CALLS).then_some((name, count))
+}
+
+/// Stable id for a functionCall that arrived without one (DSML
+/// conversion produces none). Deterministic in name+arguments so
+/// a replayed reply pairs with the same functionResponse id;
+/// `salt` separates identical calls in one reply.
+pub fn stable_call_id(name: &str, args: &Value, salt: usize) -> String {
+    // FNV-1a over name + canonical args; no secret material here.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let seed = format!("{name}\0{}\0{salt}", args);
+    for byte in seed.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("call_{hash:016x}")
+}
+
+/// Give every functionCall part in a Gemini reply an id when it
+/// has none/empty, so AGY's functionResponse can pair with it and
+/// the 9router translation does not drop the tool result.
+fn ensure_call_ids(parts: &mut [Value]) {
+    for (i, part) in parts.iter_mut().enumerate() {
+        let Some(call) = part.get_mut("functionCall").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        let has_id = call
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty());
+        if !has_id {
+            let name = call
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+            call.insert("id".to_string(), json!(stable_call_id(&name, &args, i)));
+        }
+    }
+}
+
+/// Repair call/response pairing in a Gemini request history
+/// before forwarding: model functionCalls without an id get a
+/// stable one, and each functionResponse whose id is missing or
+/// matches no earlier call is paired with the oldest unmatched
+/// call (same name preferred) and renamed to that call's name.
+/// A functionResponse that cannot pair is exactly how tool
+/// results get lost in the 9router translation, leaving the
+/// model to call the same tool again. Returns true when changed.
+pub fn repair_function_call_ids(body: &mut Value, declared: &[String]) -> bool {
+    let mut changed = false;
+    let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    // (effective name, id, matched) for calls seen so far.
+    let mut calls: Vec<(String, String, bool)> = Vec::new();
+    for turn in contents.iter_mut() {
+        let role = turn
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let Some(parts) = turn.get_mut("parts").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        if role == "model" {
+            for part in parts.iter_mut() {
+                let mut effective = part.clone();
+                rewrite_call_mcp_tool_part(&mut effective, declared);
+                let Some(name) = effective
+                    .pointer("/functionCall/name")
+                    .and_then(Value::as_str)
+                    .map(|n| normalize_tool_name(n, declared))
+                else {
+                    continue;
+                };
+                let existing = part
+                    .pointer("/functionCall/id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.trim().is_empty())
+                    .map(str::to_string);
+                let id = match existing {
+                    Some(id) => id,
+                    None => {
+                        let args = effective
+                            .pointer("/functionCall/args")
+                            .cloned()
+                            .unwrap_or_else(|| json!({}));
+                        let id = stable_call_id(&name, &args, calls.len());
+                        part["functionCall"]["id"] = json!(id);
+                        changed = true;
+                        id
+                    }
+                };
+                calls.push((name, id, false));
+            }
+            continue;
+        }
+        for part in parts.iter_mut() {
+            if part.get("functionResponse").is_none() {
+                continue;
+            }
+            let resp_id = part
+                .pointer("/functionResponse/id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+                .map(str::to_string);
+            if let Some(id) = &resp_id {
+                if let Some(call) = calls.iter_mut().find(|(_, cid, _)| cid == id) {
+                    call.2 = true;
+                    continue;
+                }
+            }
+            // Unpaired response: pair with oldest unmatched call,
+            // same (normalised) name preferred.
+            let resp_name = part
+                .pointer("/functionResponse/name")
+                .and_then(Value::as_str)
+                .map(|n| normalize_tool_name(n, declared))
+                .unwrap_or_default();
+            let pick = calls
+                .iter()
+                .position(|(name, _, matched)| !matched && *name == resp_name)
+                .or_else(|| calls.iter().position(|(_, _, matched)| !matched));
+            if let Some(i) = pick {
+                let (call_name, call_id) = (calls[i].0.clone(), calls[i].1.clone());
+                calls[i].2 = true;
+                if resp_id.as_deref() != Some(call_id.as_str()) {
+                    part["functionResponse"]["id"] = json!(call_id);
+                    changed = true;
+                }
+                if resp_name != call_name {
+                    part["functionResponse"]["name"] = json!(call_name);
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Diagnostics summary of the functionResponses in a request
+/// history, as received (before pairing repair):
+/// `name:ok:id_match`, `name:error:<kind>:id_mismatch`,
+/// `name:ok:id_missing`. Status/kind/id-pairing only — never the
+/// tool result content. The error kind is a short sanitised
+/// token from the error's type/code/status field, not its
+/// message.
+pub fn summarize_function_responses(body: &Value, declared: &[String]) -> Vec<String> {
+    let mut call_ids: Vec<String> = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    let Some(contents) = body.get("contents").and_then(Value::as_array) else {
+        return out;
+    };
+    for turn in contents {
+        let role = turn.get("role").and_then(Value::as_str).unwrap_or("");
+        let Some(parts) = turn.get("parts").and_then(Value::as_array) else {
+            continue;
+        };
+        for part in parts {
+            if role == "model" {
+                if let Some(id) = part
+                    .pointer("/functionCall/id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.trim().is_empty())
+                {
+                    call_ids.push(id.to_string());
+                }
+                continue;
+            }
+            let Some(resp) = part.get("functionResponse") else {
+                continue;
+            };
+            let name = resp
+                .get("name")
+                .and_then(Value::as_str)
+                .map(|n| normalize_tool_name(n, declared))
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "unknown".to_string());
+            let payload = resp.get("response").cloned().unwrap_or_else(|| json!({}));
+            let error_kind = function_response_error_kind(&payload);
+            let status = match &error_kind {
+                Some(kind) => format!("error:{kind}"),
+                None => "ok".to_string(),
+            };
+            let id_state = match resp
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+            {
+                None => "id_missing",
+                Some(id) if call_ids.iter().any(|cid| cid == id) => "id_match",
+                Some(_) => "id_mismatch",
+            };
+            let entry = format!("{name}:{status}:{id_state}");
+            if out.len() < 32 && !out.contains(&entry) {
+                out.push(entry);
+            }
+        }
+    }
+    out
+}
+
+/// Short error kind for a functionResponse payload, or None when
+/// it reads as success. Only type/code/status tokens, never the
+/// message text.
+fn function_response_error_kind(payload: &Value) -> Option<String> {
+    fn short_token(raw: &str) -> String {
+        let token: String = raw
+            .trim()
+            .chars()
+            .take(40)
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if token.is_empty() {
+            "error".to_string()
+        } else {
+            token
+        }
+    }
+    if payload.get("is_error").and_then(Value::as_bool) == Some(true)
+        || payload.get("isError").and_then(Value::as_bool) == Some(true)
+        || payload.get("ok").and_then(Value::as_bool) == Some(false)
+    {
+        return Some("error".to_string());
+    }
+    if let Some(status) = payload.get("status").and_then(Value::as_str) {
+        if matches!(
+            status.to_ascii_lowercase().as_str(),
+            "error" | "failed" | "failure"
+        ) {
+            return Some(short_token(status));
+        }
+    }
+    let error = payload.get("error")?;
+    if error.is_null() || error.as_bool() == Some(false) {
+        return None;
+    }
+    if let Some(obj) = error.as_object() {
+        for key in ["type", "code", "status"] {
+            if let Some(v) = obj.get(key) {
+                if let Some(s) = v.as_str() {
+                    return Some(short_token(s));
+                }
+                if let Some(n) = v.as_i64() {
+                    return Some(format!("code_{n}"));
+                }
+            }
+        }
+        return Some("error".to_string());
+    }
+    if let Some(s) = error.as_str() {
+        // First word only, as a kind token — not the message.
+        return Some(short_token(s.split_whitespace().next().unwrap_or("error")));
+    }
+    Some("error".to_string())
+}
+
+/// Local answer when the loop guard stops a turn: a plain model
+/// text part (SSE when AGY asked for a stream) naming the repeated
+/// tool, instead of another upstream request. Ending the turn
+/// with a clear error beats AGY executing the same call again.
+pub fn loop_guard_response(tool: &str, count: usize, want_sse: bool) -> Response {
+    let text = format!(
+        "Loop guard SaIsoE: tool `{tool}` sudah dipanggil {count}x dengan argumen yang \
+         sama persis dalam turn ini tanpa hasil baru, jadi turn dihentikan di sini supaya \
+         tidak loop dan membakar kuota. Coba lagi dengan instruksi yang lebih spesifik, \
+         atau ganti model/combo kalau modelnya terus mengulang panggilan yang sama."
+    );
+    let event = json!({"candidates": [{
+        "content": {"role": "model", "parts": [{"text": text}]},
+        "finishReason": "STOP"
+    }]});
+    if want_sse {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::from(format!("data: {event}\n\ndata: [DONE]\n\n")))
+            .unwrap_or_else(|_| {
+                error_response(ProxyFormat::Chat, StatusCode::BAD_GATEWAY, "proxy error")
+            })
+    } else {
+        Json(event).into_response()
+    }
+}
+
 /// AGY lazy-MCP handling (tahap 5). Kyra's AGY once described the
 /// saisoe tools as "lazy": AGY may declare none of the eager
 /// `mcp_saisoe_*` names and instead expose one generic
@@ -2279,15 +2773,34 @@ pub fn transform_gemini_dsml(v: &mut Value, declared: &[String]) -> bool {
                         changed = true;
                     }
                 }
+                // call_mcp_tool dispatch to saisoe while the eager
+                // mcp_saisoe_* name is declared: rewrite to the
+                // direct eager call (v1.4.33 phone loop).
+                let before = part
+                    .pointer("/functionCall/name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                rewrite_call_mcp_tool_part(&mut part, declared);
+                if part
+                    .pointer("/functionCall/name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    != before
+                {
+                    changed = true;
+                }
                 match part
                     .get("text")
                     .and_then(Value::as_str)
                     .and_then(|t| dsml_to_function_calls(t, declared))
                 {
-                    Some((prefix, calls)) => {
+                    Some((prefix, mut calls)) => {
                         changed = true;
                         if !prefix.is_empty() {
                             out.push(json!({"text": prefix}));
+                        }
+                        for call in &mut calls {
+                            rewrite_call_mcp_tool_part(call, declared);
                         }
                         out.extend(calls);
                     }
@@ -2312,6 +2825,14 @@ pub fn transform_gemini_dsml(v: &mut Value, declared: &[String]) -> bool {
                         out.push(part)
                     }
                 }
+            }
+            // DSML-converted (and some native) calls carry no id;
+            // without one the functionResponse cannot pair and the
+            // tool result is lost in translation.
+            let before_ids = out.clone();
+            ensure_call_ids(&mut out);
+            if out != before_ids {
+                changed = true;
             }
             let has_call = out.iter().any(|p| p.get("functionCall").is_some());
             *parts = out;
@@ -2361,6 +2882,7 @@ struct GeminiDsmlState {
     holding: bool,
     diag: Option<DiagSink>,
     diag_call_names: Vec<String>,
+    diag_mcp_calls: Vec<String>,
     diag_recorded: bool,
     /// Text already sent downstream, and the previous upstream event's
     /// text, to undo cumulative-snapshot streams (9router translations
@@ -2384,11 +2906,28 @@ impl GeminiDsmlState {
             .and_then(Value::as_array)
         {
             for part in parts {
-                if let Some(name) = part.pointer("/functionCall/name").and_then(Value::as_str) {
-                    if self.diag_call_names.len() < 32
-                        && !self.diag_call_names.iter().any(|n| n == name)
-                    {
-                        self.diag_call_names.push(name.to_string());
+                if part.pointer("/functionCall/name").is_none() {
+                    continue;
+                }
+                // Effective name as AGY will see it (call_mcp_tool
+                // dispatches rewritten to the eager name), plus the
+                // dispatch itself as ServerName/ToolName only.
+                let mut effective = part.clone();
+                if let Some((server, tool)) =
+                    rewrite_call_mcp_tool_part(&mut effective, &self.declared)
+                {
+                    let dispatch = format!("{server}/{tool}");
+                    if self.diag_mcp_calls.len() < 32 && !self.diag_mcp_calls.contains(&dispatch) {
+                        self.diag_mcp_calls.push(dispatch);
+                    }
+                }
+                if let Some(name) = effective
+                    .pointer("/functionCall/name")
+                    .and_then(Value::as_str)
+                {
+                    let name = normalize_tool_name(name, &self.declared);
+                    if self.diag_call_names.len() < 32 && !self.diag_call_names.contains(&name) {
+                        self.diag_call_names.push(name);
                     }
                 }
             }
@@ -2401,11 +2940,13 @@ impl GeminiDsmlState {
         }
         self.diag_recorded = true;
         if let Some((log, route, status)) = &self.diag {
-            log.record_response(
+            log.record_response_detailed(
                 route,
                 Some(*status),
                 Some(!self.diag_call_names.is_empty()),
                 &self.diag_call_names,
+                &self.diag_mcp_calls,
+                None,
             );
         }
     }
@@ -2503,7 +3044,11 @@ impl GeminiDsmlState {
         }
         self.holding = false;
         let mut event = self.last_event.take().unwrap_or_else(|| json!({}));
-        if let Some((prefix, calls)) = dsml_to_function_calls(&self.held_text, &self.declared) {
+        if let Some((prefix, mut calls)) = dsml_to_function_calls(&self.held_text, &self.declared) {
+            for call in &mut calls {
+                rewrite_call_mcp_tool_part(call, &self.declared);
+            }
+            ensure_call_ids(&mut calls);
             // Prose already streamed before the DSML marker must not be
             // sent again with the converted call (duplicated answer).
             let prefix = strip_already_emitted(&prefix, &self.emitted_text);
@@ -2577,6 +3122,7 @@ fn gemini_dsml_stream_response(
         holding: false,
         diag,
         diag_call_names: Vec::new(),
+        diag_mcp_calls: Vec::new(),
         diag_recorded: false,
         emitted_text: String::new(),
         prev_snapshot: String::new(),
@@ -2800,10 +3346,16 @@ pub fn gemini_response_state(bytes: &[u8], is_sse: bool, declared: &[String]) ->
 }
 
 /// Names of the functionCalls in a buffered Gemini reply, as AGY
-/// will see them after DSML conversion / name repair. Diagnostics
-/// only: names, never arguments or text.
-pub fn gemini_response_call_names(bytes: &[u8], is_sse: bool, declared: &[String]) -> Vec<String> {
+/// will see them after DSML conversion / name repair, plus any
+/// `call_mcp_tool` dispatches as `ServerName/ToolName`.
+/// Diagnostics only: names, never arguments or text.
+pub fn gemini_response_call_names(
+    bytes: &[u8],
+    is_sse: bool,
+    declared: &[String],
+) -> (Vec<String>, Vec<String>) {
     let mut names: Vec<String> = Vec::new();
+    let mut mcp_calls: Vec<String> = Vec::new();
     let push = |name: String, names: &mut Vec<String>| {
         if !name.is_empty() && names.len() < 32 && !names.contains(&name) {
             names.push(name);
@@ -2830,7 +3382,18 @@ pub fn gemini_response_call_names(bytes: &[u8], is_sse: bool, declared: &[String
             .and_then(Value::as_array)
         {
             for part in parts {
-                if let Some(name) = part.pointer("/functionCall/name").and_then(Value::as_str) {
+                if part.pointer("/functionCall/name").is_none() {
+                    continue;
+                }
+                let mut effective = part.clone();
+                if let Some((server, tool)) = rewrite_call_mcp_tool_part(&mut effective, declared)
+                {
+                    push(format!("{server}/{tool}"), &mut mcp_calls);
+                }
+                if let Some(name) = effective
+                    .pointer("/functionCall/name")
+                    .and_then(Value::as_str)
+                {
                     let fixed = normalize_tool_name(name, declared);
                     push(fixed, &mut names);
                 }
@@ -2839,13 +3402,16 @@ pub fn gemini_response_call_names(bytes: &[u8], is_sse: bool, declared: &[String
     }
     let (_, full) = gemini_response_state(bytes, is_sse, declared);
     if let Some((_, calls)) = dsml_to_function_calls(&full, declared) {
-        for call in calls {
+        for mut call in calls {
+            if let Some((server, tool)) = rewrite_call_mcp_tool_part(&mut call, declared) {
+                push(format!("{server}/{tool}"), &mut mcp_calls);
+            }
             if let Some(name) = call.pointer("/functionCall/name").and_then(Value::as_str) {
                 push(name.to_string(), &mut names);
             }
         }
     }
-    names
+    (names, mcp_calls)
 }
 
 pub fn should_retry_intention(
@@ -2895,6 +3461,7 @@ fn transform_sse_bytes(bytes: &[u8], declared: &[String]) -> Bytes {
         // Buffered path records diagnostics from the bytes instead.
         diag: None,
         diag_call_names: Vec::new(),
+        diag_mcp_calls: Vec::new(),
         diag_recorded: false,
         emitted_text: String::new(),
         prev_snapshot: String::new(),
@@ -2955,9 +3522,16 @@ fn gemini_buffered_response(
     diag: Option<(&AgyDiagLog, &'static str)>,
 ) -> Response {
     if let Some((log, route)) = diag {
-        let names = gemini_response_call_names(&bytes, is_sse, declared);
+        let (names, mcp_calls) = gemini_response_call_names(&bytes, is_sse, declared);
         let (has_call, _) = gemini_response_state(&bytes, is_sse, declared);
-        log.record_response(route, Some(status.as_u16()), Some(has_call), &names);
+        log.record_response_detailed(
+            route,
+            Some(status.as_u16()),
+            Some(has_call),
+            &names,
+            &mcp_calls,
+            None,
+        );
     }
     if is_sse {
         let body = transform_sse_bytes(&bytes, declared);
@@ -3259,6 +3833,7 @@ fn offline_gemini_stream_response(
             holding: false,
             diag,
             diag_call_names: Vec::new(),
+            diag_mcp_calls: Vec::new(),
             diag_recorded: false,
             emitted_text: String::new(),
             prev_snapshot: String::new(),
@@ -3358,6 +3933,12 @@ async fn offline_gemini_attempt(
             log.record_response("offline", status, has_call, names);
         }
     };
+    let record_detailed =
+        |status: Option<u16>, has_call: Option<bool>, names: &[String], mcp: &[String]| {
+            if let Some(log) = diag {
+                log.record_response_detailed("offline", status, has_call, names, mcp, None);
+            }
+        };
     if ctx.offline_model.is_empty() {
         return Err(OfflineFailure::Retryable);
     }
@@ -3419,6 +4000,22 @@ async fn offline_gemini_attempt(
         }
     };
     let mut gemini = chat_to_gemini(&chat);
+    // Capture call_mcp_tool dispatches before the transform
+    // rewrites them to the eager name.
+    let mcp_calls: Vec<String> = gemini
+        .pointer("/candidates/0/content/parts")
+        .and_then(Value::as_array)
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|p| {
+                    let mut part = p.clone();
+                    rewrite_call_mcp_tool_part(&mut part, declared)
+                        .map(|(server, tool)| format!("{server}/{tool}"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     transform_gemini_dsml(&mut gemini, declared);
     let names: Vec<String> = gemini
         .pointer("/candidates/0/content/parts")
@@ -3434,7 +4031,7 @@ async fn offline_gemini_attempt(
                 .collect()
         })
         .unwrap_or_default();
-    record(Some(200), Some(!names.is_empty()), &names);
+    record_detailed(Some(200), Some(!names.is_empty()), &names, &mcp_calls);
     Ok(Json(gemini).into_response())
 }
 
@@ -3624,14 +4221,40 @@ pub async fn proxy_gemini(
     let body_changed = if is_generate {
         let (instruction_mode, changed) =
             apply_agy_tool_instruction(&mut req_value, &declared);
-        state
-            .agy_diag
-            .record_request(&ctx.mode, want_sse, &declared, instruction_mode);
-        changed
+        // Summarise functionResponses as received (status + id
+        // pairing) for diagnostics, then repair pairing so tool
+        // results survive the 9router translation.
+        let responses = summarize_function_responses(&req_value, &declared);
+        state.agy_diag.record_request(
+            &ctx.mode,
+            want_sse,
+            &declared,
+            instruction_mode,
+            &responses,
+        );
+        changed || repair_function_call_ids(&mut req_value, &declared)
     } else {
         false
     };
     let diag = is_generate.then_some(&state.agy_diag);
+    // Loop guard (phone log v1.4.33: ~100 identical call_mcp_tool
+    // requests in 3 minutes): the history already holds
+    // MAX_IDENTICAL_TOOL_CALLS identical calls this turn, so answer
+    // locally with a clear error instead of another upstream
+    // request burning quota.
+    if is_generate {
+        if let Some((tool, count)) = repeated_tool_loop(&req_value, &declared) {
+            state.agy_diag.record_response_detailed(
+                &ctx.mode,
+                Some(200),
+                Some(false),
+                &[],
+                &[],
+                Some((&tool, count as u64)),
+            );
+            return loop_guard_response(&tool, count, want_sse);
+        }
+    }
     let body = if body_changed {
         Bytes::from(req_value.to_string())
     } else {
@@ -4726,6 +5349,242 @@ mod tests {
     }
 
     #[test]
+    fn call_mcp_tool_rewritten_to_eager_when_declared() {
+        // Phone log v1.4.33: mcp_saisoe_* present, model still
+        // dispatched via call_mcp_tool and looped.
+        let declared = vec![
+            "mcp_saisoe_browser_status".to_string(),
+            "mcp_saisoe_browser_open".to_string(),
+            "mcp_saisoe_saisoe_board_read".to_string(),
+            "call_mcp_tool".to_string(),
+        ];
+        let mut v = json!({"candidates":[{"content":{"role":"model","parts":[
+            {"functionCall":{"name":"call_mcp_tool","args":{
+                "ServerName":"saisoe","ToolName":"browser_status","Arguments":{}}}}]}}]});
+        assert!(transform_gemini_dsml(&mut v, &declared));
+        let call = &v["candidates"][0]["content"]["parts"][0]["functionCall"];
+        assert_eq!(call["name"], json!("mcp_saisoe_browser_status"));
+        assert_eq!(call["args"], json!({}));
+
+        // Argument spelling variants + JSON-string Arguments.
+        for args in [
+            json!({"server_name":"saisoe","tool_name":"browser_open",
+                   "arguments":"{\"url\":\"https://muvyn.abah.ai.id\"}"}),
+            json!({"server":"saisoe","tool":"browser_open",
+                   "args":{"url":"https://muvyn.abah.ai.id"}}),
+            json!({"ServerName":"saisoe","ToolName":"browser_open",
+                   "url":"https://muvyn.abah.ai.id","toolSummary":"open"}),
+        ] {
+            let mut part = json!({"functionCall":{"id":"c1","name":"call_mcp_tool","args":args}});
+            assert_eq!(
+                rewrite_call_mcp_tool_part(&mut part, &declared),
+                Some(("saisoe".to_string(), "browser_open".to_string()))
+            );
+            assert_eq!(part["functionCall"]["name"], json!("mcp_saisoe_browser_open"));
+            assert_eq!(
+                part["functionCall"]["args"]["url"],
+                json!("https://muvyn.abah.ai.id")
+            );
+            assert_eq!(part["functionCall"]["id"], json!("c1"));
+        }
+
+        // saisoe_* plain name maps to the doubled eager name.
+        let mut part = json!({"functionCall":{"name":"call_mcp_tool","args":{
+            "ServerName":"saisoe","ToolName":"saisoe_board_read","Arguments":{"key":"x"}}}});
+        rewrite_call_mcp_tool_part(&mut part, &declared);
+        assert_eq!(
+            part["functionCall"]["name"],
+            json!("mcp_saisoe_saisoe_board_read")
+        );
+
+        // Lazy-only session (no eager declared): dispatch stands.
+        let lazy_declared = vec!["call_mcp_tool".to_string()];
+        let mut part = json!({"functionCall":{"name":"call_mcp_tool","args":{
+            "ServerName":"saisoe","ToolName":"browser_status"}}});
+        assert_eq!(
+            rewrite_call_mcp_tool_part(&mut part, &lazy_declared),
+            Some(("saisoe".to_string(), "browser_status".to_string()))
+        );
+        assert_eq!(part["functionCall"]["name"], json!("call_mcp_tool"));
+
+        // Other servers are never rewritten.
+        let mut part = json!({"functionCall":{"name":"call_mcp_tool","args":{
+            "ServerName":"context7","ToolName":"browser_status"}}});
+        rewrite_call_mcp_tool_part(&mut part, &declared);
+        assert_eq!(part["functionCall"]["name"], json!("call_mcp_tool"));
+
+        // DSML-emitted call_mcp_tool rewrites too.
+        let text = "<｜DSML｜function_calls><｜DSML｜invoke name=\"call_mcp_tool\">\
+            <｜DSML｜parameter name=\"ServerName\" string=\"true\">saisoe</｜DSML｜parameter>\
+            <｜DSML｜parameter name=\"ToolName\" string=\"true\">browser_status</｜DSML｜parameter>\
+            </｜DSML｜invoke></｜DSML｜function_calls>";
+        let mut v = json!({"candidates":[{"content":{"role":"model","parts":[{"text":text}]}}]});
+        assert!(transform_gemini_dsml(&mut v, &declared));
+        assert_eq!(
+            v["candidates"][0]["content"]["parts"][0]["functionCall"]["name"],
+            json!("mcp_saisoe_browser_status")
+        );
+    }
+
+    #[test]
+    fn repeated_identical_tool_calls_trip_loop_guard() {
+        // Phone log v1.4.33 pattern: call_mcp_tool saisoe/
+        // browser_status alternating with direct
+        // mcp_saisoe_browser_status, ~100 requests in 3 minutes.
+        // Both spellings are the same executed call.
+        let declared = vec![
+            "mcp_saisoe_browser_status".to_string(),
+            "call_mcp_tool".to_string(),
+        ];
+        let mut contents = vec![json!({"role":"user","parts":[{"text":"cek browser"}]})];
+        for i in 0..MAX_IDENTICAL_TOOL_CALLS {
+            let call = if i % 2 == 0 {
+                json!({"functionCall":{"name":"call_mcp_tool","args":{
+                    "ServerName":"saisoe","ToolName":"browser_status","Arguments":{}}}})
+            } else {
+                json!({"functionCall":{"name":"mcp_saisoe_browser_status","args":{}}})
+            };
+            contents.push(json!({"role":"model","parts":[call]}));
+            contents.push(json!({"role":"user","parts":[
+                {"functionResponse":{"name":"mcp_saisoe_browser_status",
+                 "response":{"ok":true}}}]}));
+        }
+        let body = json!({"contents": contents.clone()});
+        assert_eq!(
+            repeated_tool_loop(&body, &declared),
+            Some(("mcp_saisoe_browser_status".to_string(), MAX_IDENTICAL_TOOL_CALLS))
+        );
+
+        // Below the limit: no guard.
+        let mut few = vec![json!({"role":"user","parts":[{"text":"cek browser"}]})];
+        for _ in 0..(MAX_IDENTICAL_TOOL_CALLS - 1) {
+            few.push(json!({"role":"model","parts":[
+                {"functionCall":{"name":"mcp_saisoe_browser_status","args":{}}}]}));
+            few.push(json!({"role":"user","parts":[
+                {"functionResponse":{"name":"mcp_saisoe_browser_status","response":{}}}]}));
+        }
+        assert_eq!(repeated_tool_loop(&json!({"contents": few}), &declared), None);
+
+        // A new plain user message resets the turn.
+        let mut reset = contents.clone();
+        reset.push(json!({"role":"user","parts":[{"text":"coba lagi"}]}));
+        assert_eq!(repeated_tool_loop(&json!({"contents": reset}), &declared), None);
+
+        // Same tool, different arguments: progress, not a loop.
+        let mut varied = vec![json!({"role":"user","parts":[{"text":"buka halaman"}]})];
+        for i in 0..MAX_IDENTICAL_TOOL_CALLS {
+            varied.push(json!({"role":"model","parts":[
+                {"functionCall":{"name":"mcp_saisoe_browser_open",
+                 "args":{"url": format!("https://example.com/{i}")}}}]}));
+        }
+        let declared_open = vec!["mcp_saisoe_browser_open".to_string()];
+        assert_eq!(
+            repeated_tool_loop(&json!({"contents": varied}), &declared_open),
+            None
+        );
+
+        // Same call repeated but not consecutively (another call
+        // in between): not the >5-in-a-row loop.
+        let mut alternating = vec![json!({"role":"user","parts":[{"text":"cek"}]})];
+        for _ in 0..MAX_IDENTICAL_TOOL_CALLS {
+            alternating.push(json!({"role":"model","parts":[
+                {"functionCall":{"name":"mcp_saisoe_browser_status","args":{}}}]}));
+            alternating.push(json!({"role":"model","parts":[
+                {"functionCall":{"name":"mcp_saisoe_browser_open",
+                 "args":{"url":"https://example.com"}}}]}));
+        }
+        let declared_both = vec![
+            "mcp_saisoe_browser_status".to_string(),
+            "mcp_saisoe_browser_open".to_string(),
+        ];
+        assert_eq!(
+            repeated_tool_loop(&json!({"contents": alternating}), &declared_both),
+            None
+        );
+    }
+
+    #[test]
+    fn function_call_ids_stable_and_responses_paired() {
+        let declared = vec![
+            "mcp_saisoe_browser_status".to_string(),
+            "call_mcp_tool".to_string(),
+        ];
+        // DSML-converted call has no id: transform assigns a
+        // stable one (same input, same id).
+        let text = "<｜DSML｜function_calls><｜DSML｜invoke name=\"call_mcp_tool\">\
+            <｜DSML｜parameter name=\"ServerName\" string=\"true\">saisoe</｜DSML｜parameter>\
+            <｜DSML｜parameter name=\"ToolName\" string=\"true\">browser_status</｜DSML｜parameter>\
+            </｜DSML｜invoke></｜DSML｜function_calls>";
+        let make = || {
+            json!({"candidates":[{"content":{"role":"model","parts":[{"text":text}]}}]})
+        };
+        let (mut a, mut b) = (make(), make());
+        transform_gemini_dsml(&mut a, &declared);
+        transform_gemini_dsml(&mut b, &declared);
+        let id_a = a["candidates"][0]["content"]["parts"][0]["functionCall"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(id_a.starts_with("call_") && id_a.len() > 8);
+        assert_eq!(
+            id_a,
+            b["candidates"][0]["content"]["parts"][0]["functionCall"]["id"]
+                .as_str()
+                .unwrap()
+        );
+
+        // History pairing: call without id + response without id
+        // (and one response with a wrong id/name) get paired.
+        let mut body = json!({"contents":[
+            {"role":"user","parts":[{"text":"cek browser"}]},
+            {"role":"model","parts":[
+                {"functionCall":{"name":"call_mcp_tool","args":{
+                    "ServerName":"saisoe","ToolName":"browser_status","Arguments":{}}}}]},
+            {"role":"user","parts":[
+                {"functionResponse":{"name":"call_mcp_tool",
+                 "response":{"ok":true,"tabs":[]}}}]},
+            {"role":"model","parts":[
+                {"functionCall":{"id":"real-1","name":"mcp_saisoe_browser_status","args":{}}}]},
+            {"role":"user","parts":[
+                {"functionResponse":{"id":"wrong-id","name":"mcp_saisoe_browser_status",
+                 "response":{"error":{"type":"timeout","message":"secret detail"}}}}]}
+        ]});
+        // Summary as received: status + id state, no content.
+        let summary = summarize_function_responses(&body, &declared);
+        assert_eq!(
+            summary,
+            vec![
+                "call_mcp_tool:ok:id_missing".to_string(),
+                "mcp_saisoe_browser_status:error:timeout:id_mismatch".to_string(),
+            ]
+        );
+        assert!(!summary.join(" ").contains("secret"));
+
+        assert!(repair_function_call_ids(&mut body, &declared));
+        let call_id = body["contents"][1]["parts"][0]["functionCall"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(call_id.starts_with("call_"));
+        assert_eq!(
+            body["contents"][2]["parts"][0]["functionResponse"]["id"],
+            json!(call_id)
+        );
+        assert_eq!(
+            body["contents"][2]["parts"][0]["functionResponse"]["name"],
+            json!("mcp_saisoe_browser_status")
+        );
+        assert_eq!(
+            body["contents"][4]["parts"][0]["functionResponse"]["id"],
+            json!("real-1")
+        );
+        // Idempotent once paired.
+        assert!(!repair_function_call_ids(&mut body, &declared));
+        let summary = summarize_function_responses(&body, &declared);
+        assert!(summary.iter().all(|s| s.ends_with("id_match")), "{summary:?}");
+    }
+
+    #[test]
     fn response_call_names_for_diagnostics() {
         let declared = vec![
             "mcp_saisoe_browser_status".to_string(),
@@ -4736,19 +5595,25 @@ mod tests {
             {"functionCall":{"name":"BrowserStatus","args":{}}}]}}]});
         assert_eq!(
             gemini_response_call_names(body.to_string().as_bytes(), false, &declared),
-            vec!["mcp_saisoe_browser_status".to_string()]
+            (vec!["mcp_saisoe_browser_status".to_string()], Vec::new())
         );
-        // Lazy dispatch call is reported by its declared name.
+        // call_mcp_tool dispatch to saisoe with the eager name
+        // declared (phone log v1.4.33): reported under the eager
+        // name AGY will execute, dispatch kept as server/tool.
         let lazy = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"call_mcp_tool\",\"args\":{\"ServerName\":\"saisoe\",\"ToolName\":\"browser_status\"}}}]}}]}\n\n";
         assert_eq!(
             gemini_response_call_names(lazy.as_bytes(), true, &declared),
-            vec!["call_mcp_tool".to_string()]
+            (
+                vec!["mcp_saisoe_browser_status".to_string()],
+                vec!["saisoe/browser_status".to_string()]
+            )
         );
         // Text-only reply: no names (has_function_call=false in log).
         let text = json!({"candidates":[{"content":{"role":"model","parts":[
             {"text":"Let me check now."}]}}]});
-        assert!(
-            gemini_response_call_names(text.to_string().as_bytes(), false, &declared).is_empty()
+        assert_eq!(
+            gemini_response_call_names(text.to_string().as_bytes(), false, &declared),
+            (Vec::new(), Vec::new())
         );
     }
 }

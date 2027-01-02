@@ -67,6 +67,12 @@ pub struct AgyDiagEntry {
     pub saisoe_eager_declared: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_mcp_tool_declared: Option<bool>,
+    /// Per-functionResponse summary in a request history:
+    /// `name:ok:id_match` / `name:error:<kind>:id_mismatch` /
+    /// `name:ok:id_missing`. Status and id pairing only, never
+    /// the tool result content.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub function_responses: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
     /// `None` = unknown (error body streamed through unread, or the
@@ -75,6 +81,19 @@ pub struct AgyDiagEntry {
     pub has_function_call: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub function_call_names: Vec<String>,
+    /// `call_mcp_tool` dispatches seen in the reply, as
+    /// `ServerName/ToolName` only — never the Arguments content.
+    /// Phone log v1.4.33: the model kept calling `call_mcp_tool`
+    /// even with eager `mcp_saisoe_*` declared, and the log could
+    /// not show which server/tool it asked for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub call_mcp_tool_calls: Vec<String>,
+    /// Set when the proxy loop guard stopped a turn: the repeated
+    /// tool name and how many identical calls preceded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_guard_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_guard_count: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_present: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -102,9 +121,13 @@ impl AgyDiagEntry {
             declared_tools: Vec::new(),
             saisoe_eager_declared: None,
             call_mcp_tool_declared: None,
+            function_responses: Vec::new(),
             status: None,
             has_function_call: None,
             function_call_names: Vec::new(),
+            call_mcp_tool_calls: Vec::new(),
+            loop_guard_tool: None,
+            loop_guard_count: None,
             token_present: None,
             session_id_present: None,
             daemon_url_present: None,
@@ -137,6 +160,12 @@ impl AgyDiagEntry {
                     present(self.call_mcp_tool_declared),
                     self.declared_tools.join(", ")
                 ));
+                if !self.function_responses.is_empty() {
+                    out.push_str(&format!(
+                        " functionResponse=[{}]",
+                        self.function_responses.join(", ")
+                    ));
+                }
             }
             "gemini_response" => {
                 out.push_str(&format!(
@@ -152,6 +181,16 @@ impl AgyDiagEntry {
                 ));
                 if !self.function_call_names.is_empty() {
                     out.push_str(&format!(" names=[{}]", self.function_call_names.join(", ")));
+                }
+                if !self.call_mcp_tool_calls.is_empty() {
+                    out.push_str(&format!(
+                        " call_mcp_tool=[{}]",
+                        self.call_mcp_tool_calls.join(", ")
+                    ));
+                }
+                if let (Some(tool), Some(count)) = (&self.loop_guard_tool, self.loop_guard_count)
+                {
+                    out.push_str(&format!(" loop_guard={tool} x{count}"));
                 }
             }
             "saisoe_ctl_start" => {
@@ -196,7 +235,7 @@ pub fn sanitize_tool_names(names: &[String]) -> Vec<String> {
             .chars()
             .take(MAX_TOOL_NAME_CHARS)
             .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '*') {
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '*' | '/' | ':') {
                     c
                 } else {
                     '_'
@@ -220,6 +259,39 @@ pub fn sanitize_engine(raw: Option<&str>) -> String {
         Some("claude") => "claude".into(),
         Some("codex") => "codex".into(),
         _ => "unknown".into(),
+    }
+}
+
+/// saisoe_ctl_start entries retained ahead of request/response
+/// entries when the ring or file rotates: they are rare and carry
+/// the SAISOE_TOKEN presence evidence, while a looping AGY can
+/// flood hundreds of gemini_request entries in minutes.
+pub const MAX_CTL_ENTRIES: usize = 20;
+
+fn trim_entries(entries: &mut VecDeque<AgyDiagEntry>) {
+    // Cap ctl entries to the newest MAX_CTL_ENTRIES.
+    loop {
+        let ctl: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.kind == "saisoe_ctl_start")
+            .map(|(i, _)| i)
+            .collect();
+        if ctl.len() <= MAX_CTL_ENTRIES {
+            break;
+        }
+        entries.remove(ctl[0]);
+    }
+    // Evict oldest non-ctl first; ctl entries survive request floods.
+    while entries.len() > MAX_ENTRIES {
+        match entries.iter().position(|e| e.kind != "saisoe_ctl_start") {
+            Some(i) => {
+                entries.remove(i);
+            }
+            None => {
+                entries.pop_front();
+            }
+        }
     }
 }
 
@@ -256,9 +328,7 @@ impl AgyDiagLog {
                     }
                 }
             }
-            while entries.len() > MAX_ENTRIES {
-                entries.pop_front();
-            }
+            trim_entries(&mut entries);
         }
         let next_seq = entries.back().map(|e| e.seq + 1).unwrap_or(1);
         Self {
@@ -275,9 +345,7 @@ impl AgyDiagLog {
         entry.seq = inner.next_seq;
         inner.next_seq += 1;
         inner.entries.push_back(entry);
-        while inner.entries.len() > MAX_ENTRIES {
-            inner.entries.pop_front();
-        }
+        trim_entries(&mut inner.entries);
         self.persist(inner);
     }
 
@@ -298,21 +366,41 @@ impl AgyDiagLog {
         let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         if size + last_line.len() as u64 + 1 > MAX_FILE_BYTES {
             // Rotate: rewrite with the newest entries that fit the
-            // byte cap (the full ring of fat entries can exceed it).
-            let mut lines: Vec<String> = Vec::new();
+            // byte cap (the full ring of fat entries can exceed
+            // it), but saisoe_ctl_start entries are kept first —
+            // a request flood must not push the token-presence
+            // evidence out of the file.
+            let mut picked: Vec<(u64, String)> = Vec::new();
             let mut total: u64 = 0;
-            for e in inner.entries.iter().rev() {
+            let ctl_first = inner
+                .entries
+                .iter()
+                .rev()
+                .filter(|e| e.kind == "saisoe_ctl_start")
+                .take(MAX_CTL_ENTRIES)
+                .chain(
+                    inner
+                        .entries
+                        .iter()
+                        .rev()
+                        .filter(|e| e.kind != "saisoe_ctl_start"),
+                );
+            for e in ctl_first {
                 let Ok(line) = serde_json::to_string(e) else {
                     continue;
                 };
                 let cost = line.len() as u64 + 1;
-                if total + cost > MAX_FILE_BYTES && !lines.is_empty() {
+                if total + cost > MAX_FILE_BYTES && !picked.is_empty() {
+                    if e.kind == "saisoe_ctl_start" {
+                        continue;
+                    }
                     break;
                 }
                 total += cost;
-                lines.push(line);
+                picked.push((e.seq, line));
             }
-            lines.reverse();
+            picked.sort_by_key(|(seq, _)| *seq);
+            let lines: Vec<String> = picked.into_iter().map(|(_, line)| line).collect();
             let mut text = lines.join("\n");
             if !text.is_empty() {
                 text.push('\n');
@@ -340,6 +428,7 @@ impl AgyDiagLog {
         stream: bool,
         declared: &[String],
         instruction_mode: &str,
+        function_responses: &[String],
     ) {
         let declared = sanitize_tool_names(declared);
         let mut entry = AgyDiagEntry::blank(0, "gemini_request");
@@ -357,6 +446,7 @@ impl AgyDiagLog {
                 .any(|n| n.eq_ignore_ascii_case("call_mcp_tool")),
         );
         entry.declared_tools = declared;
+        entry.function_responses = sanitize_tool_names(function_responses);
         let mut inner = self.inner.lock().unwrap();
         self.push(&mut inner, entry);
     }
@@ -368,11 +458,31 @@ impl AgyDiagLog {
         has_function_call: Option<bool>,
         function_call_names: &[String],
     ) {
+        self.record_response_detailed(route, status, has_function_call, function_call_names, &[], None);
+    }
+
+    /// Response entry with `call_mcp_tool` ServerName/ToolName pairs
+    /// and an optional loop-guard stop `(tool, identical_count)`.
+    /// Names only, sanitised like every other name in this log.
+    pub fn record_response_detailed(
+        &self,
+        route: &str,
+        status: Option<u16>,
+        has_function_call: Option<bool>,
+        function_call_names: &[String],
+        call_mcp_tool_calls: &[String],
+        loop_guard: Option<(&str, u64)>,
+    ) {
         let mut entry = AgyDiagEntry::blank(0, "gemini_response");
         entry.route = Some(route.to_string());
         entry.status = status;
         entry.has_function_call = has_function_call;
         entry.function_call_names = sanitize_tool_names(function_call_names);
+        entry.call_mcp_tool_calls = sanitize_tool_names(call_mcp_tool_calls);
+        if let Some((tool, count)) = loop_guard {
+            entry.loop_guard_tool = sanitize_tool_names(&[tool.to_string()]).into_iter().next();
+            entry.loop_guard_count = Some(count);
+        }
         let mut inner = self.inner.lock().unwrap();
         self.push(&mut inner, entry);
     }
@@ -487,6 +597,7 @@ mod tests {
             true,
             &["call_mcp_tool".into(), "view_file".into()],
             "lazy_call_mcp_tool",
+            &["mcp_saisoe_browser_status:ok:id_match".into()],
         );
         let snap = log.snapshot();
         let e = &snap["entries"][0];
@@ -496,6 +607,65 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("mcp_saisoe_*=absent call_mcp_tool=present"));
+    }
+
+    #[test]
+    fn response_records_mcp_dispatch_and_loop_guard_names_only() {
+        let log = AgyDiagLog::new(None);
+        log.record_response_detailed(
+            "nine",
+            Some(200),
+            Some(true),
+            &["mcp_saisoe_browser_status".into()],
+            &["saisoe/browser_status".into()],
+            None,
+        );
+        log.record_response_detailed(
+            "nine",
+            Some(200),
+            Some(false),
+            &[],
+            &[],
+            Some(("mcp_saisoe_browser_status", 10)),
+        );
+        let snap = log.snapshot();
+        let entries = snap["entries"].as_array().unwrap();
+        assert_eq!(
+            entries[0]["call_mcp_tool_calls"],
+            json!(["saisoe/browser_status"])
+        );
+        assert!(entries[0]["line"]
+            .as_str()
+            .unwrap()
+            .contains("call_mcp_tool=[saisoe/browser_status]"));
+        assert!(entries[1]["line"]
+            .as_str()
+            .unwrap()
+            .contains("loop_guard=mcp_saisoe_browser_status x10"));
+    }
+
+    #[test]
+    fn ctl_entries_survive_request_flood() {
+        let log = AgyDiagLog::new(None);
+        assert!(log.record_ctl_start(true, true, true, Some("agy"), true));
+        // A looping AGY floods request entries (phone log v1.4.33:
+        // ~100 in 3 minutes); the ctl entry must not be evicted.
+        for _ in 0..(MAX_ENTRIES + 50) {
+            log.record_request("nine", true, &["call_mcp_tool".into()], "eager_exact", &[]);
+        }
+        assert_eq!(log.len(), MAX_ENTRIES);
+        let snap = log.snapshot();
+        let kinds: Vec<&str> = snap["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["kind"].as_str())
+            .collect();
+        assert_eq!(
+            kinds.iter().filter(|k| **k == "saisoe_ctl_start").count(),
+            1
+        );
+        assert!(snap.to_string().contains("SAISOE_TOKEN=present(verified)"));
     }
 
     #[test]
@@ -525,7 +695,7 @@ mod tests {
             let log = AgyDiagLog::new(Some(path.clone()));
             // Enough fat entries to pass the byte cap several times.
             for _ in 0..400 {
-                log.record_request("nine", true, &declared, "none_declared");
+                log.record_request("nine", true, &declared, "none_declared", &[]);
             }
             assert_eq!(log.len(), MAX_ENTRIES);
         }

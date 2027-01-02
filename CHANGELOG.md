@@ -4,6 +4,47 @@ All notable changes to **SaIsoE Code** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.34] - 2027-01-02
+
+### Fixed
+- AGY `call_mcp_tool` loop (phone log v1.4.33: `mcp_saisoe_*`
+  declared present, `functionCall=yes`, but the Buddy model
+  dispatched through `call_mcp_tool` almost every time and looped
+  ~100 requests in 3 minutes): the Gemini proxy now rewrites a
+  `call_mcp_tool` call with ServerName `saisoe` and a
+  `browser_*`/`saisoe_*` ToolName into the direct eager
+  `mcp_saisoe_<tool>` functionCall with its Arguments, whenever
+  that eager name is declared. Argument spellings
+  `ServerName`/`server_name`/`server`,
+  `ToolName`/`tool_name`/`tool`, `Arguments`/`arguments`/`args`
+  (object or JSON string) are all handled; lazy-only sessions
+  and other servers keep `call_mcp_tool` untouched.
+- Loop guard: the same tool call (name + arguments, either
+  spelling) more than five times consecutively in one turn stops
+  the turn locally with a clear error message instead of another
+  upstream request burning quota.
+- Tool-result pairing: DSML-converted (and other id-less)
+  functionCalls get a stable deterministic id, and request
+  histories are repaired before forwarding — functionResponses
+  with a missing/mismatched id are paired with the oldest
+  unmatched call and renamed to it, so results are not lost in
+  the 9router translation.
+- AGY diagnostics log: `call_mcp_tool` dispatches are recorded
+  as ServerName/ToolName only; each functionResponse in a
+  request history is summarised as `name:ok|error:<kind>` plus
+  `id_match`/`id_mismatch`/`id_missing` (status and pairing
+  only, never result content, chat, or tokens); loop-guard stops
+  are recorded with tool and count. `saisoe_ctl_start` entries
+  are retained ahead of request/response entries in both the
+  ring and file rotation, so a request flood cannot push the
+  SAISOE_TOKEN presence evidence out.
+
+### Honesty
+- Not yet phone-tested: whether AGY on the Poco now executes
+  the browser tools and finishes the turn. Proven so far only
+  by unit tests using the exact v1.4.33 phone-log pattern,
+  cargo/web builds, and emulator install/launch/health.
+
 ## [1.4.33] - 2027-01-02
 
 ### Added
